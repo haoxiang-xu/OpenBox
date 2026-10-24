@@ -1,0 +1,32 @@
+┌ Unchain Rust Lab - Scripted fixture ─────────────────────────────────────────────────────────────────────────────────┐
+│ACTIVE / DENIED / simulated writes: 0                                                                                 │
+│Two entry modes, one local workbench.                                                                                 │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌ Event timeline / original evidence ────────────────────────────────────────────┐┌ Migration scope ───────────────────┐
+│listener.received source=scripted-event-fixture                                 ││READY                               │
+│                                                                                ││Local TUI + headless tests          │
+│run.started id=lab-run-1; shared scenario driver                                ││                                    │
+│                                                                                ││SCRIPTED                            │
+│model.scripted; no network request                                              ││Listener / model / tools            │
+│                                                                                ││                                    │
+│evidence.observed source=lab-source-1 evidence=E42                              ││PLANNED                             │
+│                                                                                ││Production kernel                   │
+│tool.proposed call=lab-write-1; awaiting y/n                                    ││Real providers + watchers           │
+│                                                                                ││Durable resume + Python bridge      │
+│approval.denied call=lab-write-1; no simulated write                            ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+│                                                                                ││                                    │
+└────────────────────────────────────────────────────────────────────────────────┘└────────────────────────────────────┘
+┌ Controls ────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│1 SDK fixture | 2 listener fixture | Space step | y/n approval | r reset | q quit                                     │
+│No live model, external write, durable checkpoint or Python parity is claimed.                                        │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

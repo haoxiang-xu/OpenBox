@@ -1,0 +1,155 @@
+info: syncing channel updates for stable-aarch64-apple-darwin
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 5 components
+    Updating crates.io index
+     Locking 186 packages to highest Rust 1.99.1 compatible versions
+      Adding generic-array v0.14.7 (available: v0.14.9)
+      Adding psm v0.1.24 (available: v0.1.32)
+ Downloading crates ...
+  Downloaded anyhow v1.0.104
+  Downloaded by_address v1.2.1
+  Downloaded find-msvc-tools v0.1.15
+  Downloaded lazy_static v1.5.1
+  Downloaded approx v0.5.1
+  Downloaded ratatui-termina v0.1.0
+  Downloaded equivalent v1.0.3
+  Downloaded siphasher v1.0.4
+  Downloaded darling_macro v0.24.1
+  Downloaded num_threads v0.1.8
+  Downloaded time-core v0.1.9
+  Downloaded powerfmt v0.2.1
+  Downloaded cfg-if v1.0.5
+  Downloaded instability v0.3.14
+  Downloaded num-conv v0.2.2
+  Downloaded ratatui-macros v0.7.2
+  Downloaded palette_math v0.7.7
+  Downloaded unicode-truncate v2.0.1
+  Downloaded deranged v0.5.9
+  Downloaded either v1.19.0
+  Downloaded lru v0.18.5
+  Downloaded mac_address v1.2.1
+  Downloaded ratatui-termwiz v0.1.2
+  Downloaded thiserror-impl v2.0.21
+  Downloaded pest_derive v2.9.4
+  Downloaded pest_generator v2.9.4
+  Downloaded rustversion v1.0.23
+  Downloaded indoc v2.0.8
+  Downloaded ratatui-crossterm v0.1.2
+  Downloaded line-clipping v0.3.8
+  Downloaded stacker v0.1.25
+  Downloaded kasuari v0.4.13
+  Downloaded litrs v1.0.1
+  Downloaded palette_derive v0.7.7
+  Downloaded thiserror v2.0.21
+  Downloaded log v0.4.34
+  Downloaded unicode-ident v1.0.27
+  Downloaded psm v0.1.24
+  Downloaded smallvec v1.16.4
+  Downloaded bitflags v2.13.2
+  Downloaded bytemuck v1.25.2
+  Downloaded pest_meta v2.9.4
+  Downloaded ryu v1.0.23
+  Downloaded darling v0.24.1
+  Downloaded ratatui v0.30.2
+  Downloaded euclid v0.22.14
+  Downloaded finl_unicode v1.5.0
+  Downloaded rand v0.8.8
+  Downloaded termina v0.3.3
+  Downloaded uuid v1.29.0
+  Downloaded compact_str v0.9.1
+  Downloaded darling_core v0.24.1
+  Downloaded mio v1.2.4
+  Downloaded cc v1.10.0
+  Downloaded pest v2.9.4
+  Downloaded aho-corasick v1.1.5
+  Downloaded portable-atomic v1.15.0
+  Downloaded ratatui-core v0.1.2
+  Downloaded ratatui-widgets v0.3.2
+  Downloaded palette v0.7.7
+  Downloaded time v0.3.55
+  Downloaded syn v3.0.9
+  Downloaded rustix v1.1.5
+  Downloaded regex-automata v0.4.18
+  Downloaded libc v0.2.191
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling libc v0.2.191
+   Compiling unicode-segmentation v1.13.3
+   Compiling rustversion v1.0.23
+   Compiling cfg-if v1.0.5
+   Compiling bitflags v2.13.2
+   Compiling foldhash v0.2.0
+   Compiling equivalent v1.0.3
+   Compiling allocator-api2 v0.2.21
+   Compiling thiserror v2.0.21
+   Compiling strsim v0.11.1
+   Compiling ident_case v1.0.1
+   Compiling heck v0.5.0
+   Compiling either v1.19.0
+   Compiling signal-hook v0.3.18
+   Compiling static_assertions v1.1.0
+   Compiling ryu v1.0.23
+   Compiling hashbrown v0.17.1
+   Compiling itoa v1.0.18
+   Compiling itertools v0.14.0
+   Compiling unicode-width v0.2.2
+   Compiling parking_lot_core v0.9.12
+   Compiling convert_case v0.10.0
+   Compiling rustix v1.1.5
+   Compiling critical-section v1.2.0
+   Compiling indoc v2.0.8
+   Compiling smallvec v1.16.4
+   Compiling lru v0.18.5
+   Compiling scopeguard v1.2.0
+   Compiling log v0.4.34
+   Compiling lock_api v0.4.14
+   Compiling litrs v1.0.1
+   Compiling time-core v0.1.9
+   Compiling powerfmt v0.2.1
+   Compiling num-conv v0.2.2
+   Compiling deranged v0.5.9
+   Compiling unicode-truncate v2.0.1
+   Compiling document-features v0.2.12
+   Compiling line-clipping v0.3.8
+   Compiling errno v0.3.14
+   Compiling num_threads v0.1.8
+   Compiling mio v1.2.4
+   Compiling time v0.3.55
+   Compiling signal-hook-registry v1.4.8
+   Compiling parking_lot v0.12.5
+   Compiling syn v3.0.9
+   Compiling syn v2.0.119
+   Compiling signal-hook-mio v0.2.5
+   Compiling castaway v0.2.4
+   Compiling compact_str v0.9.1
+   Compiling strum_macros v0.28.0
+   Compiling derive_more-impl v2.1.1
+   Compiling derive_more v2.1.1
+   Compiling darling_core v0.24.1
+   Compiling crossterm v0.29.0
+   Compiling strum v0.28.0
+   Compiling thiserror-impl v2.0.21
+   Compiling darling_macro v0.24.1
+   Compiling kasuari v0.4.13
+   Compiling darling v0.24.1
+   Compiling ratatui-core v0.1.2
+   Compiling instability v0.3.14
+   Compiling ratatui-widgets v0.3.2
+   Compiling ratatui-crossterm v0.1.2
+   Compiling ratatui-macros v0.7.2
+   Compiling ratatui v0.30.2
+   Compiling unchain-lab v0.0.1 (/Users/red/Desktop/GITRepo/unchain-rs/apps/unchain-lab)
+error[E0432]: unresolved imports `unchain_lab::App`, `unchain_lab::Mode`, `unchain_lab::Status`, `unchain_lab::draw`
+ --> apps/unchain-lab/tests/workbench.rs:3:19
+  |
+3 | use unchain_lab::{App, Mode, Status, draw};
+  |                   ^^^  ^^^^  ^^^^^^  ^^^^ no `draw` in the root
+  |                   |    |     |
+  |                   |    |     no `Status` in the root
+  |                   |    no `Mode` in the root
+  |                   no `App` in the root
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `unchain-lab` (test "workbench") due to 1 previous error
+warning: build failed, waiting for other jobs to finish...

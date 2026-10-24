@@ -1,0 +1,232 @@
+{
+  "processes": [
+    {
+      "id": "proc_16_compile",
+      "summary": "Compile \u2192 _validate_projection_wrapper_identity",
+      "priority": 0.13,
+      "symbol_count": 3,
+      "process_type": "cross_community",
+      "step_count": 8
+    },
+    {
+      "id": "proc_28_compile",
+      "summary": "Compile \u2192 Require_identifier",
+      "priority": 0.13,
+      "symbol_count": 3,
+      "process_type": "cross_community",
+      "step_count": 7
+    },
+    {
+      "id": "proc_29_compile",
+      "summary": "Compile \u2192 _source_cursor_map",
+      "priority": 0.13,
+      "symbol_count": 3,
+      "process_type": "cross_community",
+      "step_count": 7
+    },
+    {
+      "id": "proc_410_compile",
+      "summary": "Compile \u2192 To_dict",
+      "priority": 0.13,
+      "symbol_count": 3,
+      "process_type": "cross_community",
+      "step_count": 6
+    },
+    {
+      "id": "proc_6_compile",
+      "summary": "Compile \u2192 Plain",
+      "priority": 0.13,
+      "symbol_count": 3,
+      "process_type": "cross_community",
+      "step_count": 9
+    }
+  ],
+  "process_symbols": [
+    {
+      "id": "Method:src/unchain/context/coordinator.py:ContextCompileCoordinator.compile#1",
+      "name": "compile",
+      "filePath": "src/unchain/context/coordinator.py",
+      "startLine": 1352,
+      "endLine": 1635,
+      "module": "Context",
+      "process_id": "proc_16_compile",
+      "step_index": 1
+    },
+    {
+      "id": "Method:src/unchain/context/coordinator.py:ContextCompileCoordinator._compile_pass#6",
+      "name": "_compile_pass",
+      "filePath": "src/unchain/context/coordinator.py",
+      "startLine": 1655,
+      "endLine": 1679,
+      "module": "Context",
+      "process_id": "proc_16_compile",
+      "step_index": 2
+    },
+    {
+      "id": "Method:src/unchain/context/compiler.py:ContextCompiler._compile_for_coordinator#6",
+      "name": "_compile_for_coordinator",
+      "filePath": "src/unchain/context/compiler.py",
+      "startLine": 4311,
+      "endLine": 4413,
+      "module": "Context",
+      "process_id": "proc_16_compile",
+      "step_index": 3
+    }
+  ],
+  "definitions": [
+    {
+      "id": "Class:src/unchain/persistence/sqlite_read_v2.py:SQLiteContextV2ReadService",
+      "name": "SQLiteContextV2ReadService",
+      "filePath": "src/unchain/persistence/sqlite_read_v2.py",
+      "startLine": 290,
+      "endLine": 407
+    },
+    {
+      "id": "Method:src/unchain/persistence/sqlite_read_v2.py:SQLiteContextV2ReadService.__init__#3",
+      "name": "__init__",
+      "filePath": "src/unchain/persistence/sqlite_read_v2.py",
+      "startLine": 293,
+      "endLine": 329
+    },
+    {
+      "id": "Method:src/unchain/persistence/sqlite_read_v2.py:SQLiteContextV2ReadService.bind#1",
+      "name": "bind",
+      "filePath": "src/unchain/persistence/sqlite_read_v2.py",
+      "startLine": 354,
+      "endLine": 407,
+      "module": "Persistence"
+    },
+    {
+      "id": "Variable:src/unchain/runtime/context_memory_contract.py:_COMPONENTS",
+      "name": "_COMPONENTS",
+      "filePath": "src/unchain/runtime/context_memory_contract.py",
+      "startLine": 11,
+      "endLine": 19
+    },
+    {
+      "id": "Property:src/unchain/runtime/context_memory_contract.py:ContextMemoryCapability.context_memory_contract",
+      "name": "context_memory_contract",
+      "filePath": "src/unchain/runtime/context_memory_contract.py",
+      "startLine": 35,
+      "endLine": 35
+    },
+    {
+      "id": "File:src/unchain/runtime/context_memory_contract.py",
+      "name": "context_memory_contract.py",
+      "filePath": "src/unchain/runtime/context_memory_contract.py"
+    },
+    {
+      "id": "Property:src/unchain/context/harness.py:ContextCompilerHarness.name",
+      "name": "name",
+      "filePath": "src/unchain/context/harness.py",
+      "startLine": 33,
+      "endLine": 33
+    },
+    {
+      "id": "Property:src/unchain/context/harness.py:ContextShadowCompilerHarness.name",
+      "name": "name",
+      "filePath": "src/unchain/context/harness.py",
+      "startLine": 90,
+      "endLine": 90
+    },
+    {
+      "id": "Method:src/unchain/context/runtime.py:ContextRequestFactory.__call__#1",
+      "name": "__call__",
+      "filePath": "src/unchain/context/runtime.py",
+      "startLine": 71,
+      "endLine": 72
+    },
+    {
+      "id": "Class:src/unchain/context/coordinator.py:ContextCompileCoordinator",
+      "name": "ContextCompileCoordinator",
+      "filePath": "src/unchain/context/coordinator.py",
+      "startLine": 1278,
+      "endLine": 1846
+    },
+    {
+      "id": "Function:tests/context_v2/test_context_runtime_digest.py:test_context_compile_context_large_request_reaches_compiler_not_runbundle_limit",
+      "name": "test_context_compile_context_large_request_reaches_compiler_not_runbundle_limit",
+      "filePath": "tests/context_v2/test_context_runtime_digest.py",
+      "startLine": 63,
+      "endLine": 102,
+      "module": "Context"
+    },
+    {
+      "id": "Class:tests/context_v2/test_context_runtime_digest.py:SpyCompiler",
+      "name": "SpyCompiler",
+      "filePath": "tests/context_v2/test_context_runtime_digest.py",
+      "startLine": 78,
+      "endLine": 88
+    },
+    {
+      "id": "Method:tests/context_v2/test_context_runtime_digest.py:SpyCompiler.compile#1",
+      "name": "compile",
+      "filePath": "tests/context_v2/test_context_runtime_digest.py",
+      "startLine": 79,
+      "endLine": 88,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Function:tests/context_v2/test_graph_seed_projection.py:test_schema_looking_user_text_remains_literal_user_input",
+      "name": "test_schema_looking_user_text_remains_literal_user_input",
+      "filePath": "tests/context_v2/test_graph_seed_projection.py",
+      "startLine": 132,
+      "endLine": 150,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Function:tests/context_v2/test_graph_seed_projection.py:test_sqlite_coordinator_persists_derived_trigger_and_replays_without_resend",
+      "name": "test_sqlite_coordinator_persists_derived_trigger_and_replays_without_resend",
+      "filePath": "tests/context_v2/test_graph_seed_projection.py",
+      "startLine": 153,
+      "endLine": 346,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Function:tests/context_v2/test_graph_seed_projection.py:test_sqlite_coordinator_persists_derived_trigger_and_replays_without_resend.open_compiler@190:4",
+      "name": "open_compiler",
+      "filePath": "tests/context_v2/test_graph_seed_projection.py",
+      "startLine": 191,
+      "endLine": 214,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Function:tests/memory_v2/test_sqlite_memory_attachment_v2.py:test_root_attachment_exposes_exact_normal_tools_and_persists_current_run_candidate",
+      "name": "test_root_attachment_exposes_exact_normal_tools_and_persists_current_run_candidate",
+      "filePath": "tests/memory_v2/test_sqlite_memory_attachment_v2.py",
+      "startLine": 166,
+      "endLine": 288,
+      "module": "Memory_v2"
+    },
+    {
+      "id": "Class:tests/memory_v2/test_sqlite_memory_attachment_v2.py:_LearningModelIO",
+      "name": "_LearningModelIO",
+      "filePath": "tests/memory_v2/test_sqlite_memory_attachment_v2.py",
+      "startLine": 188,
+      "endLine": 233
+    },
+    {
+      "id": "Method:tests/memory_v2/test_sqlite_memory_attachment_v2.py:_LearningModelIO.fetch_turn#1",
+      "name": "fetch_turn",
+      "filePath": "tests/memory_v2/test_sqlite_memory_attachment_v2.py",
+      "startLine": 195,
+      "endLine": 233
+    },
+    {
+      "id": "Class:src/unchain/context/compiler.py:JournalMessageProjectionError",
+      "name": "JournalMessageProjectionError",
+      "filePath": "src/unchain/context/compiler.py",
+      "startLine": 192,
+      "endLine": 199
+    }
+  ],
+  "timing": {
+    "vector": 3.4,
+    "bm25": 151.4,
+    "merge": 0.1,
+    "symbol_lookup": 13.7,
+    "ranking": 0,
+    "formatting": 0.1,
+    "wall": 166.1
+  }
+}

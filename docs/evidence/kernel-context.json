@@ -1,0 +1,206 @@
+{
+  "status": "found",
+  "symbol": {
+    "uid": "Class:src/unchain/kernel/loop.py:KernelLoop",
+    "name": "KernelLoop",
+    "kind": "Class",
+    "filePath": "src/unchain/kernel/loop.py",
+    "startLine": 108,
+    "endLine": 2536
+  },
+  "epistemic": "exact",
+  "incoming": {
+    "extends": [
+      {
+        "uid": "Class:tests/test_kernel_final_model_boundary.py:_PreparedHookProbeLoop",
+        "name": "_PreparedHookProbeLoop",
+        "filePath": "tests/test_kernel_final_model_boundary.py"
+      }
+    ],
+    "imports": [
+      {
+        "uid": "File:src/unchain/agent/builder.py",
+        "name": "builder.py",
+        "filePath": "src/unchain/agent/builder.py"
+      },
+      {
+        "uid": "File:src/unchain/context/runtime.py",
+        "name": "runtime.py",
+        "filePath": "src/unchain/context/runtime.py"
+      },
+      {
+        "uid": "File:src/unchain/kernel/__init__.py",
+        "name": "__init__.py",
+        "filePath": "src/unchain/kernel/__init__.py"
+      },
+      {
+        "uid": "File:src/unchain/runtime/assembly.py",
+        "name": "assembly.py",
+        "filePath": "src/unchain/runtime/assembly.py"
+      }
+    ]
+  },
+  "outgoing": {
+    "has_method": [
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop._guard_terminal_emitter.guarded_emit@1140:8",
+        "name": "guarded_emit",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop._provider_retry_wait.retry_wait@1104:8#2",
+        "name": "retry_wait",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop._provider_retry_wait.retry_wait@1104:8.report@1107:12#0",
+        "name": "report",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop._run_state.current_session_revision@1431:12#0",
+        "name": "current_session_revision",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop._run_state.persist_before_legacy_max_wait@1464:12#0",
+        "name": "persist_before_legacy_max_wait",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop._wrap_max_iterations_callback.guarded_callback@1077:8#1",
+        "name": "guarded_callback",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop.dispatch_phase.emit_structured_event@307:12#1",
+        "name": "emit_structured_event",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop.fetch_model_turn.after_attempt@350:8#4",
+        "name": "after_attempt",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop.fetch_model_turn.before_attempt@344:8#1",
+        "name": "before_attempt",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop.step_once.before_attempt@623:16#1",
+        "name": "before_attempt",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop.step_once.before_owned_attempt@695:20#1",
+        "name": "before_owned_attempt",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop.step_once.bind_atomic_run_receipt@517:8#1",
+        "name": "bind_atomic_run_receipt",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop.step_once.bind_atomic_run_receipt@517:8.factory@527:12#6",
+        "name": "factory",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop.step_once.provider_attempt_completed@495:8#4",
+        "name": "provider_attempt_completed",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Function:src/unchain/kernel/loop.py:KernelLoop.step_once.provider_attempt_started@470:8#1",
+        "name": "provider_attempt_started",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop.__init__#5",
+        "name": "__init__",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._dispatch_bootstrap#11",
+        "name": "_dispatch_bootstrap",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._dispatch_on_resume#6",
+        "name": "_dispatch_on_resume",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._dispatch_on_suspend#6",
+        "name": "_dispatch_on_suspend",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._dispatch_run_finalizing#6",
+        "name": "_dispatch_run_finalizing",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._dispatch_tool_approval_resume#16",
+        "name": "_dispatch_tool_approval_resume",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._guard_terminal_emitter#2",
+        "name": "_guard_terminal_emitter",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._infer_model#0",
+        "name": "_infer_model",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._infer_provider#0",
+        "name": "_infer_provider",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._iter_phase_harnesses#1",
+        "name": "_iter_phase_harnesses",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._provider_retry_wait#5",
+        "name": "_provider_retry_wait",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._run_state#22",
+        "name": "_run_state",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._run_state_with_failure_bundle",
+        "name": "_run_state_with_failure_bundle",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._scope_for_session#2",
+        "name": "_scope_for_session",
+        "filePath": "src/unchain/kernel/loop.py"
+      },
+      {
+        "uid": "Method:src/unchain/kernel/loop.py:KernelLoop._tool_confirmation_request_from_interaction#1",
+        "name": "_tool_confirmation_request_from_interaction",
+        "filePath": "src/unchain/kernel/loop.py"
+      }
+    ]
+  },
+  "typed_properties": [
+    {
+      "uid": "Property:src/unchain/agent/builder.py:PreparedAgent.loop",
+      "name": "loop",
+      "filePath": "src/unchain/agent/builder.py",
+      "declaredType": "KernelLoop"
+    }
+  ],
+  "processes": []
+}

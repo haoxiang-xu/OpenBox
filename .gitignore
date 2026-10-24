@@ -1,0 +1,6 @@
+/target/
+/.gitnexus/
+.DS_Store
+.env
+.env.*
+*.log

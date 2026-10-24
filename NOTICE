@@ -1,0 +1,11 @@
+Unchain Rust
+Copyright 2026 Unchain Rust contributors
+
+This project is an independent gradual Rust implementation and design workbench
+for Unchain (https://github.com/haoxiang-xu/unchain), whose reference source is
+licensed under Apache-2.0. Source references and behavior baselines are recorded
+in docs/evidence/python-inventory.json.
+
+No third-party source fork has been vendored in the inception implementation.
+Cargo dependencies retain their own licenses. Any future copied or modified
+upstream source must retain its applicable notices and provenance.

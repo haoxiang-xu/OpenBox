@@ -1,0 +1,243 @@
+{
+  "processes": [
+    {
+      "id": "proc_220_build_delta",
+      "summary": "Build_delta \u2192 _bundle_for_context",
+      "priority": 0.082,
+      "symbol_count": 2,
+      "process_type": "intra_community",
+      "step_count": 3
+    },
+    {
+      "id": "proc_748_build_delta",
+      "summary": "Build_delta \u2192 _required_text",
+      "priority": 0.082,
+      "symbol_count": 2,
+      "process_type": "cross_community",
+      "step_count": 3
+    },
+    {
+      "id": "proc_378_build_delta",
+      "summary": "Build_delta \u2192 _bundle_for_context",
+      "priority": 0.082,
+      "symbol_count": 2,
+      "process_type": "intra_community",
+      "step_count": 3
+    },
+    {
+      "id": "proc_752_build_delta",
+      "summary": "Build_delta \u2192 _required_text",
+      "priority": 0.082,
+      "symbol_count": 2,
+      "process_type": "cross_community",
+      "step_count": 3
+    },
+    {
+      "id": "proc_139_finalize",
+      "summary": "Finalize \u2192 Capture_snapshot",
+      "priority": 0.079,
+      "symbol_count": 1,
+      "process_type": "cross_community",
+      "step_count": 4
+    }
+  ],
+  "process_symbols": [
+    {
+      "id": "Method:src/unchain/context/graph_harness.py:GraphStepBootstrapHarness.build_delta#1",
+      "name": "build_delta",
+      "filePath": "src/unchain/context/graph_harness.py",
+      "startLine": 127,
+      "endLine": 199,
+      "module": "Context",
+      "process_id": "proc_220_build_delta",
+      "step_index": 1
+    },
+    {
+      "id": "Method:src/unchain/context/runtime.py:ContextRuntime.bind_graph_step_scope#4",
+      "name": "bind_graph_step_scope",
+      "filePath": "src/unchain/context/runtime.py",
+      "startLine": 2307,
+      "endLine": 2357,
+      "module": "Context",
+      "process_id": "proc_220_build_delta",
+      "step_index": 2
+    },
+    {
+      "id": "Method:src/unchain/context/graph_harness.py:GraphStepResumeHarness.build_delta#1",
+      "name": "build_delta",
+      "filePath": "src/unchain/context/graph_harness.py",
+      "startLine": 221,
+      "endLine": 298,
+      "module": "Context",
+      "process_id": "proc_378_build_delta",
+      "step_index": 1
+    },
+    {
+      "id": "Method:src/unchain/context/graph_checkpoint.py:JournalGraphCheckpointRepository.scan#2",
+      "name": "scan",
+      "filePath": "src/unchain/context/graph_checkpoint.py",
+      "startLine": 1024,
+      "endLine": 1385,
+      "module": "Context",
+      "process_id": "proc_139_finalize",
+      "step_index": 3
+    }
+  ],
+  "definitions": [
+    {
+      "id": "Class:src/unchain/context/graph_harness.py:GraphStepBootstrapHarness",
+      "name": "GraphStepBootstrapHarness",
+      "filePath": "src/unchain/context/graph_harness.py",
+      "startLine": 109,
+      "endLine": 199
+    },
+    {
+      "id": "Method:src/unchain/context/runtime.py:ContextRuntime._event_with_graph_scope#2",
+      "name": "_event_with_graph_scope",
+      "filePath": "src/unchain/context/runtime.py",
+      "startLine": 2359,
+      "endLine": 2388
+    },
+    {
+      "id": "File:src/unchain/context/runtime.py",
+      "name": "runtime.py",
+      "filePath": "src/unchain/context/runtime.py"
+    },
+    {
+      "id": "Function:tests/context_v2/test_journal_message_projection.py:test_intermediate_graph_canonical_assistant_is_not_projected",
+      "name": "test_intermediate_graph_canonical_assistant_is_not_projected",
+      "filePath": "tests/context_v2/test_journal_message_projection.py",
+      "startLine": 1104,
+      "endLine": 1122,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Function:tests/context_v2/test_journal_message_projection.py:test_non_final_graph_failure_still_invalidates_attempt_output",
+      "name": "test_non_final_graph_failure_still_invalidates_attempt_output",
+      "filePath": "tests/context_v2/test_journal_message_projection.py",
+      "startLine": 1322,
+      "endLine": 1351,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Function:tests/context_v2/test_journal_message_projection.py:test_graph_final_and_terminal_require_exact_workflow_identity",
+      "name": "test_graph_final_and_terminal_require_exact_workflow_identity",
+      "filePath": "tests/context_v2/test_journal_message_projection.py",
+      "startLine": 1430,
+      "endLine": 1458,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Function:tests/context_v2/test_graph_bootstrap_harness.py:test_graph_bootstrap_scopes_runtime_events_before_durable_projection",
+      "name": "test_graph_bootstrap_scopes_runtime_events_before_durable_projection",
+      "filePath": "tests/context_v2/test_graph_bootstrap_harness.py",
+      "startLine": 368,
+      "endLine": 405,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Function:tests/context_v2/test_graph_bootstrap_harness.py:test_graph_runtime_event_rejects_conflicting_host_scope",
+      "name": "test_graph_runtime_event_rejects_conflicting_host_scope",
+      "filePath": "tests/context_v2/test_graph_bootstrap_harness.py",
+      "startLine": 408,
+      "endLine": 428,
+      "module": "Context_v2"
+    },
+    {
+      "id": "File:tests/context_v2/test_graph_bootstrap_harness.py",
+      "name": "test_graph_bootstrap_harness.py",
+      "filePath": "tests/context_v2/test_graph_bootstrap_harness.py"
+    },
+    {
+      "id": "Class:src/unchain/context/checkpoints.py:CheckpointProjectionDependency",
+      "name": "CheckpointProjectionDependency",
+      "filePath": "src/unchain/context/checkpoints.py",
+      "startLine": 75,
+      "endLine": 225
+    },
+    {
+      "id": "Method:src/unchain/context/checkpoints.py:CheckpointProjectionDependency.to_dict#0",
+      "name": "to_dict",
+      "filePath": "src/unchain/context/checkpoints.py",
+      "startLine": 170,
+      "endLine": 184,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Method:src/unchain/context/checkpoints.py:CheckpointProjectionDependency.from_dict#1",
+      "name": "from_dict",
+      "filePath": "src/unchain/context/checkpoints.py",
+      "startLine": 187,
+      "endLine": 225,
+      "module": "Context"
+    },
+    {
+      "id": "Class:src/unchain/context/graph_checkpoint.py:GraphExecutionPlan",
+      "name": "GraphExecutionPlan",
+      "filePath": "src/unchain/context/graph_checkpoint.py",
+      "startLine": 299,
+      "endLine": 400
+    },
+    {
+      "id": "Class:src/unchain/context/compiler.py:_WorkflowIdentity",
+      "name": "_WorkflowIdentity",
+      "filePath": "src/unchain/context/compiler.py",
+      "startLine": 1480,
+      "endLine": 1484
+    },
+    {
+      "id": "Function:src/unchain/context/compiler.py:_declares_workflow_scope",
+      "name": "_declares_workflow_scope",
+      "filePath": "src/unchain/context/compiler.py",
+      "startLine": 1533,
+      "endLine": 1541
+    },
+    {
+      "id": "Function:src/unchain/context/compiler.py:_workflow_step_is_final",
+      "name": "_workflow_step_is_final",
+      "filePath": "src/unchain/context/compiler.py",
+      "startLine": 1647,
+      "endLine": 1659
+    },
+    {
+      "id": "Class:src/unchain/persistence/sqlite_generation_rebase_v2.py:GenerationRebaseFailureReason",
+      "name": "GenerationRebaseFailureReason",
+      "filePath": "src/unchain/persistence/sqlite_generation_rebase_v2.py",
+      "startLine": 113,
+      "endLine": 154
+    },
+    {
+      "id": "Function:src/unchain/persistence/sqlite_generation_rebase_v2.py:_verified_graph_resource_artifact",
+      "name": "_verified_graph_resource_artifact",
+      "filePath": "src/unchain/persistence/sqlite_generation_rebase_v2.py",
+      "startLine": 877,
+      "endLine": 957,
+      "module": "Persistence"
+    },
+    {
+      "id": "Function:src/unchain/persistence/sqlite_generation_rebase_v2.py:_validate_graph_execution_seal",
+      "name": "_validate_graph_execution_seal",
+      "filePath": "src/unchain/persistence/sqlite_generation_rebase_v2.py",
+      "startLine": 1754,
+      "endLine": 1823,
+      "module": "Persistence"
+    },
+    {
+      "id": "Function:tests/context_v2/test_sqlite_generation_rebase_v2.py:test_real_graph_crash_windows_recover_one_seal_at_a_time",
+      "name": "test_real_graph_crash_windows_recover_one_seal_at_a_time",
+      "filePath": "tests/context_v2/test_sqlite_generation_rebase_v2.py",
+      "startLine": 1495,
+      "endLine": 1559,
+      "module": "Context_v2"
+    }
+  ],
+  "timing": {
+    "vector": 3.7,
+    "bm25": 147,
+    "merge": 0.1,
+    "symbol_lookup": 12.8,
+    "ranking": 0,
+    "formatting": 0.1,
+    "wall": 160.6
+  }
+}

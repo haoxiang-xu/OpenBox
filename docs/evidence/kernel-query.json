@@ -1,0 +1,227 @@
+{
+  "processes": [
+    {
+      "id": "proc_134_complete_step",
+      "summary": "Complete_step \u2192 _bounded_int",
+      "priority": 0.078,
+      "symbol_count": 1,
+      "process_type": "cross_community",
+      "step_count": 4
+    },
+    {
+      "id": "proc_135_complete_step",
+      "summary": "Complete_step \u2192 Read_full_verified",
+      "priority": 0.078,
+      "symbol_count": 1,
+      "process_type": "cross_community",
+      "step_count": 4
+    },
+    {
+      "id": "proc_574_complete_step",
+      "summary": "Complete_step \u2192 Capture_snapshot",
+      "priority": 0.078,
+      "symbol_count": 1,
+      "process_type": "cross_community",
+      "step_count": 3
+    },
+    {
+      "id": "proc_768_complete_step",
+      "summary": "Complete_step \u2192 _record_data",
+      "priority": 0.078,
+      "symbol_count": 1,
+      "process_type": "cross_community",
+      "step_count": 6
+    },
+    {
+      "id": "proc_220_build_delta",
+      "summary": "Build_delta \u2192 _bundle_for_context",
+      "priority": 0.074,
+      "symbol_count": 2,
+      "process_type": "intra_community",
+      "step_count": 3
+    }
+  ],
+  "process_symbols": [
+    {
+      "id": "Method:src/unchain/context/graph_checkpoint.py:GraphCheckpointService.complete_step#3",
+      "name": "complete_step",
+      "filePath": "src/unchain/context/graph_checkpoint.py",
+      "startLine": 1921,
+      "endLine": 1964,
+      "module": "Context",
+      "process_id": "proc_134_complete_step",
+      "step_index": 1
+    },
+    {
+      "id": "Method:src/unchain/context/graph_harness.py:GraphStepBootstrapHarness.build_delta#1",
+      "name": "build_delta",
+      "filePath": "src/unchain/context/graph_harness.py",
+      "startLine": 127,
+      "endLine": 199,
+      "module": "Context",
+      "process_id": "proc_220_build_delta",
+      "step_index": 1
+    },
+    {
+      "id": "Method:src/unchain/context/runtime.py:ContextRuntime.bind_graph_step_scope#4",
+      "name": "bind_graph_step_scope",
+      "filePath": "src/unchain/context/runtime.py",
+      "startLine": 2307,
+      "endLine": 2357,
+      "module": "Context",
+      "process_id": "proc_220_build_delta",
+      "step_index": 2
+    }
+  ],
+  "definitions": [
+    {
+      "id": "Function:tests/test_capabilities_contracts.py:test_capabilities_surface_exports_core_contracts",
+      "name": "test_capabilities_surface_exports_core_contracts",
+      "filePath": "tests/test_capabilities_contracts.py",
+      "startLine": 10,
+      "endLine": 39
+    },
+    {
+      "id": "Function:tests/test_capabilities_contracts.py:test_kernel_loop_accepts_an_official_trace_only_run_delta",
+      "name": "test_kernel_loop_accepts_an_official_trace_only_run_delta",
+      "filePath": "tests/test_capabilities_contracts.py",
+      "startLine": 357,
+      "endLine": 390,
+      "module": "Tests"
+    },
+    {
+      "id": "File:tests/test_capabilities_contracts.py",
+      "name": "test_capabilities_contracts.py",
+      "filePath": "tests/test_capabilities_contracts.py"
+    },
+    {
+      "id": "Function:src/unchain/capabilities/__init__.py:normalize_run_delta",
+      "name": "normalize_run_delta",
+      "filePath": "src/unchain/capabilities/__init__.py",
+      "startLine": 158,
+      "endLine": 176
+    },
+    {
+      "id": "Variable:src/unchain/capabilities/__init__.py:__all__",
+      "name": "__all__",
+      "filePath": "src/unchain/capabilities/__init__.py",
+      "startLine": 219,
+      "endLine": 239
+    },
+    {
+      "id": "File:src/unchain/capabilities/__init__.py",
+      "name": "__init__.py",
+      "filePath": "src/unchain/capabilities/__init__.py"
+    },
+    {
+      "id": "Class:src/unchain/context/graph_harness.py:GraphStepBootstrapHarness",
+      "name": "GraphStepBootstrapHarness",
+      "filePath": "src/unchain/context/graph_harness.py",
+      "startLine": 109,
+      "endLine": 199
+    },
+    {
+      "id": "Function:tests/test_run_delta_application.py:test_patch_and_delete_messages_update_conversation_transcript",
+      "name": "test_patch_and_delete_messages_update_conversation_transcript",
+      "filePath": "tests/test_run_delta_application.py",
+      "startLine": 339,
+      "endLine": 373,
+      "module": "Tests"
+    },
+    {
+      "id": "Function:tests/test_run_delta_application.py:test_create_artifact_op_upserts_and_emits_events_from_hook",
+      "name": "test_create_artifact_op_upserts_and_emits_events_from_hook",
+      "filePath": "tests/test_run_delta_application.py",
+      "startLine": 376,
+      "endLine": 423,
+      "module": "Tests"
+    },
+    {
+      "id": "File:tests/test_run_delta_application.py",
+      "name": "test_run_delta_application.py",
+      "filePath": "tests/test_run_delta_application.py"
+    },
+    {
+      "id": "Function:tests/context_v2/test_graph_bootstrap_harness.py:test_graph_start_is_durable_before_the_first_provider_request",
+      "name": "test_graph_start_is_durable_before_the_first_provider_request",
+      "filePath": "tests/context_v2/test_graph_bootstrap_harness.py",
+      "startLine": 333,
+      "endLine": 365,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Function:tests/context_v2/test_graph_bootstrap_harness.py:test_resume_harness_admits_exact_resolution_before_provider",
+      "name": "test_resume_harness_admits_exact_resolution_before_provider",
+      "filePath": "tests/context_v2/test_graph_bootstrap_harness.py",
+      "startLine": 491,
+      "endLine": 559,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Function:tests/context_v2/test_graph_bootstrap_harness.py:test_completed_resumed_step_is_skipped_before_provider_reexecution",
+      "name": "test_completed_resumed_step_is_skipped_before_provider_reexecution",
+      "filePath": "tests/context_v2/test_graph_bootstrap_harness.py",
+      "startLine": 562,
+      "endLine": 629,
+      "module": "Context_v2"
+    },
+    {
+      "id": "Class:src/unchain/runtime/workspace_artifacts.py:WorkspaceChangeArtifactHarness",
+      "name": "WorkspaceChangeArtifactHarness",
+      "filePath": "src/unchain/runtime/workspace_artifacts.py",
+      "startLine": 12,
+      "endLine": 47
+    },
+    {
+      "id": "Method:src/unchain/runtime/workspace_artifacts.py:WorkspaceChangeArtifactHarness.build_delta#1",
+      "name": "build_delta",
+      "filePath": "src/unchain/runtime/workspace_artifacts.py",
+      "startLine": 17,
+      "endLine": 47,
+      "module": "Tools"
+    },
+    {
+      "id": "File:src/unchain/runtime/workspace_artifacts.py",
+      "name": "workspace_artifacts.py",
+      "filePath": "src/unchain/runtime/workspace_artifacts.py"
+    },
+    {
+      "id": "Function:tests/test_kernel_final_model_boundary.py:test_exact_loop_boundary_seal_tamper_fails_before_network",
+      "name": "test_exact_loop_boundary_seal_tamper_fails_before_network",
+      "filePath": "tests/test_kernel_final_model_boundary.py",
+      "startLine": 328,
+      "endLine": 345,
+      "module": "Tests"
+    },
+    {
+      "id": "Function:tests/test_kernel_final_model_boundary.py:test_legacy_step_without_boundary_preserves_original_toolkit_and_phases",
+      "name": "test_legacy_step_without_boundary_preserves_original_toolkit_and_phases",
+      "filePath": "tests/test_kernel_final_model_boundary.py",
+      "startLine": 1163,
+      "endLine": 1192,
+      "module": "Tests"
+    },
+    {
+      "id": "File:tests/test_kernel_final_model_boundary.py",
+      "name": "test_kernel_final_model_boundary.py",
+      "filePath": "tests/test_kernel_final_model_boundary.py"
+    },
+    {
+      "id": "Function:tests/context_v2/test_graph_checkpoint.py:test_fail_step_seals_a_failed_or_cancelled_step_at_run_time",
+      "name": "test_fail_step_seals_a_failed_or_cancelled_step_at_run_time",
+      "filePath": "tests/context_v2/test_graph_checkpoint.py",
+      "startLine": 517,
+      "endLine": 540,
+      "module": "Context_v2"
+    }
+  ],
+  "timing": {
+    "vector": 4.7,
+    "bm25": 234.7,
+    "merge": 0.2,
+    "symbol_lookup": 16.7,
+    "ranking": 0,
+    "formatting": 0.1,
+    "wall": 253
+  }
+}

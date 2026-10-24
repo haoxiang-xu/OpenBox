@@ -1,0 +1,107 @@
+flowchart TB
+  subgraph entry[输入入口]
+    direction LR
+    sdk[被动入口：宿主 / SDK 调用]
+    host[未来：Python SDK / PuPu / 其他宿主]
+    source[主动入口：文件 / 时间 / 外部事件]
+    listener[Listener adapters：接收与重连]
+    inbox[输入 inbox：身份 / 游标 / 去重 / 有界排队]
+    host -.未来桥接.-> sdk
+    source --> listener --> inbox
+  end
+  subgraph orchestration[编排层：同一个运行入口]
+    request[规范化 RunRequest / ResumeRequest]
+    policy[触发过滤 / 权限 / 预算 / 是否值得打扰]
+    assembly[Agent 定义 / 工具目录 / 模块装配]
+    owner[运行所有权 / 并发额度 / 取消]
+    sdk --> request
+    inbox --> policy --> request
+    request --> assembly --> owner
+  end
+  subgraph execution[领域核心：状态与下一步决定]
+    state[RunState / 身份 / 待办 / 等待状态]
+    reducer[状态机：输入 + 状态 → 决定与 effects]
+    hook[有序 Hook phases / 保留持久屏障]
+    intent[Effect intent：模型 / 工具 / 等待 / 提交]
+    result[终态 / 暂停 / 继续 / 失败]
+    owner --> state --> reducer
+    reducer <--> hook
+    reducer --> intent
+    reducer --> result
+  end
+  subgraph context[上下文与证据]
+    journal[原始 Journal：消息 / 调用 / 结果 / 来源]
+    compiler[Context compiler：pin / 预算 / 合法工具边界]
+    trim[Trim：确定性后缀裁剪]
+    summary[Summary：可选额外模型请求]
+    archive[完整原文归档 / 分页回查]
+    projection[本轮模型视图 / 编译证明]
+    journal --> compiler
+    compiler --> trim --> projection
+    compiler --> summary --> projection
+    trim --> archive
+    summary --> archive
+    archive --> compiler
+  end
+  subgraph effects[效果执行：adapter 层]
+    driver[IO driver / 请求生命周期 / 可观察事件]
+    model[ModelAdapter：原生工具协议 / 流式结果 / usage]
+    retry[重试分类 / 取消 / 不确定结果处理]
+    tools[Tool registry / schema / 分派]
+    approve[审批：请求 / 响应 / 冻结意图]
+    toolio[工具 IO：本地 / MCP / 子 Agent / Job]
+    receipt[Effect receipt：原始结果 / 因果链接]
+    intent --> driver
+    projection --> model
+    driver --> model
+    model <--> retry
+    driver --> tools --> approve --> toolio --> receipt
+    model --> receipt
+    receipt --> reducer
+    receipt --> journal
+  end
+  subgraph durability[持久化与长寿状态]
+    store[事务 / CAS / lease / generation / migrations]
+    pending[交互待办 / 收据 / durable resume]
+    jobs[后台 Job / worker / 日志 cursor / outcome unknown]
+    memory[Memory：session / 长期事实 / 来源 / 治理]
+    vectors[可选向量 adapter]
+    checkpoint[Checkpoint：状态与已提交效果]
+    journal --> store
+    reducer --> checkpoint --> store
+    approve <--> pending
+    pending --> store
+    toolio --> jobs --> store
+    memory --> vectors
+    memory --> compiler
+    receipt --> memory
+  end
+  subgraph extensions[组合能力与资源]
+    skills[Skills / toolkit manifests / 延迟发现]
+    workflow[工作流 / branch / graph step]
+    children[Subagent：父子身份 / 传播 / 取消]
+    persona[Character / Policies]
+    workspace[Workspace / pin / 附件 / 产物]
+    skills --> assembly
+    workflow --> request
+    children --> request
+    persona --> policy
+    workspace --> compiler
+    toolio --> workspace
+  end
+  subgraph observation[观察与验证：不拥有执行状态]
+    events[只读事件流 / usage / 关联 ID / 错误]
+    tui[TUI：逐步执行 / 审批 / 证据 / 恢复观察]
+    conformance[Headless / Python-Rust 对照 / 故障注入]
+    driver --> events
+    reducer --> events
+    result --> events
+    events --> tui
+    conformance --> request
+    events --> conformance
+    tui -.同一命令接口.-> request
+  end
+  bridge[未来桥接 adapter：Protobuf framing 或 gRPC / PyO3 待评估]
+  host -.-> bridge -.-> request
+  sandbox[以后设计：进程 / WASI / 容器 / OS sandbox]
+  toolio -.安全执行边界待定.-> sandbox

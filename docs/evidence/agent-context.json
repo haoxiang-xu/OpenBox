@@ -1,0 +1,138 @@
+{
+  "status": "found",
+  "symbol": {
+    "uid": "Class:src/unchain/agent/agent.py:Agent",
+    "name": "Agent",
+    "kind": "Class",
+    "filePath": "src/unchain/agent/agent.py",
+    "startLine": 17,
+    "endLine": 441
+  },
+  "epistemic": "exact",
+  "incoming": {
+    "extends": [
+      {
+        "uid": "Class:tests/test_eval_current_agent.py:_OfflineCurrentAgent",
+        "name": "_OfflineCurrentAgent",
+        "filePath": "tests/test_eval_current_agent.py"
+      },
+      {
+        "uid": "Class:tests/test_eval_current_agent.py:_OfflineJudgeAgent",
+        "name": "_OfflineJudgeAgent",
+        "filePath": "tests/test_eval_current_agent.py"
+      }
+    ],
+    "imports": [
+      {
+        "uid": "File:src/unchain/__init__.py",
+        "name": "__init__.py",
+        "filePath": "src/unchain/__init__.py"
+      },
+      {
+        "uid": "File:src/unchain/agent/__init__.py",
+        "name": "__init__.py",
+        "filePath": "src/unchain/agent/__init__.py"
+      },
+      {
+        "uid": "File:src/unchain/subagents/plugin.py",
+        "name": "plugin.py",
+        "filePath": "src/unchain/subagents/plugin.py"
+      }
+    ]
+  },
+  "outgoing": {
+    "has_method": [
+      {
+        "uid": "Function:src/unchain/agent/agent.py:Agent.as_tool._delegate@425:8#1",
+        "name": "_delegate",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.__init__#9",
+        "name": "__init__",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent._last_assistant_text#1",
+        "name": "_last_assistant_text",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent._normalize_messages#1",
+        "name": "_normalize_messages",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent._prepare#1",
+        "name": "_prepare",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent._resolve_run_bundle_descriptor#1",
+        "name": "_resolve_run_bundle_descriptor",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.allowed_tools#0",
+        "name": "allowed_tools",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.as_tool#3",
+        "name": "as_tool",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.clone#6",
+        "name": "clone",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.fork_for_subagent#11",
+        "name": "fork_for_subagent",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.instructions#0",
+        "name": "instructions",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.model#0",
+        "name": "model",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.name#0",
+        "name": "name",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.provider#0",
+        "name": "provider",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.resume_human_input#19",
+        "name": "resume_human_input",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.resume_interaction#20",
+        "name": "resume_interaction",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.run#22",
+        "name": "run",
+        "filePath": "src/unchain/agent/agent.py"
+      },
+      {
+        "uid": "Method:src/unchain/agent/agent.py:Agent.submit_interaction#4",
+        "name": "submit_interaction",
+        "filePath": "src/unchain/agent/agent.py"
+      }
+    ]
+  },
+  "processes": []
+}

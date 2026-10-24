@@ -1,0 +1,29 @@
+# Unchain Rust project instructions
+
+- This is a long-term parallel project. Do not claim Python parity from a scripted
+  fixture or translate every Python class mechanically. Keep explicit per-module status.
+- Product intent: active event/listener entry and passive embedded-host entry feed
+  one execution core. Passive is provisionally SDK embedding; clarify its exact
+  host/protocol before finalizing the external interface.
+- Start with docs/core-inventory.md, docs/architecture.md, docs/roadmap.md and
+  docs/contracts.md. Sandbox design and Python bridge implementation are deferred.
+- Prefer a small interface over exposing provider/UI/transport internals. TUI and
+  tests call the same Rust interface; no terminal types in production core modules.
+- Reuse upstream projects after a per-module evaluation in docs/reuse.md. A fork or
+  source import needs an immutable origin, reason, retained notices and update plan.
+- Before editing existing functions/classes/methods, run GitNexus upstream impact
+  against this checkout. UNKNOWN is unresolved: inspect real callers/configuration.
+  Warn before HIGH/CRITICAL changes. Before committing, index changes and inspect
+  full detect_changes output, not only the truncated CLI display. The initial
+  unborn repository diff may need an explicit empty-tree baseline.
+- Build/test: cargo fmt --all --check; cargo clippy --workspace --all-targets --locked
+  -- -D warnings; cargo test --workspace --locked. Behavior changes need meaningful
+  regression tests. Use real adapters where practical and record fixture limits.
+- No credential/network use is implicit in a test. Scripted lab tests stay offline.
+- Record cross-process/provider/persistence contracts and recovery sequences as
+  BC/SEQ/AC entries. Rust memory safety is not an OS sandbox. Never blindly retry
+  an external effect after an unknown outcome.
+- Preserve Python source and journals. New Rust persistence is not automatically
+  compatible with existing SQLite/checkpoint/provider-wire formats.
+- Keep changes scoped, use codex/ for work branches, and preserve reviewable evidence.
+  Do not schedule autonomous ongoing work or release packages without user intent.

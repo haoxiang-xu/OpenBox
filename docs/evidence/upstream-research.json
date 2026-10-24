@@ -1,0 +1,134 @@
+{
+  "observed_at": "2026-10-24",
+  "purpose": "Repository metadata only; planned dependencies are not installed or qualified. SPDX is upstream-declared metadata, not a transitive license conclusion.",
+  "repositories": [
+    {
+      "repository": "ratatui/ratatui",
+      "url": "https://github.com/ratatui/ratatui",
+      "default_branch": "main",
+      "license_spdx": "MIT",
+      "archived": false,
+      "pushed_at": "2026-10-21T01:54:52Z"
+    },
+    {
+      "repository": "crossterm-rs/crossterm",
+      "url": "https://github.com/crossterm-rs/crossterm",
+      "default_branch": "master",
+      "license_spdx": "MIT",
+      "archived": false,
+      "pushed_at": "2026-10-20T02:20:32Z"
+    },
+    {
+      "repository": "tokio-rs/tokio",
+      "url": "https://github.com/tokio-rs/tokio",
+      "default_branch": "master",
+      "license_spdx": "MIT",
+      "archived": false,
+      "pushed_at": "2026-10-23T11:32:56Z"
+    },
+    {
+      "repository": "serde-rs/serde",
+      "url": "https://github.com/serde-rs/serde",
+      "default_branch": "master",
+      "license_spdx": "Apache-2.0",
+      "archived": false,
+      "pushed_at": "2026-10-16T03:31:38Z"
+    },
+    {
+      "repository": "0xPlaygrounds/rig",
+      "url": "https://github.com/0xPlaygrounds/rig",
+      "default_branch": "main",
+      "license_spdx": "MIT",
+      "archived": false,
+      "pushed_at": "2026-10-24T01:20:25Z"
+    },
+    {
+      "repository": "aaif-goose/goose",
+      "url": "https://github.com/aaif-goose/goose",
+      "default_branch": "main",
+      "license_spdx": "Apache-2.0",
+      "archived": false,
+      "pushed_at": "2026-10-23T17:43:37Z"
+    },
+    {
+      "repository": "openai/codex",
+      "url": "https://github.com/openai/codex",
+      "default_branch": "main",
+      "license_spdx": "Apache-2.0",
+      "archived": false,
+      "pushed_at": "2026-10-23T18:51:12Z"
+    },
+    {
+      "repository": "modelcontextprotocol/rust-sdk",
+      "url": "https://github.com/modelcontextprotocol/rust-sdk",
+      "default_branch": "main",
+      "license_spdx": "NOASSERTION",
+      "archived": false,
+      "pushed_at": "2026-10-23T21:57:16Z"
+    },
+    {
+      "repository": "notify-rs/notify",
+      "url": "https://github.com/notify-rs/notify",
+      "default_branch": "main",
+      "license_spdx": null,
+      "archived": false,
+      "pushed_at": "2026-10-20T10:56:52Z"
+    },
+    {
+      "repository": "tokio-rs/prost",
+      "url": "https://github.com/tokio-rs/prost",
+      "default_branch": "master",
+      "license_spdx": "Apache-2.0",
+      "archived": false,
+      "pushed_at": "2026-10-05T05:23:21Z"
+    },
+    {
+      "repository": "grpc/grpc-rust",
+      "url": "https://github.com/grpc/grpc-rust",
+      "default_branch": "master",
+      "license_spdx": "MIT",
+      "archived": false,
+      "pushed_at": "2026-10-23T23:11:42Z"
+    },
+    {
+      "repository": "rusqlite/rusqlite",
+      "url": "https://github.com/rusqlite/rusqlite",
+      "default_branch": "master",
+      "license_spdx": "MIT",
+      "archived": false,
+      "pushed_at": "2026-10-18T06:24:31Z"
+    },
+    {
+      "repository": "tokio-rs/tracing",
+      "url": "https://github.com/tokio-rs/tracing",
+      "default_branch": "main",
+      "license_spdx": "MIT",
+      "archived": false,
+      "pushed_at": "2026-10-09T17:40:26Z"
+    },
+    {
+      "repository": "seanmonstar/reqwest",
+      "url": "https://github.com/seanmonstar/reqwest",
+      "default_branch": "master",
+      "license_spdx": "Apache-2.0",
+      "archived": false,
+      "pushed_at": "2026-10-19T21:47:54Z"
+    },
+    {
+      "repository": "pyo3/pyo3",
+      "url": "https://github.com/PyO3/pyo3",
+      "default_branch": "main",
+      "license_spdx": "Apache-2.0",
+      "archived": false,
+      "pushed_at": "2026-10-23T13:40:29Z"
+    },
+    {
+      "repository": "huggingface/tokenizers",
+      "url": "https://github.com/huggingface/tokenizers",
+      "default_branch": "main",
+      "license_spdx": "Apache-2.0",
+      "archived": false,
+      "pushed_at": "2026-10-23T16:15:30Z"
+    }
+  ]
+}

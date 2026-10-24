@@ -1,0 +1,8 @@
+{
+  "exit_code": 0,
+  "terminal_attributes_restored": true,
+  "entered_alternate_screen": true,
+  "left_alternate_screen": true,
+  "input": "active fixture -> five steps -> deny -> quit",
+  "note": "Actual PTY interaction with compiled binary; scripted scenario, no real external effects."
+}
