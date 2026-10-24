@@ -21,6 +21,12 @@
 M1 的范围可在下一次动工前缩小。M3 适合尽早单独验证纯算法，但不因已有 Python 优化就
 假定 Rust 自带额外性能收益。每次切片都测；模型延迟、网络和存储不一定因换语言而减少。
 
+架构重整见 [ADR-0002](decisions/0002-shared-execution-core.md)：共享准入/权限/效果/结算，普通 Callable
+不强制创建 Agent Run。上述阶段仍未开工，本次只细化设计，不调整版本范围。
+M2 可明确为不承诺 restart 的受控实验；若真实写工具对外承诺恢复，最小 intent/receipt/Unknown
+记录和提交屏障须与它一起实现，不能等完整 M4 Memory/Jobs。Listener 的接纳/消费双游标、
+child 等待的资源规则随相应 adapter 接入验证，M0 scripted 场景不代替生产证据。
+
 ## 每次复刻的工作单
 
 ```text

@@ -1,122 +1,119 @@
 flowchart TB
-  subgraph capability[能力双模式：调用与观察]
+  subgraph entry[入口：谁发起，以及为什么行动]
     direction LR
-    caller[Agent 发出工具调用：参数 / call ID]
-    callable[被动 Callable：Tool.invoke]
-    phase[运行阶段：before_model / on_tool_call 等]
-    observer[主动 Observer：运行阶段 Hook 响应]
-    capcontext[受限能力上下文 / scope / 资源]
-    outcome[规范化能力结果：value / delta]
-    caller --> callable --> capcontext
-    phase --> observer --> capcontext
-    capcontext --> outcome
+    subgraph active[主动监听]
+      source[文件 / 时间 / 外部消息]
+      listener[Listener：验来源 / 重连 / 心跳]
+      inbox[Inbox：稳定事件 ID / 去重 / 有界准入<br/>耐久接纳后 ACK 连续前缀]
+      trigger[TriggerPolicy：忽略 / 合并 / 延后<br/>绑定能力 / 交输入 / 启动 Run]
+      source --> listener --> inbox --> trigger
+    end
+    subgraph passive[作为 Tool 被 Agent 调用]
+      caller[调用方 Agent：caller call ID + 参数]
+      endpoint[Tool 接入 adapter：caller / scope<br/>普通 Tool 或 Agent.as_tool]
+      caller --> endpoint
+    end
+    subgraph host[宿主与开发入口]
+      clients[TUI / headless / Rust SDK]
+      definitions[Agent 定义 / 能力目录 / Workflow / Skills / policy]
+      bridge[未来 Python / Protobuf adapter<br/>接口与进程方案尚未冻结]
+      clients ~~~ bridge
+    end
   end
-  subgraph entry[运行入口与外部事件：独立于能力模式]
-    host[宿主 / TUI / 未来 Python 接入]
-    source[主动入口：文件 / 时间 / 外部事件]
-    listener[未来 Listener adapters：接收与重连]
-    inbox[输入 inbox：身份 / 游标 / 去重 / 有界排队]
-    source --> listener --> inbox
+
+  command[共同命令准入<br/>Invoke / StartRun / DeliverInput / ResolveWait / Cancel<br/>身份与交互能力 / schema / 幂等接纳 / 有效配置]
+  trigger -->|仅策略允许的动作| command
+  endpoint --> command
+  clients --> command
+  definitions -.装配注入.-> command
+  bridge -.-> command
+
+  subgraph planning[不同的决定方式：不共用可变状态]
+    direction LR
+    subgraph callable[Callable 路径：不强制创建 Agent Run]
+      invocation[Invocation owner<br/>独立身份 / 原 call ID / 参数 / scope]
+      handler[调用描述 / 参数解析 / 纯提案<br/>IO 型 handler 在授权后的 driver 中执行]
+      invocation --> handler
+    end
+    subgraph agent[按需 AgentRuntime：同一个实现，每 Run 独立状态]
+      owner[Run owner：目标 / obligations / 等待项<br/>单提交者 / generation / 输入 consumed]
+      phase[RuntimeObserver<br/>phase snapshot → 受限 delta / effect 提案]
+      compiler[Context compiler<br/>完整请求预算 / 证据权限 / 原生 metadata]
+      compact[Trim：合法后缀，零模型<br/>Summary：显式模型效果，版本化安装]
+      step[Agent step：模型 / Tool / 等待 / 完成<br/>不持控制锁 await IO 或 child]
+      owner --> phase
+      owner --> compiler --> compact --> step
+    end
   end
-  subgraph orchestration[编排层：按需创建或恢复运行]
-    request[规范化 RunRequest / ResumeRequest]
-    policy[触发过滤 / 权限 / 预算 / 是否值得打扰]
-    assembly[Agent 定义 / 工具目录 / 模块装配]
-    owner[运行所有权 / 并发额度 / 取消]
-    host --> request
-    inbox --> policy --> request
-    request --> assembly --> owner
+  command -->|调用能力| invocation
+  command -->|启动 / 交输入 / 恢复| owner
+
+  subgraph shared[共享执行与结算核心：两种能力模式共同守住的规则]
+    proposal[Proposal gate<br/>phase / base revision / schema / scope]
+    authority[最终意图校验与权限<br/>权限交集 / 冻结参数 / 撤销复验]
+    intent[Intent + approval 待办先留账<br/>operation / attempt / 批准决定后派发]
+    supervisor[EffectSupervisor<br/>有界叶子执行 / 任务树 / cancel / drain / join]
+    settle[Receipt 校验 + 唯一结算<br/>身份 / generation / 事务或 CAS / typed outcome]
+    proposal --> authority --> intent --> supervisor
+    authority -->|纯 value：无外部 IO| settle
   end
-  subgraph execution[领域核心：状态与下一步决定]
-    state[RunState / 身份 / 待办 / 等待状态]
-    reducer[状态机：输入 + 状态 → 决定与 effects]
-    hook[有序 Hook phases / 保留持久屏障]
-    intent[Effect intent：模型 / 工具 / 等待 / 提交]
-    result[终态 / 暂停 / 继续 / 失败]
-    apply[校验与应用 delta / 权限 / 持久屏障]
-    owner --> state --> reducer
-    reducer --> hook --> phase
-    outcome --> apply --> reducer
-    reducer --> intent
-    reducer --> result
+  handler --> proposal
+  phase --> proposal
+  step --> proposal
+
+  subgraph io[可替换的效果 adapter：实际 IO 在核心控制锁外]
+    direction LR
+    provider[ModelAdapter<br/>原生 wire / 流式协议 / usage<br/>Summary 和策略推理也可见计费]
+    tools[Tool / MCP / Job / Delivery adapter<br/>每项独立 receipt / Unknown<br/>限保留但继续排水与回收]
+    delegate[Agent.as_tool adapter<br/>父 Invocation → 独立 child Run<br/>Waiting 释放调度额度，lease 显式处理]
   end
-  subgraph context[上下文与证据]
-    journal[原始 Journal：消息 / 调用 / 结果 / 来源]
-    compiler[Context compiler：pin / 预算 / 合法工具边界]
-    trim[Trim：确定性后缀裁剪]
-    summary[Summary：可选额外模型请求]
-    archive[完整原文归档 / 分页回查]
-    projection[本轮模型视图 / 编译证明]
-    journal --> compiler
-    compiler --> trim --> projection
-    compiler --> summary --> projection
-    trim --> archive
-    summary --> archive
-    archive --> compiler
+  supervisor --> provider
+  supervisor --> tools
+  supervisor --> delegate
+  provider -->|原生结果与回执| settle
+  tools -->|逐 operation 回执| settle
+  delegate -->|child outcome 仅结算原调用| settle
+  delegate -->|同运行器 / 新 owner 与 journal| owner
+  settle -->|接纳的状态 / 下一步| owner
+  settle -->|回原 caller call ID / continuation| returned[Invocation 结果投影<br/>子输出是数据，不二次分派工具]
+  command -->|取消 / 按 owner 登记 fence| supervisor
+
+  subgraph durable[状态与证据：durable profile 的事实底座]
+    direction LR
+    journal[Journal + Artifact<br/>接纳记录 / 原文 / native 字段 / evidence refs<br/>按权限分页回取，retention 明确]
+    store[State / Inbox / Outbox / Checkpoint<br/>版本 / 事务 / CAS / lease / migrations<br/>控制面活性与显式存储健康]
+    memory[Memory<br/>长期事实 / 候选 / 来源治理<br/>独立于运行待办与摘要]
+    journal ~~~ store ~~~ memory
   end
-  subgraph effects[效果执行：adapter 层]
-    driver[IO driver / 请求生命周期 / 可观察事件]
-    model[ModelAdapter：原生工具协议 / 流式结果 / usage]
-    retry[重试分类 / 取消 / 不确定结果处理]
-    tools[Tool registry / schema / 分派]
-    approve[审批：请求 / 响应 / 冻结意图]
-    toolio[工具 IO：本地 / MCP / 子 Agent / Job]
-    receipt[Effect receipt：原始结果 / 因果链接]
-    intent --> driver
-    projection --> model
-    driver --> model
-    model <--> retry
-    driver --> tools --> approve --> callable
-    callable --> toolio --> receipt
-    toolio --> outcome
-    model --> receipt
-    receipt --> reducer
-    receipt --> journal
+  inbox -.耐久准入 / Pending.-> store
+  trigger -.决策与派发 outbox.-> store
+  intent -.提交屏障.-> store
+  settle -.receipt 与事实提交.-> store
+  settle -.原始证据.-> journal
+  journal -.授权读取.-> compiler
+  memory -.授权检索.-> compiler
+  compact -.候选产物 / CAS 安装.-> store
+
+  subgraph observe[只读观察与验证：不拥有执行状态]
+    views[状态快照 + cursor / 因果事件 / usage<br/>展示可补齐，关键事实不依赖 UI]
+    lab[TUI + headless 同一命令接口<br/>对照 / 故障注入 / 权限与证据 / 真实续做]
+    views --> lab
   end
-  subgraph durability[持久化与长寿状态]
-    store[事务 / CAS / lease / generation / migrations]
-    pending[交互待办 / 收据 / durable resume]
-    jobs[后台 Job / worker / 日志 cursor / outcome unknown]
-    memory[Memory：session / 长期事实 / 来源 / 治理]
-    vectors[可选向量 adapter]
-    checkpoint[Checkpoint：状态与已提交效果]
-    journal --> store
-    reducer --> checkpoint --> store
-    approve <--> pending
-    pending --> store
-    toolio --> jobs --> store
-    memory --> vectors
-    memory --> compiler
-    receipt --> memory
-  end
-  subgraph extensions[组合能力与资源]
-    skills[Skills / toolkit manifests / 延迟发现]
-    workflow[工作流 / branch / graph step]
-    children[Subagent：父子身份 / 传播 / 取消]
-    delegate[Agent.as_tool：委派子 Agent 的特殊 Tool]
-    persona[Character / Policies]
-    workspace[Workspace / pin / 附件 / 产物]
-    skills --> assembly
-    workflow --> request
-    children --> request
-    callable -.仅 Agent 委派工具.-> delegate --> children
-    persona --> policy
-    workspace --> compiler
-    toolio --> workspace
-  end
-  subgraph observation[观察与验证：不拥有执行状态]
-    events[只读事件流 / usage / 关联 ID / 错误]
-    tui[TUI：逐步执行 / 审批 / 证据 / 恢复观察]
-    conformance[Headless / Python-Rust 对照 / 故障注入]
-    driver --> events
-    reducer --> events
-    result --> events
-    events --> tui
-    conformance --> request
-    events --> conformance
-    tui -.同一命令接口.-> request
-  end
-  bridge[未来桥接 adapter：Protobuf framing 或 gRPC / PyO3 待评估]
-  host -.-> bridge -.-> request
-  sandbox[以后设计：进程 / WASI / 容器 / OS sandbox]
-  toolio -.安全执行边界待定.-> sandbox
+  owner -.只读投影.-> views
+  settle -.只读投影.-> views
+  returned -.只读状态.-> views
+
+  guard[所有生产模块尚未实现；M0 仅 scripted TUI<br/>晚到合法 receipt 留作对账，不推进旧 Run；Unknown 不盲重发<br/>外部效果回流需因果与触发预算；不承诺普遍无循环或远端 exactly-once]
+  lab ~~~ guard
+  store ~~~ guard
+
+  classDef activeNode fill:#edf5ff,stroke:#3776b5,color:#14293f,stroke-width:1.5px;
+  classDef callNode fill:#f5efff,stroke:#7954a7,color:#302144,stroke-width:1.5px;
+  classDef coreNode fill:#eaf7f3,stroke:#237d67,color:#14372d,stroke-width:1.8px;
+  classDef stateNode fill:#fff7e8,stroke:#a67526,color:#49371b,stroke-width:1.5px;
+  classDef neutralNode fill:#f4f6f9,stroke:#66778a,color:#253547,stroke-width:1.2px;
+  class source,listener,inbox,trigger activeNode;
+  class caller,endpoint,invocation,handler,delegate,returned callNode;
+  class command,proposal,authority,intent,supervisor,settle coreNode;
+  class journal,store,memory stateNode;
+  class clients,bridge,owner,phase,compiler,compact,step,provider,tools,views,lab,guard neutralNode;

@@ -27,3 +27,17 @@
 diff（Git 的空树基线）检查所有新文件，并保留原始失败信息。后续正常提交使用 scope=all。
 Rust 二进制入口和 draw 的上游图结果为 UNKNOWN；Cargo target、二进制闭包和测试调用已通过源码
 补查确认，再通过编译、按键测试和 PTY 验证。step 的影响分析为 LOW，调用方为 on_key。
+
+## 2026-10-23（America/Vancouver）：架构重整的验证
+
+本次交付为 PROPOSED 设计文档、架构图、ADR-0002 和细化的 BC/SEQ/AC；生产模块仍未实现。
+研究版本固定到 central-workspace `8f44525d646393c551ea4b093f397a2d887b9c56`，本项目采用判断见 [architecture.md](architecture.md)。
+
+- 三组独立设计复核覆盖主动准入/游标、Callable/子运行、Rust 资源/压缩。修正了无 Run 的消费落点、Pending→outbox 崩溃空档、payload 保留语义、审批等待先留账，以及 Drop/Unknown 的资源边界。
+- 总图为 2480×3000 原生可编辑 SVG；浏览器检查30个节点框、118个文字标签，无文字或画布溢出，并分区目视检查。详细图由 Mermaid CLI 12.0.0 解析导出，源文件与 SVG 一起保存。
+- 文档相对文件链接、10个 BC、8个 SEQ、16个 AC 身份已检查；生产验收保持 NOT_RUN。
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo test --workspace --locked --offline` 通过；5个现有 workbench 测试只证明 M0 未回归，不证明目标核心已实现。
+- GitNexus 绑定 OpenBox，在 `f606758` 基线上刷新本次文档；使用 scope=all 的完整 backend 输出检查，未依赖 CLI 仅列前15项的显示。变更为文档 section，风险 low、受影响执行流程0；另对 Git diff 确认 Rust 源码、Cargo manifest/lock 未改。
+
+机器验证摘要见 [architecture-review-20261023.json](evidence/architecture-review-20261023.json)。
+未请求真实模型、未执行上游测试，也没有进行生产 Listener、持久恢复或桥接验收。

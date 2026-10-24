@@ -10,7 +10,7 @@ Python 与 Rust 的持久化、provider wire、Protobuf 尚未做兼容性承诺
   AwaitingApproval/Completed/Denied。未知按键无动作；当前没有 JSON/wire 解析。
 - 输出：只读 trace、状态与模拟写计数。没有外部副作用、磁盘状态或模型请求。
 - 身份：fixture 内固定 run/call/source ID，仅用于查看因果关系，不是安全或持久身份。
-- AC-001/002：Agent Tool 调用和 Observer Hook 两种 fixture 达到同一审批点；提前 approve 无效；deny 后不能通过迟到 approve
+- AC-001/AC-002：Agent Tool 调用和 Observer Hook 两种 fixture 达到同一审批点；提前 approve 无效；deny 后不能通过迟到 approve
   继续；step 不能跨过等待；重复 step 不增加模拟写。
 - AC-003：按键驱动后的屏幕经 Ratatui TestBackend 验证；真实 PTY 退出恢复终端。
 - AC-008：被动 fixture 从 `agent.tool_call` 到 `tool.return` 保留相同 caller call ID；
@@ -36,6 +36,12 @@ AC-004（NOT_RUN）：用真实 producer 编码，独立严格 consumer 解码�
 原始结果、usage、原生 provider extension 与错误分类。provider 原生数据可按显式 extension
 策略 OPEN；决定执行/重试/审批的状态为 CLOSED/VERSIONED，不把未知状态解释成成功。
 
+审批绑定最终参数、资源、operation 与有效 policy revision；durable intent/approval 待办在暴露等待前提交，
+批准决定记录并复验后才派发。改变实际动作须重新校验和按需审批；ephemeral 待办不承诺重启恢复。
+无交互入口明确支持预授权、拒绝还是等待，不向不存在的 stdin 等回答。外部调用方不能伪造内部 receipt。
+AC-015（NOT_RUN）：测试原生工具两轮往返、Unicode 分块与内容保真、真实 adapter 的 executor/线程要求、
+保留输出上限后的持续 drain、取消/close/reap/join；分别报告 future 大小、实际执行栈和 debug/release。
+
 AC-005（NOT_RUN）：真实 provider wire、流式中断、工具并行/顺序、审批意图冻结、取消与
 发送后未知结果。先用严格 fixture 验证，再用真实模型验证需要模型参与的路径。
 
@@ -45,22 +51,49 @@ AC-005（NOT_RUN）：真实 provider wire、流式中断、工具并行/顺序�
 来源摘要。是否复用 Python DB 格式必须单独决定；未决定前只能使用独立命名空间。
 Rust 与 Python JSON/Protobuf 编码不同，不能直接假设哈希或 round-trip 等价。
 
+每个 Run/Invocation 独立提交权；逐 operation 留 intent/receipt。durable profile 的提交未确认不得发布耐久成功。
+ephemeral profile 显式不承诺 restart，不改变授权/身份规则。真实写效果若承诺可恢复，最小留账随之实现，
+不能等到完整 Memory/Jobs。合法迟到结果可归档/对账，不推进过期 generation，也不翻转终态。
+必要 effect Unknown 不得结算成功；实际资源额度按资源生命周期释放，不按 Run 终态自动释放。
+关键资源 future 的 Drop/abort/shutdown 同步归还 lane/lease 或显式 discard，不能依赖 detached 异步 cleanup
+才恢复关键资源。仍活跃工作受监督、保留对应额度或显式移交；本地资源已关与远端仍未知分别留账。
+AC-016（NOT_RUN）：并发首次初始化、CAS 冲突后重读重决策、busy 与损坏分类、长读/日志占 writer、
+heartbeat/取消/释放活性、部分兄弟工具已完成、receipt 后 checkpoint 前崩溃，以及发送后结果未知。
+另验 drop 未提交 transaction 后同 task 立即可写且原写未生效，abort/shutdown 无遗留关键 lease。
+
 AC-006（NOT_RUN）：崩溃在 effect 前、发送后、receipt 写前/后、checkpoint 前/后；
 冷重启、重复响应、外来回执、删除/重建存储、回退与迁移。任意远程效果不能泛称 exactly-once。
 
 ## BC-005：未来 Listener → Inbox → 核心（DESIGN_PENDING）
 
-Producer 为各 listener adapter；consumer 为统一输入准入/排队层和执行核心。
-规范表示需要 source identity、event ID/dedupe key、观测/发生时间、游标及负载来源。
-VERSIONED 事件 envelope；负载 OPEN 与否按来源定义。重连、背压、丢事件、去重冲突和
-触发预算必须可见。模型判断不获得新的工具权限。
+Producer 为 listener adapter；consumer 为 Inbox/TriggerPolicy，再交共同命令准入层。
+VERSIONED envelope 包含 source/event identity、source epoch（仅来源 ID 真正重置时）、subscription revision、
+发生/观察时间、payload ref、origin/causation；负载 OPEN 与否按来源定义。重连 generation 不进入稳定去重键。
+同 identity 不同 payload hash 是冲突；原始事件与每订阅 action 分开去重。
+payload 明确快照、可过期附件或失效通知。需保留内容在 ACK 前耐久接纳或可靠保留；引用失效产生明确 gap。
+失效通知恢复只重读当前状态，不承诺每次历史变化都可还原。
+
+源 ACK/cursor 确认耐久 Inbox 接纳，或按来源合同永久拒绝并留记录；累积 offset 只推进连续前缀。
+忽略/延后分别留结清原因/可发现的到期工作；直调能力由 Invocation 耐久接纳 activation；只有 Run 输入
+走 consumed checkpoint。执行与 delivery 另留结果。Pending→决策/outbox 同 Store 必须原子转换；
+跨资源保留可恢复 Pending，直到目标有幂等耐久接纳凭据。重派+幂等不承诺 exactly-once。
+非可重放 watcher 暴露 gap/重扫，不能虚构离线游标。
+目标若仅支持 ephemeral 接纳，不得把它当作耐久交付凭据；保留 Pending 或明确拒绝该保证。
+Running 目标只向已有 owner 交输入；Waiting 按等待合同匹配；终态/删除不能被迟到事件复活。
+排队后的 scope 撤销在效果准入复验，外部事件和模型判断不增加权限。
 
 AC-007（NOT_RUN）：同一事件重复/乱序、离线游标补齐、不可补齐本地事件、队列满、
 订阅撤销与取消。不以模拟按键证明真实 watcher，也不承诺关机期间零丢失。
 
+AC-014（NOT_RUN）：Inbox 接纳后/策略前崩溃、outbox 重派、ACK 连续前缀、相同事件两订阅、
+同 Run 同时唤醒与状态竞争、效果回流产生新事件、root 触发预算、满队列时停止与 heartbeat。
+另验决策已写但 outbox 尚未写时崩溃、payload 引用过期、失效通知与快照语义、无 Run 的直调/忽略/延后落点。
+因果标签不可得时只声明启发式防循环，不声称普遍保证。
+
 ## BC-006：未来 Callable / Observer → 能力结果（DESIGN_PENDING）
 
-Callable 从 Agent 工具分派取得参数和调用身份；Observer 从运行阶段或外部事件取得观察上下文。
+Callable 从 Agent/策略绑定的能力分派取得参数与调用身份；RuntimeObserver 从已有 Run 的 phase 取得 snapshot。
+外部事件先走 BC-005 的 TriggerPolicy，不直接伪装运行 phase。
 具体参数 schema、允许的 delta 和 phase 需在 M1 固定 Python 样例后定义。二者共用受控结果处理，
 不让 Hook 直接绕过审批或持久屏障。观察回调不隐式新建一次 Agent.run；普通 Tool.invoke 也不要求
 子 Agent。Agent.as_tool 的子运行单独保留父子身份、状态、continuation 与交互请求。
@@ -69,6 +102,45 @@ AC-009（NOT_RUN）：分别对照 Python Tool.invoke、RuntimeHook、Agent.as_t
 合法/非法参数、无模型的普通工具、phase 顺序、delta 应用、子运行完成/等待/失败与取消传播。
 目前 Rust 仅有 BC-001 的 scripted 场景，不以它代替真实 conformance。
 
+## BC-007：未来 Context compiler / compact ↔ Journal 与模型视图（DESIGN_PENDING）
+
+原始证据、运行 obligations、模型 view、Memory、展示投影分别持有身份。Trim 按合法 exchange/依赖边界选后缀，
+成本可证明单调时才二分，最后检查完整请求；不请求模型。Summary 是显式 Model Effect，绑定实际送入的
+source IDs/range、revision、config、generation、原文引用和 usage。保留旧摘要覆盖关系。
+
+第一版严格 revision/CAS 安装；冲突、取消或过期产物不得覆盖有效 view。安装同步更新 cursor、baseline、
+配置重注入状态；原文回取权限和 retention 需真实可用。原文与完成事实不因压缩删除或改写。
+AC-010（NOT_RUN）：至少三轮压缩夹新证据、用户改口、失败工具及重启；验证工具配对、native metadata、
+未完成事项、原文回取、实际任务产物和模型请求/费用。单独核取消后迟到摘要、双 writer、模型/config 变更。
+
+## BC-008：未来能力提案 ↔ 共同准入/结算核心（DESIGN_PENDING）
+
+普通 Callable 拥有 Invocation，不强制创建 Run/Context。phase Observer 只取得 owned snapshot 与受限 handles，
+提出允许的 delta/effect；不能直接改 RunState、批准自己或伪造 receipt。phase/base revision/generation、
+参数与权限校验后才接纳；持久屏障由核心拥有。外部 I/O 和递归 dispatch 不在控制锁内执行。
+
+AC-011（NOT_RUN）：同一确定性能力分别由普通 Tool、Observer/策略触发，授权、审批、outcome 与关联规则一致，
+模型请求为零；未知提案、错 phase、旧版本、越权、回调重入被拒。单 run 串行提交但慢 I/O 不堵控制面。
+
+## BC-009：未来 Agent.as_tool ↔ child Run / 父 Invocation（DESIGN_PENDING）
+
+先登记 delegation operation、child identity 和父 WaitSet 再启动子方。子方独立状态、journal、generation 和
+资源范围；权限取交集。等待采用状态快照+cursor或注册后复查终态，通知不承担事实持久性。
+等待释放调度/通用 Tool permit，实际效果额度和资源 lease 分别保留、移交或拒绝冲突；首版拒绝祖先会话重入。
+
+child 完成只结算原父 Invocation，不扫描其输出再执行工具。恢复找已有 child/receipt，不新建第二个子运行；
+子审批是同一对象的投影。父取消传播 owned 后代；异步清理受监督，迟到回执仅归档对账、不推进已取消父方。
+AC-012（NOT_RUN）：global/Tool 额度为1、同 session 重入、child 先完成后订阅、启动失败、并发两条审批、
+父初始化中取消、child 完成至父提交之间取消、重复恢复不双开/不重做、usage 不在父子重复累计。
+
+## BC-010：未来领域状态/事件 ↔ TUI、headless 与接入 adapter（DESIGN_PENDING）
+
+展示与 telemetry 是带 cursor 的只读投影；慢消费者可丢展示帧并补状态，但关键执行事实不依赖它。
+RuntimeObserver 使用 BC-008 的提案通道，不能与只读订阅混为同一接口。TUI 的操作通过受验证命令回入，
+订阅断开不隐式取消/移交执行权；这些行为需显式合同。终端控制字符与展示截断不修改原始证据。
+AC-013（NOT_RUN）：同一生产接口由TUI/headless调用；断线/重订阅、乱序/滞后、终态后迟到帧、无交互能力、
+foreign caller、展示注入均不改变执行事实。TUI fixture 通过不替代真实协议 producer/consumer 测试。
+
 ## 状态序列
 
 - **SEQ-001 / M0 / AC-001–003、008：** Ready → Running → AwaitingApproval → allow →
@@ -76,10 +148,21 @@ AC-009（NOT_RUN）：分别对照 Python Tool.invoke、RuntimeHook、Agent.as_t
   reset 是创建全新实验场景，不是 durable resume。
 - **SEQ-002 / 将来 / AC-005–006：** 发出 effect → 外部可能执行 → receipt → 持久提交 →
   restart/replay。不确定发送结果保留 UNKNOWN，必须查询或人工/adapter 特定协调，不能盲重发。
-- **SEQ-003 / 将来 / AC-007：** 接收事件 → 保存/去重 → 决策 → 创建或恢复执行 → 提交游标。
-  中途崩溃、重连、重复输入和订阅撤销分别验证。
-- **SEQ-004 / 将来 / AC-009：** Agent Tool 调用或运行阶段通知 → 构造能力上下文 →
-  能力结果/value/delta → 合法性与权限检查 → 应用/持久化 → 关联回执；Agent.as_tool 再进入子运行序列。
+- **SEQ-003 / 将来 / AC-007、014：** 验来源 → Inbox 唯一键+Pending → 源 ACK 连续前缀 →
+  决策+可恢复动作 → 忽略/延后落账，或按 activation/input ID 交付 Invocation/Run →
+  Invocation 耐久接纳或 Run checkpoint 确认 consumed → 执行/投递分别结算。
+  中途崩溃、重派、撤销和无可重放游标来源分别验证，不混成一次游标提交。
+- **SEQ-004 / 将来 / AC-009：** Agent Tool 调用或运行阶段通知 → 受限 snapshot/参数 →
+  纯 value/delta/效果提案 → 合法性与权限检查 → 必要的审批/留账 → 才执行 IO → 关联回执；
+  IO 型 handler 在 driver 中调用，不能在提案阶段先执行。Agent.as_tool 再进入子运行序列。
+- **SEQ-005 / 将来 / AC-011、015：** 普通调用 → Invocation → 最终 intent 校验/审批 →
+  按 profile 留账 → supervised dispatch（纯结果可跳过外部 IO）→ receipt → 结算原 call ID；不创建 Agent Run。
+- **SEQ-006 / 将来 / AC-012：** 父 Invocation/delegation+WaitSet → 独立 child → 父 Waiting/yield slot →
+  状态+cursor 等待 → child receipt → 原父调用一次结算；取消和重复恢复有独立负例。
+- **SEQ-007 / 将来 / AC-010：** 固定 revision/范围 → 编译预算 → Trim 或 Summary effect →
+  候选产物 → generation/config/revision/CAS 复核 → 原子安装 view+cursor+baseline；失败保留原有效状态。
+- **SEQ-008 / 将来 / AC-011、013：** phase snapshot → Observer proposal → gate → reducer/效果；
+  已提交事实 → 只读投影 → TUI/telemetry。用户操作另经命令准入，不从观察流回写。
 
 M0 的磁盘重启/远程部署为 N/A（实验状态按定义只在内存）；未来生产恢复、跨语言桥接、
 原生 provider、PuPu 正常/graph/subagent 与打包产物测试全部是 NOT_RUN，不属于 N/A。
