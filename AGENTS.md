@@ -1,10 +1,13 @@
-# Unchain Rust project instructions
+# OpenBox project instructions
 
 - This is a long-term parallel project. Do not claim Python parity from a scripted
   fixture or translate every Python class mechanically. Keep explicit per-module status.
-- Product intent: active event/listener entry and passive embedded-host entry feed
-  one execution core. Passive is provisionally SDK embedding; clarify its exact
-  host/protocol before finalizing the external interface.
+- Product intent: passive capabilities are Tools called by an Agent; active
+  capabilities observe runtime phases or external events and react by policy.
+  Use Callable/Observer as design vocabulary: Python's ActiveCapability and
+  PassiveCapability aliases use the opposite viewpoint. SDK/protocol embedding
+  is a separate integration concern. Ordinary Tool.invoke need not start an Agent;
+  Agent.as_tool is the nested-Agent case. Preserve this distinction in examples.
 - Start with docs/core-inventory.md, docs/architecture.md, docs/roadmap.md and
   docs/contracts.md. Sandbox design and Python bridge implementation are deferred.
 - Prefer a small interface over exposing provider/UI/transport internals. TUI and

@@ -1,13 +1,13 @@
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use openbox_lab::{App, Mode, Status, draw};
 use ratatui::{Terminal, backend::TestBackend};
 use std::io;
-use unchain_lab::{App, Mode, Status, draw};
 
 fn main() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "unchain-lab [--active] [--headless] [--deny]\nScripted local workbench; no model requests or external effects."
+            "openbox-lab [--active] [--headless] [--deny]\nScripted local workbench; no model requests or external effects."
         );
         return Ok(());
     }

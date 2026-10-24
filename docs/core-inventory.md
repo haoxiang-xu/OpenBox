@@ -4,6 +4,7 @@
 [机器清单](evidence/python-inventory.json)记录文件、行数、顶层定义与位置；
 [图查询证据](evidence/)记录概念查询和关键符号上下文。图发现存在上限，未命中不代表不存在。
 下面是按职责整理后的迁移单元，不是对 Python 目录逐一生成同名 Rust crate。
+源码路径均相对于固定版本的 [src/unchain/](https://github.com/haoxiang-xu/unchain/tree/d2aa98f54a9daa4862ba4cf529fe12406e380e34/src/unchain)。
 
 ## 一次任务如何流动
 
@@ -43,9 +44,23 @@
 
 ## 主动与被动的关系
 
-被动入口暂按“作为 SDK，由宿主调用”理解；外部最终是否还要 MCP/服务入口待明确。
-主动入口负责接收事件、过滤、去重、排队、唤醒，不负责另造模型执行逻辑。
-监听到事件不等于必须请求模型，也不等于可以自动执行有副作用的工具。
+用户确认的被动模式是：**能力作为 Tool，被 Agent 调用**。`tools/tool.py` 的
+`Tool.invoke()` 解析参数、调用具体函数并规范化结果；普通 Tool 不必启动另一个 Agent。
+`agent/agent.py:414` 的 `Agent.as_tool()` 则将一次子 Agent 委派包装为 Tool，返回状态、输出、
+continuation 和交互请求。这是一般 Tool 机制的一个用例。
+
+主动模式包括运行过程中的观察与响应：`RuntimeHook` 在 before_model、on_tool_call、
+on_context_limit 等阶段参与，产生受控 delta。外部文件/时间/事件监听是另一个 adapter 层，
+需要过滤、去重、排队与唤醒策略。观察到事件不等于必须请求模型，也不自动授予工具权限。
+
+命名需特别注意：Python `capabilities/__init__.py` 的 `ActiveCapability` 是有 `invoke()` 的
+协议；`PassiveCapability` 别名指向 RuntimeHarness，`RuntimeHook` 又别名到它。这与用户本轮
+描述的主动/被动视角相反。Rust 目标设计使用 **Callable / Observer** 表达，不改 Python API。
+两者通过受控结果/delta 接回运行状态；SDK、Python facade、Protobuf 是接入方式，不定义被动模式。
+
+直接来源：[Tool.invoke](https://github.com/haoxiang-xu/unchain/blob/d2aa98f54a9daa4862ba4cf529fe12406e380e34/src/unchain/tools/tool.py)、
+[Agent.as_tool](https://github.com/haoxiang-xu/unchain/blob/d2aa98f54a9daa4862ba4cf529fe12406e380e34/src/unchain/agent/agent.py#L414)、
+[Capability / Hook 别名](https://github.com/haoxiang-xu/unchain/blob/d2aa98f54a9daa4862ba4cf529fe12406e380e34/src/unchain/capabilities/__init__.py)。
 
 已核对的 Python 基线有 `RuntimeEventBridge`（运行事件规范化）、Hook（阶段观察）、
 Character 决策/日程规则、持久 Jobs。尚不能据此声称已有一个通用、可恢复的外部 listener 调度层。

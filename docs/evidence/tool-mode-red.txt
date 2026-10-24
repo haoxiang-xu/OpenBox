@@ -1,0 +1,34 @@
+   Compiling unchain-lab v0.0.1 (/Users/red/Desktop/GITRepo/unchain-rs/apps/unchain-lab)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.25s
+     Running unittests src/lib.rs (target/debug/deps/unchain_lab-d7b3a95d11359542)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/unchain_lab-178d1c176b96891b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/workbench.rs (target/debug/deps/workbench-c6487da288c6a3c3)
+
+running 1 test
+test passive_fixture_is_an_agent_tool_call_with_a_correlated_return ... FAILED
+
+failures:
+
+---- passive_fixture_is_an_agent_tool_call_with_a_correlated_return stdout ----
+
+thread 'passive_fixture_is_an_agent_tool_call_with_a_correlated_return' (6289435) panicked at apps/unchain-lab/tests/workbench.rs:9:5:
+assertion failed: app.trace()[0].contains("agent.tool_call call=caller-tool-1")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    passive_fixture_is_an_agent_tool_call_with_a_correlated_return
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test workbench`

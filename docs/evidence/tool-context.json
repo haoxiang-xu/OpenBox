@@ -1,0 +1,188 @@
+{
+  "status": "found",
+  "symbol": {
+    "uid": "Class:src/unchain/tools/tool.py:Tool",
+    "name": "Tool",
+    "kind": "Class",
+    "filePath": "src/unchain/tools/tool.py",
+    "startLine": 30,
+    "endLine": 419
+  },
+  "epistemic": "exact",
+  "incoming": {
+    "extends": [
+      {
+        "uid": "Class:tests/context_v2/test_tool_handler_registry.py:ToolSubclass",
+        "name": "ToolSubclass",
+        "filePath": "tests/context_v2/test_tool_handler_registry.py"
+      }
+    ],
+    "imports": [
+      {
+        "uid": "File:src/unchain/character/tools.py",
+        "name": "tools.py",
+        "filePath": "src/unchain/character/tools.py"
+      },
+      {
+        "uid": "File:src/unchain/context/provider_toolkit.py",
+        "name": "provider_toolkit.py",
+        "filePath": "src/unchain/context/provider_toolkit.py"
+      },
+      {
+        "uid": "File:src/unchain/input/human_input.py",
+        "name": "human_input.py",
+        "filePath": "src/unchain/input/human_input.py"
+      },
+      {
+        "uid": "File:src/unchain/kernel/model_tool_boundary.py",
+        "name": "model_tool_boundary.py",
+        "filePath": "src/unchain/kernel/model_tool_boundary.py"
+      },
+      {
+        "uid": "File:src/unchain/skills/tools.py",
+        "name": "tools.py",
+        "filePath": "src/unchain/skills/tools.py"
+      },
+      {
+        "uid": "File:src/unchain/toolkits/mcp.py",
+        "name": "mcp.py",
+        "filePath": "src/unchain/toolkits/mcp.py"
+      },
+      {
+        "uid": "File:src/unchain/tools/decorators.py",
+        "name": "decorators.py",
+        "filePath": "src/unchain/tools/decorators.py"
+      },
+      {
+        "uid": "File:src/unchain/tools/discovery.py",
+        "name": "discovery.py",
+        "filePath": "src/unchain/tools/discovery.py"
+      },
+      {
+        "uid": "File:src/unchain/tools/exposure.py",
+        "name": "exposure.py",
+        "filePath": "src/unchain/tools/exposure.py"
+      },
+      {
+        "uid": "File:src/unchain/tools/handler_registry.py",
+        "name": "handler_registry.py",
+        "filePath": "src/unchain/tools/handler_registry.py"
+      },
+      {
+        "uid": "File:src/unchain/tools/prompting.py",
+        "name": "prompting.py",
+        "filePath": "src/unchain/tools/prompting.py"
+      },
+      {
+        "uid": "File:src/unchain/tools/toolkit.py",
+        "name": "toolkit.py",
+        "filePath": "src/unchain/tools/toolkit.py"
+      }
+    ]
+  },
+  "outgoing": {
+    "has_method": [
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool.__call__",
+        "name": "__call__",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool.__init__#20",
+        "name": "__init__",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool._construct_output_policy#1",
+        "name": "_construct_output_policy",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool._construct_parameters#1",
+        "name": "_construct_parameters",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool._construct_provider_native_specs#1",
+        "name": "_construct_provider_native_specs",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool._construct_required_betas#1",
+        "name": "_construct_required_betas",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool._infer_parameters_from_func#1",
+        "name": "_infer_parameters_from_func",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool._parameters_json_schema#0",
+        "name": "_parameters_json_schema",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool._parse_arguments#1",
+        "name": "_parse_arguments",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool._provider_native_spec#1",
+        "name": "_provider_native_spec",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool.execute#1",
+        "name": "execute",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool.from_callable#20",
+        "name": "from_callable",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool.invoke#2",
+        "name": "invoke",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool.required_betas_for#1",
+        "name": "required_betas_for",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool.to_json#0",
+        "name": "to_json",
+        "filePath": "src/unchain/tools/tool.py"
+      },
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool.to_provider_json#1",
+        "name": "to_provider_json",
+        "filePath": "src/unchain/tools/tool.py"
+      }
+    ]
+  },
+  "typed_properties": [
+    {
+      "uid": "Property:src/unchain/kernel/model_tool_boundary.py:FinalModelToolIdentity.tool",
+      "name": "tool",
+      "filePath": "src/unchain/kernel/model_tool_boundary.py",
+      "declaredType": "Tool"
+    },
+    {
+      "uid": "Property:src/unchain/tools/handler_registry.py:DurableToolHandlerResolution._tool",
+      "name": "_tool",
+      "filePath": "src/unchain/tools/handler_registry.py",
+      "declaredType": "Tool"
+    },
+    {
+      "uid": "Property:src/unchain/tools/handler_registry.py:_RegistrationRecord.tool",
+      "name": "tool",
+      "filePath": "src/unchain/tools/handler_registry.py",
+      "declaredType": "Tool"
+    }
+  ],
+  "processes": []
+}

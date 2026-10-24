@@ -10,9 +10,11 @@ Python 与 Rust 的持久化、provider wire、Protobuf 尚未做兼容性承诺
   AwaitingApproval/Completed/Denied。未知按键无动作；当前没有 JSON/wire 解析。
 - 输出：只读 trace、状态与模拟写计数。没有外部副作用、磁盘状态或模型请求。
 - 身份：fixture 内固定 run/call/source ID，仅用于查看因果关系，不是安全或持久身份。
-- AC-001/002：两种入口达到同一审批点；提前 approve 无效；deny 后不能通过迟到 approve
+- AC-001/002：Agent Tool 调用和 Observer Hook 两种 fixture 达到同一审批点；提前 approve 无效；deny 后不能通过迟到 approve
   继续；step 不能跨过等待；重复 step 不增加模拟写。
 - AC-003：按键驱动后的屏幕经 Ratatui TestBackend 验证；真实 PTY 退出恢复终端。
+- AC-008：被动 fixture 从 `agent.tool_call` 到 `tool.return` 保留相同 caller call ID；
+  仅证明实验 trace，不证明真实 Tool schema、分派或 Python 协议兼容。
 
 ## BC-002：未来 Python ↔ Rust（DESIGN_PENDING，未实现）
 
@@ -56,15 +58,28 @@ VERSIONED 事件 envelope；负载 OPEN 与否按来源定义。重连、背压�
 AC-007（NOT_RUN）：同一事件重复/乱序、离线游标补齐、不可补齐本地事件、队列满、
 订阅撤销与取消。不以模拟按键证明真实 watcher，也不承诺关机期间零丢失。
 
+## BC-006：未来 Callable / Observer → 能力结果（DESIGN_PENDING）
+
+Callable 从 Agent 工具分派取得参数和调用身份；Observer 从运行阶段或外部事件取得观察上下文。
+具体参数 schema、允许的 delta 和 phase 需在 M1 固定 Python 样例后定义。二者共用受控结果处理，
+不让 Hook 直接绕过审批或持久屏障。观察回调不隐式新建一次 Agent.run；普通 Tool.invoke 也不要求
+子 Agent。Agent.as_tool 的子运行单独保留父子身份、状态、continuation 与交互请求。
+
+AC-009（NOT_RUN）：分别对照 Python Tool.invoke、RuntimeHook、Agent.as_tool；覆盖调用与回执关联、
+合法/非法参数、无模型的普通工具、phase 顺序、delta 应用、子运行完成/等待/失败与取消传播。
+目前 Rust 仅有 BC-001 的 scripted 场景，不以它代替真实 conformance。
+
 ## 状态序列
 
-- **SEQ-001 / M0 / AC-001–003：** Ready → Running → AwaitingApproval → allow →
+- **SEQ-001 / M0 / AC-001–003、008：** Ready → Running → AwaitingApproval → allow →
   模拟回执 → Completed；或 deny → Denied，模拟写为零。重复 step / 迟到 approve 不改变终态。
   reset 是创建全新实验场景，不是 durable resume。
 - **SEQ-002 / 将来 / AC-005–006：** 发出 effect → 外部可能执行 → receipt → 持久提交 →
   restart/replay。不确定发送结果保留 UNKNOWN，必须查询或人工/adapter 特定协调，不能盲重发。
 - **SEQ-003 / 将来 / AC-007：** 接收事件 → 保存/去重 → 决策 → 创建或恢复执行 → 提交游标。
   中途崩溃、重连、重复输入和订阅撤销分别验证。
+- **SEQ-004 / 将来 / AC-009：** Agent Tool 调用或运行阶段通知 → 构造能力上下文 →
+  能力结果/value/delta → 合法性与权限检查 → 应用/持久化 → 关联回执；Agent.as_tool 再进入子运行序列。
 
 M0 的磁盘重启/远程部署为 N/A（实验状态按定义只在内存）；未来生产恢复、跨语言桥接、
 原生 provider、PuPu 正常/graph/subagent 与打包产物测试全部是 NOT_RUN，不属于 N/A。

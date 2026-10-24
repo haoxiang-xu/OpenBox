@@ -1,15 +1,17 @@
-# Unchain Rust
+# OpenBox
 
-A gradual Rust implementation and design workbench for [Unchain](https://github.com/haoxiang-xu/unchain).
+OpenBox is a long-term Rust redesign of [Unchain](https://github.com/haoxiang-xu/unchain), developed component by component.
 
-**长期并行项目，按模块推进，不设整库重写截止日期。** 主动监听触发与被动宿主调用共享一套执行语义；迁移过程中重新整理模块职责、数据流和恢复规则。
+**长期并行项目，按模块推进，不设整库重写截止日期。** 能力既可主动观察并响应，也可作为 Tool 被 Agent 调用；迁移过程中重新整理共享的执行语义、数据流和恢复规则。
 
-本轮建立的是设计基线和 **scripted TUI 实验台**。它不是已经迁移好的 Agent runtime；真实模型、外部监听、持久恢复和 Python 桥接仍在后续阶段。
+**第一步：整体盘点、架构整理、建立独立仓库。** 这一阶段先把现有行为、职责边界、复用选择和对照标准讲清楚，再逐个组件实施。
+
+仓库附带一个 **scripted TUI 实验雏形**，供后续观察流程使用。当前生产模块尚未迁移；真实模型、外部监听、持久恢复和 Python 桥接仍在后续阶段。
 
 ## 先看这几份材料
 
 - [核心逻辑盘点](docs/core-inventory.md)：Python 当前有什么、每个模块负责什么、迁移时不能丢什么。
-- [架构总图](docs/architecture.md)：两个入口、一套核心，以及上下文、工具、持久化、记忆之间的关系。
+- [架构总图](docs/architecture.md)：Callable／Observer 两种能力模式，以及上下文、工具、持久化、记忆之间的关系。
 - [开源复用与依赖选择](docs/reuse.md)：逐库研究，区分 crate、fork、源码引入和离线 vendor。
 - [持续迁移路线](docs/roadmap.md)：每次一小块，以行为对照通过为完成标准。
 - [边界与兼容测试](docs/contracts.md)：TUI 直连、未来 Python/Protobuf 桥接、恢复和副作用规则。
@@ -23,14 +25,14 @@ Python 参考版本固定为 `dev@d2aa98f54a9daa4862ba4cf529fe12406e380e34`。
 需要 Rust stable：
 
 ```sh
-cargo run -p unchain-lab
-cargo run -p unchain-lab -- --active --headless
-cargo run -p unchain-lab -- --headless --deny
+cargo run -p openbox-lab
+cargo run -p openbox-lab -- --active --headless
+cargo run -p openbox-lab -- --headless --deny
 cargo test --workspace --locked
 ```
 
-`1` 选择 SDK 输入场景，`2` 选择监听事件场景；空格逐步推进，`y/n` 处理实验审批，`r` 重置，`q` 退出。
-两个输入场景都使用本地预设数据，没有模型请求、真实文件写入或外部监听。测试和 TUI 共用同一个 Rust 场景驱动器；不需要先接 Protobuf。
+`1` 选择 Agent 调用 Tool 的场景，`2` 选择运行阶段 Observer/Hook 场景；空格逐步推进，`y/n` 处理实验审批，`r` 重置，`q` 退出。
+两个场景都使用本地预设数据，没有模型请求、真实文件写入或外部监听。Tool 场景保留调用与返回的关联 ID；它只是演示流程，尚未实现真实 Tool 分派。测试和 TUI 共用同一个 Rust 场景驱动器；不需要先接 Protobuf。
 
 当前只引入 Ratatui、Crossterm 及其锁定的传递依赖。后续开源模块按评估记录逐项接入，不预装所有候选框架。
 

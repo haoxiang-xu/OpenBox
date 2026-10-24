@@ -1,28 +1,29 @@
-   Compiling unchain-lab v0.0.1 (/Users/red/Desktop/GITRepo/unchain-rs/apps/unchain-lab)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.20s
-     Running unittests src/lib.rs (target/debug/deps/unchain_lab-d7b3a95d11359542)
+   Compiling openbox-lab v0.0.1 (/Users/red/Desktop/GITRepo/OpenBox/apps/openbox-lab)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.10s
+     Running unittests src/lib.rs (target/debug/deps/openbox_lab-bde96d22b1d00dcb)
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running unittests src/main.rs (target/debug/deps/unchain_lab-178d1c176b96891b)
+     Running unittests src/main.rs (target/debug/deps/openbox_lab-53eb616738e41263)
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running tests/workbench.rs (target/debug/deps/workbench-c6487da288c6a3c3)
+     Running tests/workbench.rs (target/debug/deps/workbench-89fbf72cb30e85d9)
 
-running 4 tests
-test denied_approval_never_records_a_write_and_cannot_be_later_overridden ... ok
+running 5 tests
 test premature_approval_has_no_authority_and_mode_change_resets_the_run ... ok
+test denied_approval_never_records_a_write_and_cannot_be_later_overridden ... ok
+test passive_fixture_is_an_agent_tool_call_with_a_correlated_return ... ok
 test both_entry_modes_reach_the_same_approval_gate_and_keep_evidence ... ok
 test key_driven_state_changes_are_visible_through_the_terminal_backend ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-   Doc-tests unchain_lab
+   Doc-tests openbox_lab
 
 running 0 tests
 

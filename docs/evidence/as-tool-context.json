@@ -1,0 +1,38 @@
+{
+  "status": "found",
+  "symbol": {
+    "uid": "Method:src/unchain/agent/agent.py:Agent.as_tool#3",
+    "name": "as_tool",
+    "kind": "Method",
+    "filePath": "src/unchain/agent/agent.py",
+    "startLine": 416,
+    "endLine": 441
+  },
+  "epistemic": "exact",
+  "incoming": {
+    "has_method": [
+      {
+        "uid": "Class:src/unchain/agent/agent.py:Agent",
+        "name": "Agent",
+        "filePath": "src/unchain/agent/agent.py"
+      }
+    ],
+    "calls": [
+      {
+        "uid": "Function:tests/test_kernel_agent.py:test_kernel_agent_as_tool_wraps_kernel_result",
+        "name": "test_kernel_agent_as_tool_wraps_kernel_result",
+        "filePath": "tests/test_kernel_agent.py"
+      }
+    ]
+  },
+  "outgoing": {
+    "calls": [
+      {
+        "uid": "Method:src/unchain/tools/tool.py:Tool.from_callable#20",
+        "name": "from_callable",
+        "filePath": "src/unchain/tools/tool.py"
+      }
+    ]
+  },
+  "processes": []
+}

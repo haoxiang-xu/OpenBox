@@ -1,8 +1,12 @@
 {
+  "binary": "openbox-lab",
+  "input": "2 + five spaces + n + q",
   "exit_code": 0,
+  "input_sent": true,
   "terminal_attributes_restored": true,
   "entered_alternate_screen": true,
   "left_alternate_screen": true,
-  "input": "active fixture -> five steps -> deny -> quit",
-  "note": "Actual PTY interaction with compiled binary; scripted scenario, no real external effects."
+  "observer_fixture_visible": true,
+  "denial_event_visible": true,
+  "note": "Status rendering is asserted through TestBackend/headless; PTY output is incremental terminal drawing."
 }

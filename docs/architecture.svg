@@ -1,29 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="2600" height="1900" viewBox="0 0 2600 1900" role="img" aria-labelledby="title desc">
-<title id="title">Unchain Rust 目标架构：主动监听与被动调用共享执行核心</title>
+<title id="title">OpenBox 目标架构：主动观察响应与作为 Tool 被 Agent 调用</title>
 <desc id="desc">生产模块为待实现设计；当前只交付本地脚本 TUI 实验台。二十个 Python 核心职责与未来 Rust 模块关系，详情见 core-inventory.md。</desc>
 <style>text{font-family:Arial,'PingFang SC',sans-serif;fill:#17252e}.title{font-size:44px;font-weight:700}.sub{font-size:23px;fill:#4b5d69}.h{font-size:28px;font-weight:700}.label{font-size:24px;font-weight:600}.small{font-size:21px;fill:#455965}.tiny{font-size:19px;fill:#455965}.edge{fill:none;stroke:#71818b;stroke-width:3;marker-end:url(#arrow)}.panel{fill:#f4f7f9;stroke:#cbd5dd;stroke-width:2}.node{fill:white;stroke:#d6dfe4;stroke-width:1.5}.lab{fill:#e8f5ee;stroke:#6d9f83;stroke-width:2}.later{fill:#fff5e6;stroke:#caab7a;stroke-width:2}</style>
 <defs><marker id="arrow" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8" fill="#71818b"/></marker></defs>
 <rect width="2600" height="1900" fill="#ffffff"/>
-<text x="60" y="67" class="title">Unchain Rust · 两个入口，一套执行核心</text>
+<text x="60" y="67" class="title">OpenBox · Callable / Observer，共享执行语义</text>
 <text x="60" y="110" class="sub">目标设计｜生产 Rust 模块逐项复刻；当前已实现的是 M0 本地脚本实验台，不代表 Python parity 已通过</text>
 <rect x="60" y="155" width="1190" height="245" rx="14" class="panel"/>
-<text x="85" y="198" class="h">主动入口 · 事件驱动</text>
+<text x="85" y="198" class="h">主动能力 · 观察并响应（Observer）</text>
 <rect x="85" y="220" width="560" height="76" rx="8" class="node"/>
-<text x="101" y="251" class="label">Listener adapters</text>
-<text x="101" y="280" class="small">文件 / 时间 / 外部事件；具体来源逐项接入</text>
+<text x="101" y="251" class="label">运行阶段 Hook / 外部事件 adapter</text>
+<text x="101" y="280" class="small">before_model 等阶段；外部 watcher 后续接入</text>
 <rect x="665" y="220" width="560" height="76" rx="8" class="node"/>
-<text x="681" y="251" class="label">Inbox + 触发策略</text>
-<text x="681" y="280" class="small">身份 / 游标 / 去重 / 有界排队 / 是否调用模型</text>
-<text x="85" y="360" class="small">监听事件 ≠ 模型常驻；触发许可 ≠ 工具执行授权</text>
+<text x="681" y="251" class="label">观察上下文 + 响应策略</text>
+<text x="681" y="280" class="small">运行内响应；外部来源另需 inbox / 去重 / 游标</text>
+<text x="85" y="360" class="small">Hook 可在当前执行中返回 delta；观察事件不自动触发模型或授予工具权限</text>
 <rect x="1310" y="155" width="1230" height="245" rx="14" class="panel"/>
-<text x="1335" y="198" class="h">被动入口 · 宿主调用（暂按 SDK 理解）</text>
+<text x="1335" y="198" class="h">被动能力 · 作为 Tool 被 Agent 调用（Callable）</text>
 <rect x="1335" y="220" width="570" height="76" rx="8" class="node"/>
-<text x="1351" y="251" class="label">宿主 / Python / PuPu / 其他软件</text>
-<text x="1351" y="280" class="small">调用、继续、取消、观察；最终协议接口待明确</text>
+<text x="1351" y="251" class="label">Agent 选择工具 → Tool.invoke</text>
+<text x="1351" y="280" class="small">工具名 / 参数 / call ID / 受限运行上下文</text>
 <rect x="1925" y="220" width="590" height="76" rx="8" class="node"/>
-<text x="1941" y="251" class="label">边缘适配层</text>
-<text x="1941" y="280" class="small">Rust 直调；后续 Python 桥接 / 协议服务</text>
-<text x="1335" y="360" class="small">TUI 和未来 Python facade 都是调用方；领域核心不依赖终端或 Protobuf</text>
+<text x="1941" y="251" class="label">能力结果 → value / delta / 关联回执</text>
+<text x="1941" y="280" class="small">普通工具无需启动子 Agent；Agent.as_tool 才委派</text>
+<text x="1335" y="360" class="small">SDK / Python / Protobuf 是独立接入方式；不定义“被动”模式</text>
 <path d="M 950 400 L 950 440 L 1300 440 L 1300 470" class="edge"/>
 <path d="M 1925 400 L 1925 440 L 1300 440" class="edge"/>
 <rect x="60" y="470" width="770" height="625" rx="14" class="panel"/>
@@ -50,11 +50,11 @@
 <rect x="915" y="470" width="770" height="625" rx="14" class="panel"/>
 <text x="940" y="513" class="h">共享领域核心 · C01 / C02 / C03 / C08</text>
 <rect x="940" y="540" width="720" height="76" rx="8" class="node"/>
-<text x="956" y="571" class="label">RunRequest / ResumeRequest → Agent 装配</text>
-<text x="956" y="600" class="small">工具目录、模块配置、模型选择、范围与预算</text>
+<text x="956" y="571" class="label">能力上下文 / 分派 / 受控结果应用</text>
+<text x="956" y="600" class="small">Callable 与 Observer 共用权限、delta 与回执规则</text>
 <rect x="940" y="640" width="720" height="76" rx="8" class="node"/>
 <text x="956" y="671" class="label">RunState + 单一执行所有权</text>
-<text x="956" y="700" class="small">运行 / attempt / operation 身份、待办、取消</text>
+<text x="956" y="700" class="small">按需 run/resume 与 Agent 装配；身份、待办、取消</text>
 <rect x="940" y="740" width="720" height="76" rx="8" class="node"/>
 <text x="956" y="771" class="label">状态机 + 有序 Hook phases</text>
 <text x="956" y="800" class="small">输入与状态 → 下一步决定；保留持久提交屏障</text>

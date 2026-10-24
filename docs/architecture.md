@@ -1,10 +1,16 @@
-# 两个入口，一套执行核心
+# Callable / Observer，共享执行语义
 
 本页是 **目标设计草图**。Python 已有能力见 [盘点](core-inventory.md)；Rust 当前只有 M0 本地场景实验台。
 图中的生产模块、真实监听、Provider、存储和桥接均待逐项实现，不代表现在已可用。
 
-主动与被动描述“谁发起一次推进”，不是两种互不相干的 Agent。
-内部 Hook 观察与外部监听也要区分：前者围绕一次执行发生，后者负责决定何时发起或恢复执行。
+用户确认的“被动”是 **作为 Tool 被 Agent 调用**。普通 `Tool.invoke()` 执行能力并返回结果，
+不必启动子 Agent；`Agent.as_tool()` 才是把 Agent 委派包装成 Tool 的情况。
+“主动”是观察并按策略响应，包括运行阶段 Hook；外部监听作为后续 adapter，负责事件准入与触发。
+Hook 在已有执行中参与，不是每次通知都新开一轮 Agent，也不是每次都请求模型。
+
+目标设计称它们为 **Callable / Observer**。Python 当前 `ActiveCapability`（invoke）和
+`PassiveCapability`/`RuntimeHook`（阶段观察）采用相反的命名视角，见[源码盘点](core-inventory.md)。
+SDK/Python/Protobuf 是独立接入方式；迁移不直接改动 Python 的这些公共名称。
 
 ![目标架构总图：生产模块待逐项实现，当前为 M0 实验台](architecture.svg)
 
@@ -14,22 +20,31 @@
 
 ```mermaid
 flowchart TB
-  subgraph entry[输入入口]
+  subgraph capability[能力双模式：调用与观察]
     direction LR
-    sdk[被动入口：宿主 / SDK 调用]
-    host[未来：Python SDK / PuPu / 其他宿主]
+    caller[Agent 发出工具调用：参数 / call ID]
+    callable[被动 Callable：Tool.invoke]
+    phase[运行阶段：before_model / on_tool_call 等]
+    observer[主动 Observer：运行阶段 Hook 响应]
+    capcontext[受限能力上下文 / scope / 资源]
+    outcome[规范化能力结果：value / delta]
+    caller --> callable --> capcontext
+    phase --> observer --> capcontext
+    capcontext --> outcome
+  end
+  subgraph entry[运行入口与外部事件：独立于能力模式]
+    host[宿主 / TUI / 未来 Python 接入]
     source[主动入口：文件 / 时间 / 外部事件]
-    listener[Listener adapters：接收与重连]
+    listener[未来 Listener adapters：接收与重连]
     inbox[输入 inbox：身份 / 游标 / 去重 / 有界排队]
-    host -.未来桥接.-> sdk
     source --> listener --> inbox
   end
-  subgraph orchestration[编排层：同一个运行入口]
+  subgraph orchestration[编排层：按需创建或恢复运行]
     request[规范化 RunRequest / ResumeRequest]
     policy[触发过滤 / 权限 / 预算 / 是否值得打扰]
     assembly[Agent 定义 / 工具目录 / 模块装配]
     owner[运行所有权 / 并发额度 / 取消]
-    sdk --> request
+    host --> request
     inbox --> policy --> request
     request --> assembly --> owner
   end
@@ -39,8 +54,10 @@ flowchart TB
     hook[有序 Hook phases / 保留持久屏障]
     intent[Effect intent：模型 / 工具 / 等待 / 提交]
     result[终态 / 暂停 / 继续 / 失败]
+    apply[校验与应用 delta / 权限 / 持久屏障]
     owner --> state --> reducer
-    reducer <--> hook
+    reducer --> hook --> phase
+    outcome --> apply --> reducer
     reducer --> intent
     reducer --> result
   end
@@ -70,7 +87,9 @@ flowchart TB
     projection --> model
     driver --> model
     model <--> retry
-    driver --> tools --> approve --> toolio --> receipt
+    driver --> tools --> approve --> callable
+    callable --> toolio --> receipt
+    toolio --> outcome
     model --> receipt
     receipt --> reducer
     receipt --> journal
@@ -95,11 +114,13 @@ flowchart TB
     skills[Skills / toolkit manifests / 延迟发现]
     workflow[工作流 / branch / graph step]
     children[Subagent：父子身份 / 传播 / 取消]
+    delegate[Agent.as_tool：委派子 Agent 的特殊 Tool]
     persona[Character / Policies]
     workspace[Workspace / pin / 附件 / 产物]
     skills --> assembly
     workflow --> request
     children --> request
+    callable -.仅 Agent 委派工具.-> delegate --> children
     persona --> policy
     workspace --> compiler
     toolio --> workspace
@@ -120,6 +141,7 @@ flowchart TB
   host -.-> bridge -.-> request
   sandbox[以后设计：进程 / WASI / 容器 / OS sandbox]
   toolio -.安全执行边界待定.-> sandbox
+
 ```
 
 详细图独立源文件：[architecture.mmd](architecture.mmd)，已用 Mermaid CLI 12.0.0 解析并导出。
@@ -127,8 +149,9 @@ flowchart TB
 
 ## 模块接口先于进程划分
 
-核心接口希望收敛为“提交输入、推进/恢复、观察事件、取消”，具体方法在首个真实 slice 后定。
-模型调用、工具 IO、存储、时钟和监听源作为 adapter 注入。TUI 与 Python bridge 都是调用方，
+能力接口需明确“工具调用或阶段通知 → 受限上下文 → value/delta → 校验与回执”；
+Agent 运行接口另提供提交、推进/恢复、观察和取消，具体类型在首个真实 slice 后定。
+普通能力调用不强制经过模型循环。模型调用、工具 IO、存储、时钟和监听源作为 adapter 注入。TUI 与 Python bridge 都是调用方，
 领域核心不依赖终端、Protobuf、Flask 或某家模型 SDK 的类型。
 
 先在同进程 Rust 中验证这些接口，不预先拆成几十个空 crate。出现真实独立 adapter 和

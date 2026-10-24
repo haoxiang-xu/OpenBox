@@ -86,10 +86,10 @@ impl App {
         self.status = Status::Running;
         let event = match self.cursor {
             0 => match self.mode {
-                Mode::Passive => "host.request source=scripted-sdk-fixture",
-                Mode::Active => "listener.received source=scripted-event-fixture",
+                Mode::Passive => "agent.tool_call call=caller-tool-1 source=scripted-agent",
+                Mode::Active => "observer.phase before_model source=scripted-runtime-hook",
             },
-            1 => "run.started id=lab-run-1; shared scenario driver",
+            1 => "capability.activated id=lab-run-1; shared scenario driver",
             2 => "model.scripted; no network request",
             3 => "evidence.observed source=lab-source-1 evidence=E42",
             4 => {
@@ -102,7 +102,10 @@ impl App {
             }
             _ => {
                 self.status = Status::Completed;
-                "run.completed; original evidence=E42 remains visible"
+                match self.mode {
+                    Mode::Passive => "tool.return call=caller-tool-1 evidence=E42",
+                    Mode::Active => "observer.completed; original evidence=E42 remains visible",
+                }
             }
         };
         self.trace.push(event.into());
@@ -121,10 +124,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let status = format!("{:?}", app.status).to_uppercase();
     frame.render_widget(
         Paragraph::new(format!(
-            "{mode} / {status} / simulated writes: {}\nTwo entry modes, one local workbench.",
+            "{mode} / {status} / simulated writes: {}\nCallable / Observer: one local workbench.",
             app.effects
         ))
-        .block(Block::bordered().title(" Unchain Rust Lab - Scripted fixture ")),
+        .block(Block::bordered().title(" OpenBox Lab - Scripted fixture ")),
         header,
     );
     let [timeline, scope] =
@@ -141,9 +144,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
         timeline,
     );
     frame.render_widget(Paragraph::new(
-        "READY\nLocal TUI + headless tests\n\nSCRIPTED\nListener / model / tools\n\nPLANNED\nProduction kernel\nReal providers + watchers\nDurable resume + Python bridge"
+        "READY\nLocal TUI + headless tests\n\nSCRIPTED\nAgent tool call / Hook\nModel / tool receipts\n\nPLANNED\nProduction kernel\nReal providers + watchers\nDurable resume + Python bridge"
     ).wrap(Wrap { trim: false }).block(Block::bordered().title(" Migration scope ")), scope);
     frame.render_widget(Paragraph::new(
-        "1 SDK fixture | 2 listener fixture | Space step | y/n approval | r reset | q quit\nNo live model, external write, durable checkpoint or Python parity is claimed."
+        "1 Agent Tool call | 2 Observer Hook | Space step | y/n approval | r reset | q quit\nNo live model, external write, durable checkpoint or Python parity is claimed."
     ).wrap(Wrap { trim: false }).block(Block::bordered().title(" Controls ")), footer);
 }

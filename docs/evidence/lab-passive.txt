@@ -1,23 +1,23 @@
-┌ Unchain Rust Lab - Scripted fixture ─────────────────────────────────────────────────────────────────────────────────┐
+┌ OpenBox Lab - Scripted fixture ──────────────────────────────────────────────────────────────────────────────────────┐
 │PASSIVE / COMPLETED / simulated writes: 1                                                                             │
-│Two entry modes, one local workbench.                                                                                 │
+│Callable / Observer: one local workbench.                                                                             │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ Event timeline / original evidence ────────────────────────────────────────────┐┌ Migration scope ───────────────────┐
-│host.request source=scripted-sdk-fixture                                        ││READY                               │
+│agent.tool_call call=caller-tool-1 source=scripted-agent                        ││READY                               │
 │                                                                                ││Local TUI + headless tests          │
-│run.started id=lab-run-1; shared scenario driver                                ││                                    │
+│capability.activated id=lab-run-1; shared scenario driver                       ││                                    │
 │                                                                                ││SCRIPTED                            │
-│model.scripted; no network request                                              ││Listener / model / tools            │
-│                                                                                ││                                    │
-│evidence.observed source=lab-source-1 evidence=E42                              ││PLANNED                             │
-│                                                                                ││Production kernel                   │
-│tool.proposed call=lab-write-1; awaiting y/n                                    ││Real providers + watchers           │
-│                                                                                ││Durable resume + Python bridge      │
-│approval.accepted call=lab-write-1                                              ││                                    │
+│model.scripted; no network request                                              ││Agent tool call / Hook              │
+│                                                                                ││Model / tool receipts               │
+│evidence.observed source=lab-source-1 evidence=E42                              ││                                    │
+│                                                                                ││PLANNED                             │
+│tool.proposed call=lab-write-1; awaiting y/n                                    ││Production kernel                   │
+│                                                                                ││Real providers + watchers           │
+│approval.accepted call=lab-write-1                                              ││Durable resume + Python bridge      │
 │                                                                                ││                                    │
 │tool.result call=lab-write-1 evidence=E42; simulated receipt                    ││                                    │
 │                                                                                ││                                    │
-│run.completed; original evidence=E42 remains visible                            ││                                    │
+│tool.return call=caller-tool-1 evidence=E42                                     ││                                    │
 │                                                                                ││                                    │
 │                                                                                ││                                    │
 │                                                                                ││                                    │
@@ -26,7 +26,7 @@
 │                                                                                ││                                    │
 └────────────────────────────────────────────────────────────────────────────────┘└────────────────────────────────────┘
 ┌ Controls ────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│1 SDK fixture | 2 listener fixture | Space step | y/n approval | r reset | q quit                                     │
+│1 Agent Tool call | 2 Observer Hook | Space step | y/n approval | r reset | q quit                                    │
 │No live model, external write, durable checkpoint or Python parity is claimed.                                        │
 │                                                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

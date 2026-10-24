@@ -1,6 +1,28 @@
 use crossterm::event::KeyCode;
+use openbox_lab::{App, Mode, Status, draw};
 use ratatui::{Terminal, backend::TestBackend};
-use unchain_lab::{App, Mode, Status, draw};
+
+#[test]
+fn passive_fixture_is_an_agent_tool_call_with_a_correlated_return() {
+    let mut app = App::new(Mode::Passive);
+    app.on_key(KeyCode::Char(' '));
+    assert!(app.trace()[0].contains("agent.tool_call call=caller-tool-1"));
+    assert!(!app.trace()[0].contains("sdk"));
+    for _ in 0..10 {
+        app.on_key(KeyCode::Char(' '));
+    }
+    app.on_key(KeyCode::Char('y'));
+    for _ in 0..10 {
+        app.on_key(KeyCode::Char(' '));
+    }
+    assert_eq!(app.status(), Status::Completed);
+    assert!(
+        app.trace()
+            .last()
+            .unwrap()
+            .contains("tool.return call=caller-tool-1")
+    );
+}
 
 #[test]
 fn both_entry_modes_reach_the_same_approval_gate_and_keep_evidence() {
