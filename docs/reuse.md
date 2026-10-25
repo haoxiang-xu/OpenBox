@@ -19,7 +19,8 @@
 ## 首批候选与当前决定
 
 2026-10-25：用户已选择 **rust-genai / `genai`** 作为统一模型接入库，见
-[ADR-0003](decisions/0003-rust-genai-model-access.md)。选型已确认，接入仍为 NOT_STARTED。
+[ADR-0003](decisions/0003-rust-genai-model-access.md)；另选择 **models.dev 数据源与官方 rmcp**，分工见
+[ADR-0004](decisions/0004-model-catalog-and-mcp.md)。选型已确认，接入仍为 NOT_STARTED，兼容验收 NOT_RUN。
 
 | 职责 | 候选 / 一手来源 | 选择理由与必须验证的点 | 接入状态 |
 | --- | --- | --- | --- |
@@ -30,9 +31,10 @@
 | 序列化/类型 | [Serde](https://serde.rs/), serde_json，必要时 schemars | 明确未知字段、重复 JSON key、数值范围、null/缺省与来源哈希 | 候选 crate；先定真实领域合同 |
 | HTTP/stream | 模型协议由 [genai](https://github.com/jeremychone/rust-genai) 处理；非模型 HTTP 按需评估 [reqwest](https://github.com/seanmonstar/reqwest) | OpenBox 仍验证超时、取消、流式事件、错误体和发送后不确定性；HTTP 成功不等于模型任务成功 | 不自建各厂商模型 stream parser；实际依赖/features 待接入核定 |
 | LLM/provider 模块 | [rust-genai / genai](https://github.com/jeremychone/rust-genai) | 原生 Rust 统一模型接口；保留原生字段、工具链、usage 与错误/取消语义。维护集中度和升级需要持续核查 | **已选外部 crate；接入 NOT_STARTED，验收 NOT_RUN**，见 ADR-0003 |
+| 模型目录 / 能力 / 价格参考 | [models.dev](https://github.com/anomalyco/models.dev) | 校验并固定本地快照；区分模型/host、Unknown、来源与覆盖。目录不证明 genai 支持，不自动改变 endpoint、权限或核价信任链 | **已选数据源；接入 NOT_STARTED，验收 NOT_RUN**，见 ADR-0004；不引入 JS 框架 |
 | LLM 备选参考 | [Rig 模型层](https://docs.rs/rig-core/0.45.0/rig_core/) | 可独立复用模型层；本次选择 genai，不引入其 AgentRuntime | 研究参考，未安装 |
 | 完整 Agent 参考 | [Goose](https://github.com/aaif-goose/goose), [Codex Rust workspace](https://github.com/openai/codex/blob/main/codex-rs/Cargo.toml) | 看 CLI/runtime/协议/工具的拆分与测试；产品内部 crate 不自动是稳定公共 SDK | 参考与潜在小模块来源；未复制源码 |
-| MCP | [官方 rmcp](https://github.com/modelcontextprotocol/rust-sdk) | 优先复用 client/server/transport；协议连接与工具执行权限分开 | 候选 crate；锁定版本后做兼容测试 |
+| MCP | [官方 rmcp](https://github.com/modelcontextprotocol/rust-sdk) | 复用 client/server、stdio 与 Streamable HTTP；发现不授权执行，取消不证明远端停止；旧 HTTP+SSE 不自动兼容 | **已选外部 crate；接入 NOT_STARTED，验收 NOT_RUN**，见 ADR-0004 |
 | 外部文件监听 | [notify](https://github.com/notify-rs/notify) | 跨平台事件差异、重复事件、编辑器原子保存、网络盘/失联/补扫策略 | 候选 crate；主动入口第一种真实来源仍待选 |
 | Journal / SQLite | [rusqlite](https://github.com/rusqlite/rusqlite)；异步场景再比较 sqlx | 事务、CAS、migrations、阻塞边界、bundled SQLite 产物成本 | 候选；不会因此直接读写 Python 生产 DB |
 | 事件观测 | [tracing](https://github.com/tokio-rs/tracing) | 调试 span 与可恢复领域 journal 分开；脱敏、因果 ID 与队列丢失可见 | 候选 crate |
@@ -40,7 +42,7 @@
 | Protobuf / RPC | [prost](https://github.com/tokio-rs/prost), [gRPC Rust / tonic](https://github.com/grpc/grpc-rust), 官方 protobuf Rust | 区分序列化和传输；unknown fields、可选值、代码生成、工具链版本逐项验证 | **延后实现**；TUI 不依赖它 |
 | 进程内 Python 备选 | [PyO3](https://pyo3.rs/) | 零 RPC 但涉及 ABI、GIL/并发、崩溃与打包，不能作为默认决定 | 延后比较 |
 
-本轮没有引入 genai、Rig、Goose、Codex、Tokio、SQLite 或 Python bridge 的生产依赖。
+本轮没有引入 genai、rmcp、Rig、Goose、Codex、Tokio、SQLite 或 Python bridge 的生产依赖，也未下载/安装 models.dev 运行快照。
 真实安装集合可由 `cargo metadata --locked` 及 Cargo.lock 检查。
 
 ## 从现成项目吸收的坑，转成我们的测试

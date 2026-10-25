@@ -32,7 +32,7 @@ AC-004（NOT_RUN）：用真实 producer 编码，独立严格 consumer 解码�
 
 ## BC-003：未来 IO driver ↔ provider / 工具（DESIGN_PENDING）
 
-模型侧已选择 genai adapter（[ADR-0003](decisions/0003-rust-genai-model-access.md)），接入与本节验收仍未开始；所选库不替代以下合同。
+模型侧已选择 genai adapter（[ADR-0003](decisions/0003-rust-genai-model-access.md)），MCP 协议侧已选官方 rmcp（[ADR-0004](decisions/0004-model-catalog-and-mcp.md)）；接入与本节验收仍未开始，所选库不替代以下合同。
 
 核心发出 typed intent，adapter 执行并返回 typed receipt。规范表示保留 call ID、参数、
 原始结果、usage、原生 provider extension 与错误分类。provider 原生数据可按显式 extension
@@ -46,6 +46,16 @@ AC-015（NOT_RUN）：测试原生工具两轮往返、Unicode 分块与内容�
 
 AC-005（NOT_RUN）：真实 provider wire、流式中断、工具并行/顺序、审批意图冻结、取消与
 发送后未知结果。先用严格 fixture 验证，再用真实模型验证需要模型参与的路径。
+
+rmcp client 在初始化/能力协商成功后才接入可调用态。支持 stdio、Streamable HTTP（含 SSE 帧）；
+旧版独立 HTTP+SSE 需代理或另作兼容决定。保留 server/协议/工具/schema 快照与 scoped wire ID，
+关联内部 Invocation/Effect，不让外部 ID 直接提交 receipt。发现不授予执行权，工具含义变化不沿用旧审批。
+MCP 原始 schema、规范 capability schema、provider view 分开且转换后复验；未知 ref 不获得任意 IO 权限。
+重连、timeout/drop、断流与取消通知不证明远端停止或未执行；恢复/重试沿用 BC-004/SEQ-002。
+sampling、elicitation、roots 等反向请求需明确协商与授权，不因连接而开放预算、交互或 workspace。
+AC-018（NOT_RUN）：实际 rmcp client/server 两方向；握手错误且 SSE 保持打开、旧版本/schema 协商、
+工具列表变化、无交互、stdio 与实际 HTTP session 路径；取消/断流/迟到回执、Unknown 不盲重发。
+再用选定 genai/rmcp/外部 server 产物组合做两轮模型→工具→模型往返，核 ID、原生字段与费用不串账。
 
 ## BC-004：未来运行状态 ↔ Journal / Store（DESIGN_PENDING）
 
@@ -104,6 +114,9 @@ AC-009（NOT_RUN）：分别对照 Python Tool.invoke、RuntimeHook、Agent.as_t
 合法/非法参数、无模型的普通工具、phase 顺序、delta 应用、子运行完成/等待/失败与取消传播。
 目前 Rust 仅有 BC-001 的 scripted 场景，不以它代替真实 conformance。
 
+若作为 MCP server 公开能力，rmcp 请求先映射为同一命令准入/Invocation；普通 Tool 不创建 Run，
+显式 Agent.as_tool 才建 child。选择 server 支持不自动启动服务/开放端口；本地与 MCP 入口共用授权和结算。
+
 ## BC-007：未来 Context compiler / compact ↔ Journal 与模型视图（DESIGN_PENDING）
 
 原始证据、运行 obligations、模型 view、Memory、展示投影分别持有身份。Trim 按合法 exchange/依赖边界选后缀，
@@ -143,6 +156,18 @@ RuntimeObserver 使用 BC-008 的提案通道，不能与只读订阅混为同�
 AC-013（NOT_RUN）：同一生产接口由TUI/headless调用；断线/重订阅、乱序/滞后、终态后迟到帧、无交互能力、
 foreign caller、展示注入均不改变执行事实。TUI fixture 通过不替代真实协议 producer/consumer 测试。
 
+## BC-011：未来 models.dev → 本地目录快照 → 有效模型配置（DESIGN_PENDING）
+
+models.dev 是数据来源，经受支持格式解析/校验/有作用域覆盖后生成本地快照；保留来源 revision/content hash、
+获取时间、格式版本与字段出处。未知/缺失为 Unknown；损坏、未知版本或半更新不替换有效快照，离线/陈旧可见。
+模型固有信息与 provider/host/endpoint/协议分别解析；目录不证明 genai 支持，也不授权新 endpoint、
+包安装、凭据发送或工具执行。调用前另验 adapter 能力、有效配置与权限。
+冻结请求绑定模型/host/设置、adapter/目录 revision、预算与价格依据；更新不改已接纳请求或历史 usage/费用。
+运行中采纳新配置须重新解析复验，相关 compact 候选按 BC-007 fencing/CAS。恢复缺原快照时明确等待/失败。
+参考价格、宿主核验价格、预算估算、实际 usage 与费用分账，目录更新不取代既有核价信任链。
+AC-017（NOT_RUN）：目录 fixture 覆盖同模型多 host、缺失/未知字段、目录声称但 adapter 不支持、格式错误、
+离线/陈旧/损坏更新、有作用域覆盖、旧请求快照、恢复缺快照和价格/usage 分账；更新不扩大权限或改发送对象。
+
 ## 状态序列
 
 - **SEQ-001 / M0 / AC-001–003、008：** Ready → Running → AwaitingApproval → allow →
@@ -165,6 +190,9 @@ foreign caller、展示注入均不改变执行事实。TUI fixture 通过不替
   候选产物 → generation/config/revision/CAS 复核 → 原子安装 view+cursor+baseline；失败保留原有效状态。
 - **SEQ-008 / 将来 / AC-011、013：** phase snapshot → Observer proposal → gate → reducer/效果；
   已提交事实 → 只读投影 → TUI/telemetry。用户操作另经命令准入，不从观察流回写。
+- **SEQ-009 / 将来 / AC-017、018、005：** 固定目录快照 → 按 host/config 解析并验 adapter 支持 →
+  编译预算/冻结模型 intent → genai → 工具提案 → 核心校验/冻结 intent 并按 profile 留账 → 审批与派发前复验 → 本地或 rmcp driver →
+  关联 receipt/结算 → 下一轮模型 view。普通 MCP Invoke 从准入进入 SEQ-005，不额外调用 genai。
 
 M0 的磁盘重启/远程部署为 N/A（实验状态按定义只在内存）；未来生产恢复、跨语言桥接、
 原生 provider、PuPu 正常/graph/subagent 与打包产物测试全部是 NOT_RUN，不属于 N/A。

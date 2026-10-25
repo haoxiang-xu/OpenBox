@@ -37,7 +37,7 @@ cargo test --workspace --locked
 
 当前只引入 Ratatui、Crossterm 及其锁定的传递依赖。后续开源模块按评估记录逐项接入，不预装所有候选框架。
 
-统一模型接入库已选择 **rust-genai（`genai`）**，见 [ADR-0003](docs/decisions/0003-rust-genai-model-access.md)；选型已确认，代码接入和真实 provider 验证尚未开始。
+已选 **models.dev（模型目录数据源）**、**rust-genai / `genai`（模型调用协议）** 和 **官方 rmcp（MCP 工具协议）**。OpenBox 保留配置解析、权限、执行、预算、证据和恢复；分工见 [ADR-0004](docs/decisions/0004-model-catalog-and-mcp.md)，genai 原决定见 [ADR-0003](docs/decisions/0003-rust-genai-model-access.md)。选型已确认，代码接入与兼容验收尚未开始。
 
 ## 每个模块的完成定义
 

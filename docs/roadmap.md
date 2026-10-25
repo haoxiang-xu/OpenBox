@@ -21,7 +21,9 @@
 M1 的范围可在下一次动工前缩小。M3 适合尽早单独验证纯算法，但不因已有 Python 优化就
 假定 Rust 自带额外性能收益。每次切片都测；模型延迟、网络和存储不一定因换语言而减少。
 
-2026-10-25 已确认模型接入库为 rust-genai，见 [ADR-0003](decisions/0003-rust-genai-model-access.md)。这是依赖选型决定；M2 仍为 NOT_STARTED，尚未安装或验证真实 provider。
+2026-10-25 已确认 rust-genai（模型协议）、models.dev（目录数据源）和官方 rmcp（MCP 协议），见
+[ADR-0003](decisions/0003-rust-genai-model-access.md)、[ADR-0004](decisions/0004-model-catalog-and-mcp.md)。
+目录解析/快照、MCP client/server 与模型闭环分别留验证证据；选型不启动新阶段，M2/M6 仍为 NOT_STARTED。
 
 架构重整见 [ADR-0002](decisions/0002-shared-execution-core.md)：共享准入/权限/效果/结算，普通 Callable
 不强制创建 Agent Run。上述阶段仍未开工，本次只细化设计，不调整版本范围。

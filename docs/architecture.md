@@ -39,6 +39,20 @@ SDK、TUI、headless、未来 Python/Protobuf 是接入方式。同一能力可�
 
 对外先保留少量概念操作：调用能力、启动运行、提交新输入、响应指定等待项、取消、查询/订阅。这是行为合同，本轮不冻结 Rust 方法签名或 wire schema。公共调用方不能伪造内部 effect receipt；插件拿不到整个 live runtime 的可变句柄。
 
+### 已选依赖：资料、模型协议与工具协议各有职责
+
+2026-10-25 的选型见 [ADR-0003](decisions/0003-rust-genai-model-access.md) 和 [ADR-0004](decisions/0004-model-catalog-and-mcp.md)。三项均为 **选型 ACCEPTED、接入 NOT_STARTED、兼容验收 NOT_RUN**；总图继续表示职责，不表示生产模块已经实施。
+
+| 依赖 | 在总图的位置 | 提供什么 | OpenBox 继续负责什么 |
+| --- | --- | --- | --- |
+| models.dev | 定义/装配与有效配置之前的目录来源 | 模型能力、限制、价格及 provider/host 差异资料 | 数据校验/覆盖、本地版本化快照、Unknown、resolved model/settings；目录不是权限来源 |
+| rust-genai / genai | ModelAdapter 内部 | 其支持的模型请求、流式协议和工具调用表示 | Model Effect、完整预算、原生字段、usage、取消/Unknown 与 receipt 结算 |
+| 官方 rmcp | Tool 接入及 MCP 效果 adapter 内部 | MCP client/server 协商、编解码、会话与受支持 transport | 工具绑定/schema 快照、参数/权限/审批、监督与恢复；本地 Tool/Job/Delivery 不因此依赖 rmcp |
+
+模型路线：`models.dev → 校验/覆盖 → 固定目录快照 → resolved model/settings → Context/预算 → Model Effect → genai`。工具路线：`模型工具提案或普通 Invoke → 核心准入/审批 → 本地 driver 或 rmcp → 回执/结算`；模型视图需要工具结果时再交回 genai。MCP server 入口先由 rmcp 转成同一命令，普通 Tool 不强制创建 Run。
+
+模型目录与工具能力目录分别持有身份。目录有条目不证明 adapter 可调用，MCP 发现有工具不授予执行权；三项依赖不自行串起另一套 AgentRuntime。
+
 ### 对应原有核心职责
 
 | 架构位置 | 盘点单元 |
@@ -171,6 +185,10 @@ Provider 的 opaque reasoning、native metadata、call/batch 身份不能扁平�
 
 2026-10-25 已选择 **rust-genai / `genai`** 作为统一模型接入库，见 [ADR-0003](decisions/0003-rust-genai-model-access.md)。模型 adapter 复用其厂商协议与流式处理，将事件映射为 OpenBox 的 intent/receipt；权限、工具执行、取消监督、Journal、预算和 compact 安装仍由 OpenBox 持有。各需要模型的入口使用同一实现，普通 Tool 和 Trim 不增加模型请求。接入尚未开始，原生字段及两轮工具往返仍须实际验证。
 
+**目录只产生新的配置依据。** models.dev 数据先成为带来源、格式版本、revision/content hash 和字段出处的本地快照；Context compiler 读取已解析配置，不逐轮直接查远端。provider/host/协议、用户覆盖与 genai 支持分别验证，缺失保持 Unknown。损坏、未知版本或半更新不替换有效快照。
+
+每次请求固定模型、host、设置、目录/adapter revision、预算与价格依据；刷新不重写已接纳请求或历史 usage/费用。运行中采纳新资料/切换模型须重新解析复验，受影响的 Summary 也受 source/config revision 与 generation/CAS 限制。恢复缺原快照时明确等待/失败，不静默换最新资料。参考价格不自动成为宿主核验价格或实际账单，tokenizer 和多模态精确计数仍待单独选型。
+
 预算覆盖实际请求的 instructions、工具 schema、附件/图片、原生字段、输出 reserve 和增长余量，固定开销只算一次。估算、实际 usage 和费用分开。
 
 ### 两种 compact，共用同一证据底座
@@ -213,6 +231,6 @@ Provider 的 opaque reasoning、native metadata、call/batch 身份不能扁平�
 
 M2 可明确为不承诺 restart 的受控实验；若开始提供可恢复的真实写工具，最小 intent/receipt/Unknown 留账和提交屏障随它交付，不能统统等 Memory/Jobs 阶段。
 
-TUI/headless 走同一命令接口；显示输入、提案、权限、证据、receipt 与状态。协议接入后另验真实 producer/consumer 产物对。合同见 [BC-003–010、SEQ-002–008、AC-005–016](contracts.md)，生产验收全为 **NOT_RUN**。
+TUI/headless 走同一命令接口；显示输入、提案、权限、证据、receipt 与状态。协议接入后另验真实 producer/consumer 产物对。合同见 [BC-003–011、SEQ-002–009、AC-005–018](contracts.md)，生产验收全为 **NOT_RUN**。
 
-模型接入库已按 ADR-0003 选择 genai；其实际版本/features 待接入验证。其余 crate、actor 框架、数据库、队列产品、OS sandbox、gRPC/PyO3 尚未冻结。先同进程、小接口、实际 adapter；第三方库逐组件验证，沿用[复用评估](reuse.md)。SDK 不偷偷创建/嵌套全局 async runtime；同步 facade 若需要，单独定义线程与阻塞合同。Python/PuPu、旧数据库、已 HOLD 的 UI 工单保持各自交付路径。
+模型协议已选 genai，目录数据源已选 models.dev，MCP 协议已选官方 rmcp；实际数据格式/版本/features 待接入验证。其他 crate、actor 框架、数据库、队列产品、OS sandbox、gRPC/PyO3 尚未冻结。先同进程、小接口、实际 adapter；第三方库逐组件验证，沿用[复用评估](reuse.md)。SDK 不偷偷创建/嵌套全局 async runtime；同步 facade 若需要，单独定义线程与阻塞合同。Python/PuPu、旧数据库、已 HOLD 的 UI 工单保持各自交付路径。
