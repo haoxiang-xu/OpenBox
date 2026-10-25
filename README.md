@@ -37,6 +37,8 @@ cargo test --workspace --locked
 
 当前只引入 Ratatui、Crossterm 及其锁定的传递依赖。后续开源模块按评估记录逐项接入，不预装所有候选框架。
 
+统一模型接入库已选择 **rust-genai（`genai`）**，见 [ADR-0003](docs/decisions/0003-rust-genai-model-access.md)；选型已确认，代码接入和真实 provider 验证尚未开始。
+
 ## 每个模块的完成定义
 
 1. 固定 Python 行为样例和来源版本。

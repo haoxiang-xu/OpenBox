@@ -18,6 +18,9 @@
 
 ## 首批候选与当前决定
 
+2026-10-25：用户已选择 **rust-genai / `genai`** 作为统一模型接入库，见
+[ADR-0003](decisions/0003-rust-genai-model-access.md)。选型已确认，接入仍为 NOT_STARTED。
+
 | 职责 | 候选 / 一手来源 | 选择理由与必须验证的点 | 接入状态 |
 | --- | --- | --- | --- |
 | TUI 绘制 | [Ratatui](https://ratatui.rs/), [TestBackend](https://docs.rs/ratatui/latest/ratatui/backend/struct.TestBackend.html) | 适合状态/事件面板，可无终端测试；终端清理和尺寸变化需实际测 | **采用 crate 0.30.2**，仅实验台 |
@@ -25,8 +28,9 @@
 | TUI 备选 | [Cursive](https://github.com/gyscos/cursive/blob/main/README.md) | View/dialog/callback 组织方式；本实验台更需要直接画状态和时间线，因此先选 Ratatui | 未安装；不声称完成全面性能比较 |
 | 并发、队列、取消 | [Tokio](https://tokio.rs/tokio/tutorial/channels), tokio-util CancellationToken | 有界队列；领域核心不直接把 channel 当持久 inbox | 候选 crate；出现真实异步 IO 时接入 |
 | 序列化/类型 | [Serde](https://serde.rs/), serde_json，必要时 schemars | 明确未知字段、重复 JSON key、数值范围、null/缺省与来源哈希 | 候选 crate；先定真实领域合同 |
-| HTTP/stream | [reqwest](https://github.com/seanmonstar/reqwest) + 对应 stream parser | 超时、取消、SSE、错误体和发送后不确定性；HTTP 成功不等于模型任务成功 | 候选 adapter 依赖 |
-| LLM/provider 模块 | [Rig](https://github.com/0xPlaygrounds/rig/blob/main/README.md) | 当前已包含 agent、provider、工具、kernel 等不同层次；优先验证所需独立模块，不直接接管整套运行语义 | 研究候选；需原生 wire/工具链 golden spike 后决定 crate/fork |
+| HTTP/stream | 模型协议由 [genai](https://github.com/jeremychone/rust-genai) 处理；非模型 HTTP 按需评估 [reqwest](https://github.com/seanmonstar/reqwest) | OpenBox 仍验证超时、取消、流式事件、错误体和发送后不确定性；HTTP 成功不等于模型任务成功 | 不自建各厂商模型 stream parser；实际依赖/features 待接入核定 |
+| LLM/provider 模块 | [rust-genai / genai](https://github.com/jeremychone/rust-genai) | 原生 Rust 统一模型接口；保留原生字段、工具链、usage 与错误/取消语义。维护集中度和升级需要持续核查 | **已选外部 crate；接入 NOT_STARTED，验收 NOT_RUN**，见 ADR-0003 |
+| LLM 备选参考 | [Rig 模型层](https://docs.rs/rig-core/0.45.0/rig_core/) | 可独立复用模型层；本次选择 genai，不引入其 AgentRuntime | 研究参考，未安装 |
 | 完整 Agent 参考 | [Goose](https://github.com/aaif-goose/goose), [Codex Rust workspace](https://github.com/openai/codex/blob/main/codex-rs/Cargo.toml) | 看 CLI/runtime/协议/工具的拆分与测试；产品内部 crate 不自动是稳定公共 SDK | 参考与潜在小模块来源；未复制源码 |
 | MCP | [官方 rmcp](https://github.com/modelcontextprotocol/rust-sdk) | 优先复用 client/server/transport；协议连接与工具执行权限分开 | 候选 crate；锁定版本后做兼容测试 |
 | 外部文件监听 | [notify](https://github.com/notify-rs/notify) | 跨平台事件差异、重复事件、编辑器原子保存、网络盘/失联/补扫策略 | 候选 crate；主动入口第一种真实来源仍待选 |
@@ -36,7 +40,7 @@
 | Protobuf / RPC | [prost](https://github.com/tokio-rs/prost), [gRPC Rust / tonic](https://github.com/grpc/grpc-rust), 官方 protobuf Rust | 区分序列化和传输；unknown fields、可选值、代码生成、工具链版本逐项验证 | **延后实现**；TUI 不依赖它 |
 | 进程内 Python 备选 | [PyO3](https://pyo3.rs/) | 零 RPC 但涉及 ABI、GIL/并发、崩溃与打包，不能作为默认决定 | 延后比较 |
 
-本轮没有引入 Rig、Goose、Codex、Tokio、SQLite 或 Python bridge 的生产依赖。
+本轮没有引入 genai、Rig、Goose、Codex、Tokio、SQLite 或 Python bridge 的生产依赖。
 真实安装集合可由 `cargo metadata --locked` 及 Cargo.lock 检查。
 
 ## 从现成项目吸收的坑，转成我们的测试

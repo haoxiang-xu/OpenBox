@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | M0 | 核心盘点、架构总图、复用清单、本地 TUI 实验台 | INCEPTION：本轮交付 | 编译、按键流、审批允许/拒绝、headless 和终端恢复验证；不计算为 Python parity |
 | M1 | 第一个真实模块：运行领域类型 + 受限 effects/state transition | NOT_STARTED | 固定 Python 样例；Rust 结果/错误对照；ID、完成/等待/失败语义明确 |
-| M2 | 最小真实纵向循环：模型 adapter → 工具审批 → 工具结果 → 完成 | NOT_STARTED | 接入 TUI；脚本 provider 与至少一个真实 provider 各自验证；预算/取消可观察 |
+| M2 | 最小真实纵向循环：genai 模型 adapter → 工具审批 → 工具结果 → 完成 | NOT_STARTED | 接入 TUI；脚本 provider 与至少一个真实 provider 各自验证；预算/取消可观察 |
 | M3 | 纯上下文算法：预算、合法后缀、trim、原文引用 | NOT_STARTED | 与 Python golden/fuzz 样例一致；性能测量；不迁移旧 DB |
 | M4 | Journal、回执、交互与恢复；再接 summary/Memory | NOT_STARTED | 崩溃点矩阵、重复/外来响应、证据回查；真实多轮摘要质量另评 |
 | M5 | 外部监听入口的一种真实来源 | NOT_STARTED | 过滤/去重/有界排队、重连与游标政策；触发与工具权限分离；缺事件可见 |
@@ -20,6 +20,8 @@
 
 M1 的范围可在下一次动工前缩小。M3 适合尽早单独验证纯算法，但不因已有 Python 优化就
 假定 Rust 自带额外性能收益。每次切片都测；模型延迟、网络和存储不一定因换语言而减少。
+
+2026-10-25 已确认模型接入库为 rust-genai，见 [ADR-0003](decisions/0003-rust-genai-model-access.md)。这是依赖选型决定；M2 仍为 NOT_STARTED，尚未安装或验证真实 provider。
 
 架构重整见 [ADR-0002](decisions/0002-shared-execution-core.md)：共享准入/权限/效果/结算，普通 Callable
 不强制创建 Agent Run。上述阶段仍未开工，本次只细化设计，不调整版本范围。

@@ -169,6 +169,8 @@ headless/Tool 协议显式声明是否支持等待与交互回传。预授权允
 
 Provider 的 opaque reasoning、native metadata、call/batch 身份不能扁平为文本。兼容转换只作用于 provider view，转换后再校验；未知 finish/error 不默认成功。字节流先组帧再解码，裁切明确 bytes/char/grapheme/token 单位；测试验证内容保真，不只验证不 panic。
 
+2026-10-25 已选择 **rust-genai / `genai`** 作为统一模型接入库，见 [ADR-0003](decisions/0003-rust-genai-model-access.md)。模型 adapter 复用其厂商协议与流式处理，将事件映射为 OpenBox 的 intent/receipt；权限、工具执行、取消监督、Journal、预算和 compact 安装仍由 OpenBox 持有。各需要模型的入口使用同一实现，普通 Tool 和 Trim 不增加模型请求。接入尚未开始，原生字段及两轮工具往返仍须实际验证。
+
 预算覆盖实际请求的 instructions、工具 schema、附件/图片、原生字段、输出 reserve 和增长余量，固定开销只算一次。估算、实际 usage 和费用分开。
 
 ### 两种 compact，共用同一证据底座
@@ -213,4 +215,4 @@ M2 可明确为不承诺 restart 的受控实验；若开始提供可恢复的�
 
 TUI/headless 走同一命令接口；显示输入、提案、权限、证据、receipt 与状态。协议接入后另验真实 producer/consumer 产物对。合同见 [BC-003–010、SEQ-002–008、AC-005–016](contracts.md)，生产验收全为 **NOT_RUN**。
 
-不冻结 crate、actor 框架、数据库、队列产品、OS sandbox、gRPC/PyO3。先同进程、小接口、实际 adapter；第三方库逐组件验证，沿用[复用评估](reuse.md)。SDK 不偷偷创建/嵌套全局 async runtime；同步 facade 若需要，单独定义线程与阻塞合同。Python/PuPu、旧数据库、已 HOLD 的 UI 工单保持各自交付路径。
+模型接入库已按 ADR-0003 选择 genai；其实际版本/features 待接入验证。其余 crate、actor 框架、数据库、队列产品、OS sandbox、gRPC/PyO3 尚未冻结。先同进程、小接口、实际 adapter；第三方库逐组件验证，沿用[复用评估](reuse.md)。SDK 不偷偷创建/嵌套全局 async runtime；同步 facade 若需要，单独定义线程与阻塞合同。Python/PuPu、旧数据库、已 HOLD 的 UI 工单保持各自交付路径。

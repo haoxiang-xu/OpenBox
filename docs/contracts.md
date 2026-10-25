@@ -32,6 +32,8 @@ AC-004（NOT_RUN）：用真实 producer 编码，独立严格 consumer 解码�
 
 ## BC-003：未来 IO driver ↔ provider / 工具（DESIGN_PENDING）
 
+模型侧已选择 genai adapter（[ADR-0003](decisions/0003-rust-genai-model-access.md)），接入与本节验收仍未开始；所选库不替代以下合同。
+
 核心发出 typed intent，adapter 执行并返回 typed receipt。规范表示保留 call ID、参数、
 原始结果、usage、原生 provider extension 与错误分类。provider 原生数据可按显式 extension
 策略 OPEN；决定执行/重试/审批的状态为 CLOSED/VERSIONED，不把未知状态解释成成功。
