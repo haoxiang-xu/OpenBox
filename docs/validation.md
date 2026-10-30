@@ -53,3 +53,9 @@ Rust 二进制入口和 draw 的上游图结果为 UNKNOWN；Cargo target、二�
 - 未重新跑 Cargo/PTY/模型测试：现有实现未改，本轮需要的是设计一致性和图/链接检查。新方案 T01–T08、真实 Bun/Rust 配对、原生/外部 harness、实际隔离后端和 real API tests 全部 **NOT_RUN**。
 
 中央共享研究通过独立分支与 PR 更新原选型状态及消费入口，保留初始候选比较和固定来源；项目细节仍以本仓为唯一维护位置。本次不合并、不发布、不启动付费测试。
+
+### 同日补充：工程里程碑规划
+
+新增 [C1–C7 工程 Capstone/Checkpoint](engineering-milestones.md)，将原生迁移账本与平台/交付路线关联，
+明确阶段依赖、可操作验收、大检查点、工作量假设与真实 API 测试时点。这是 PROPOSED 规划，不表示任何新模块开工或通过测试。
+本次补充仍只有文档；相对文件链接、whitespace、GitNexus 完整变更结果在提交前检查，未重跑实现/模型测试。

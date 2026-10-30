@@ -7,6 +7,10 @@
 2026-10-30 已选 OpenTUI 独立前端 + Rust 后端，见 [接入与验收设计](tui-integration.md)；现有 Ratatui 仅保留旧实验台证据。
 平台方向见 [多 harness / Box 环境架构](platform-architecture.md)。下面 M1–M7 是**原生 harness 迁移线**，不是所有外部 harness 的实施前提。
 
+整个工程的交付顺序与大检查点见 [C1–C7 Capstone / Checkpoint 计划](engineering-milestones.md)。
+平台先行路线为 C1 → C2 → C3 → C6 → C7；原生 C4 → C5 可独立推进，Builder 可先交付外部 harness Box。
+本表保留模块迁移粒度；两份编号是同一工程的不同视角，不重复计算完成度。
+
 | 阶段 | 可检查的结果 | 当前状态 | 通过条件 |
 | --- | --- | --- | --- |
 | M0 | 核心盘点、架构总图、复用清单、本地 TUI 实验台 | INCEPTION：本轮交付 | 编译、按键流、审批允许/拒绝、headless 和终端恢复验证；不计算为 Python parity |

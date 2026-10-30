@@ -16,6 +16,7 @@ OpenBox 是封装 harness、MCP、Skills 与语言运行环境的 Box 平台，�
 - [OpenTUI 接入与最小交互测试](docs/tui-integration.md)：复用/自建清单、小接口、传输取舍、T01–T08 与真实 API 测试时点；[选型决定](docs/decisions/0005-opentui-and-box-platform.md)。
 - [开源复用与依赖选择](docs/reuse.md)：逐库研究，区分 crate、fork、源码引入和离线 vendor。
 - [持续迁移路线](docs/roadmap.md)：每次一小块，以行为对照通过为完成标准。
+- [工程 Capstone 与 Checkpoint](docs/engineering-milestones.md)：平台/交付与原生引擎两条路线、七个可验收成果、工期假设、大检查点和真实 API 测试时点。
 - [边界与兼容测试](docs/contracts.md)：TUI 直连、未来 Python/Protobuf 桥接、恢复和副作用规则。
 - [验证记录](docs/validation.md)：本轮实际验证的内容和尚未验证的内容。
 - [共享 Harness 研究库](https://github.com/haoxiang-xu/central-workspace/tree/main/data/projects/haoxiang-xu--central-workspace/research/agent-harnesses)：跨项目复用的上游经验与阅读账本（私有，需仓库权限）；本仓只记录自己的设计选择。
