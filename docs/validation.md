@@ -27,3 +27,35 @@
 diff（Git 的空树基线）检查所有新文件，并保留原始失败信息。后续正常提交使用 scope=all。
 Rust 二进制入口和 draw 的上游图结果为 UNKNOWN；Cargo target、二进制闭包和测试调用已通过源码
 补查确认，再通过编译、按键测试和 PTY 验证。step 的影响分析为 LOW，调用方为 on_key。
+
+## 2026-10-23（America/Vancouver）：架构重整的验证
+
+本次交付为 PROPOSED 设计文档、架构图、ADR-0002 和细化的 BC/SEQ/AC；生产模块仍未实现。
+研究版本固定到 central-workspace `8f44525d646393c551ea4b093f397a2d887b9c56`，本项目采用判断见 [architecture.md](architecture.md)。
+
+- 三组独立设计复核覆盖主动准入/游标、Callable/子运行、Rust 资源/压缩。修正了无 Run 的消费落点、Pending→outbox 崩溃空档、payload 保留语义、审批等待先留账，以及 Drop/Unknown 的资源边界。
+- 总图为 2480×3000 原生可编辑 SVG；浏览器检查30个节点框、118个文字标签，无文字或画布溢出，并分区目视检查。详细图由 Mermaid CLI 12.0.0 解析导出，源文件与 SVG 一起保存。
+- 文档相对文件链接、10个 BC、8个 SEQ、16个 AC 身份已检查；生产验收保持 NOT_RUN。
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo test --workspace --locked --offline` 通过；5个现有 workbench 测试只证明 M0 未回归，不证明目标核心已实现。
+- GitNexus 绑定 OpenBox，在 `f606758` 基线上刷新本次文档；使用 scope=all 的完整 backend 输出检查，未依赖 CLI 仅列前15项的显示。变更为文档 section，风险 low、受影响执行流程0；另对 Git diff 确认 Rust 源码、Cargo manifest/lock 未改。
+
+机器验证摘要见 [architecture-review-20261023.json](evidence/architecture-review-20261023.json)。
+未请求真实模型、未执行上游测试，也没有进行生产 Listener、持久恢复或桥接验收。
+
+## 2026-10-30：OpenTUI 与多 Harness Box 设计更新
+
+本次只改文档、项目指引与架构图；Rust 源码、Cargo manifest/lock、前端依赖和 PuPu tickets 未改。
+
+- 新增平台总图与 [平台边界](platform-architecture.md)、[TUI 接入/最小验收](tui-integration.md)、ADR-0005；原图明确为原生 harness 内部架构。
+- 文档相对文件链接、JSON 语法、BC-001–015、SEQ-001–012 与 AC-001–023 的引用覆盖检查通过；Git diff whitespace 检查通过。
+- Mermaid CLI 12.0.0 解析平台源并生成 SVG，Chrome 渲染后目视检查 915×1839、21 个节点；没有安装新 TUI 依赖。
+- GitNexus 对 OpenBox 刷新索引并检查完整 `scope=all` 结果；实际变更仅文档 Section，无受影响执行流程。完整输出与差异范围检查留在本地审阅证据；不是生产行为验收。
+- 未重新跑 Cargo/PTY/模型测试：现有实现未改，本轮需要的是设计一致性和图/链接检查。新方案 T01–T08、真实 Bun/Rust 配对、原生/外部 harness、实际隔离后端和 real API tests 全部 **NOT_RUN**。
+
+中央共享研究通过独立分支与 PR 更新原选型状态及消费入口，保留初始候选比较和固定来源；项目细节仍以本仓为唯一维护位置。本次不合并、不发布、不启动付费测试。
+
+### 同日补充：工程里程碑规划
+
+新增 [C1–C7 工程 Capstone/Checkpoint](engineering-milestones.md)，将原生迁移账本与平台/交付路线关联，
+明确阶段依赖、可操作验收、大检查点、工作量假设与真实 API 测试时点。这是 PROPOSED 规划，不表示任何新模块开工或通过测试。
+本次补充仍只有文档；相对文件链接、whitespace、GitNexus 完整变更结果在提交前检查，未重跑实现/模型测试。

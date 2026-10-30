@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "date_local": "2026-10-23",
+  "timezone": "America/Vancouver",
+  "status": "design_only_proposed",
+  "python_reference": "d2aa98f54a9daa4862ba4cf529fe12406e380e34",
+  "research_reference": "8f44525d646393c551ea4b093f397a2d887b9c56",
+  "openbox_base": "f606758288ea39bdb3ac0307b99c18614e832261",
+  "runtime_source_changed": false,
+  "dependencies_changed": false,
+  "diagram": {
+    "overview": "docs/architecture.svg",
+    "mermaid_source": "docs/architecture.mmd",
+    "mermaid_render": "docs/architecture-detail.svg",
+    "mermaid_cli_version": "12.0.0",
+    "browser_layout": {
+      "node_boxes": 30,
+      "text_labels": 118,
+      "text_overflow": [],
+      "canvas_overflow": [],
+      "viewbox": {
+        "width": 2480,
+        "height": 3000
+      }
+    },
+    "visual_review": [
+      "top",
+      "core",
+      "bottom"
+    ]
+  },
+  "contracts": {
+    "bc_ids": 10,
+    "seq_ids": 8,
+    "ac_ids": 16,
+    "production_acceptance": "NOT_RUN"
+  },
+  "verification": [
+    {
+      "command": "cargo fmt --all --check",
+      "exit_code": 0
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+      "exit_code": 0
+    },
+    {
+      "command": "cargo test --workspace --locked --offline",
+      "exit_code": 0,
+      "existing_m0_tests_passed": 5
+    }
+  ],
+  "graph": {
+    "repository": "OpenBox",
+    "scope": "all",
+    "full_backend_result_reviewed": true,
+    "listing_length_matches_summary": true,
+    "partial": false,
+    "truncated": false,
+    "risk_level": "low",
+    "affected_process_count": 0,
+    "limitation": "Graph covers the existing scripted lab; it does not verify target architecture semantics."
+  },
+  "independent_design_review": [
+    "active intake, cursor and payload durability",
+    "callable, delegation and permission ordering",
+    "Rust resource release, unknown effects and compact installation"
+  ],
+  "not_executed": [
+    "new production runtime acceptance",
+    "live model requests",
+    "upstream test suites",
+    "real listener acceptance",
+    "durable restart acceptance",
+    "Python/protocol artifact-pair tests"
+  ],
+  "content_sha256": {
+    "README.md": "47d038df9ff0cf6339ae7f4062d4c94f322bd3b0526d10c3ffb1898809b287b0",
+    "docs/architecture.md": "c0c708a394f22027017295bd6a40968839a9a3da10b1912eb2482f9c3842424e",
+    "docs/architecture.svg": "508371726f358fc59c886239b02cb547a1a9c54cf8513d80feb161fa8d9e31a5",
+    "docs/architecture-detail.svg": "94b25ef703fd8232e02fb32157f2466e8e4982f471a2abd3ec021242d405eafc",
+    "docs/architecture.mmd": "03eeabcdfeef841443167915b037ca2b9c3527d51c28448f7891525686e49970",
+    "docs/contracts.md": "ae50c5ebc2e5a2eb042ad00a7199b2299db2f43972d401c59a45bc61d24150b1",
+    "docs/core-inventory.md": "c7ddf6f00b0807c0a88babb1146a3c42cf18a9fdbd80faa9eba2930adc20a90c",
+    "docs/roadmap.md": "a03892e6a1d24e9c4fc472c21d8acc0f2990b4af55ac630a3b3987462d1ec242",
+    "docs/decisions/0002-shared-execution-core.md": "32115b6a93f67d017c0a1890b738d174dc68c9c868cc78c354e226442953e44f",
+    "docs/validation.md": "a858dd78e832cb5e76bddb461670ae540508c8151d7de12495fbe13ce30bb77d"
+  }
+}
