@@ -1,17 +1,19 @@
 # OpenBox
 
-OpenBox is a long-term Rust redesign of [Unchain](https://github.com/haoxiang-xu/unchain), developed component by component.
+OpenBox 是封装 harness、MCP、Skills 与语言运行环境的 Box 平台，也是 [Unchain](https://github.com/haoxiang-xu/unchain) 原生引擎的长期 Rust 重整项目，按组件推进。
 
-**长期并行项目，按模块推进，不设整库重写截止日期。** 能力既可主动观察并响应，也可作为 Tool 被 Agent 调用；迁移过程中重新整理共享的执行语义、数据流和恢复规则。
+**PuPu 面向多种 harness 提供桌面 UI；OpenBox 管理可配置、可调用、可监督的运行环境。** 原生 Rust harness 是一种选择，外部 harness 保留自己的运行循环，通过能力明确的 adapter 接入。Agent Builder 服务于这些 Agent/Box 的构建、验证与交付。
 
-**第一步：整体盘点、架构整理、建立独立仓库。** 这一阶段先把现有行为、职责边界、复用选择和对照标准讲清楚，再逐个组件实施。
+**长期并行项目，不设整库重写截止日期。** 原生能力既可主动观察并响应，也可作为 Tool 被 Agent 调用，二者共享执行与结算核心。Box 的环境打包与实际隔离分别声明；容器/VM 等执行后端尚未选择，现有实验没有沙箱保证。
 
-仓库附带一个 **scripted TUI 实验雏形**，供后续观察流程使用。当前生产模块尚未迁移；真实模型、外部监听、持久恢复和 Python 桥接仍在后续阶段。
+新终端前端已选 **OpenTUI + React，独立 Bun 进程，Rust 后端**。接入设计已记录，代码尚未开始。仓库当前仍只有旧 **Ratatui scripted 实验台**；生产迁移、真实模型、监听、持久恢复与外部 harness 配对均未完成。
 
 ## 先看这几份材料
 
 - [核心逻辑盘点](docs/core-inventory.md)：Python 当前有什么、每个模块负责什么、迁移时不能丢什么。
-- [架构总图](docs/architecture.md)：主动监听与作为 Tool 被调用如何共用执行/结算核心；普通工具、按需 AgentRuntime、子 Agent、证据与恢复的边界。
+- [平台架构与总图](docs/platform-architecture.md)：PuPu/OpenTUI/headless、Box Host、harness adapters、运行环境与实际隔离的边界。
+- [原生 harness 架构](docs/architecture.md)：主动监听与作为 Tool 被调用如何共用执行/结算核心；外部 harness 不必采用这套内部实现。
+- [OpenTUI 接入与最小交互测试](docs/tui-integration.md)：复用/自建清单、小接口、传输取舍、T01–T08 与真实 API 测试时点；[选型决定](docs/decisions/0005-opentui-and-box-platform.md)。
 - [开源复用与依赖选择](docs/reuse.md)：逐库研究，区分 crate、fork、源码引入和离线 vendor。
 - [持续迁移路线](docs/roadmap.md)：每次一小块，以行为对照通过为完成标准。
 - [边界与兼容测试](docs/contracts.md)：TUI 直连、未来 Python/Protobuf 桥接、恢复和副作用规则。
@@ -21,7 +23,7 @@ OpenBox is a long-term Rust redesign of [Unchain](https://github.com/haoxiang-xu
 Python 参考版本固定为 `dev@d2aa98f54a9daa4862ba4cf529fe12406e380e34`。
 当前源码盘点为 340 个 Python 文件、151,223 行；这是范围测量，不是需要逐行翻译的清单。
 
-## 运行实验台
+## 运行现有 Ratatui 实验台
 
 需要 Rust stable：
 
@@ -35,9 +37,9 @@ cargo test --workspace --locked
 `1` 选择 Agent 调用 Tool 的场景，`2` 选择运行阶段 Observer/Hook 场景；空格逐步推进，`y/n` 处理实验审批，`r` 重置，`q` 退出。
 两个场景都使用本地预设数据，没有模型请求、真实文件写入或外部监听。Tool 场景保留调用与返回的关联 ID；它只是演示流程，尚未实现真实 Tool 分派。测试和 TUI 共用同一个 Rust 场景驱动器；不需要先接 Protobuf。
 
-当前只引入 Ratatui、Crossterm 及其锁定的传递依赖。后续开源模块按评估记录逐项接入，不预装所有候选框架。
+当前只安装 Ratatui、Crossterm 及其锁定的传递依赖。OpenTUI/Bun 前端尚未添加；上面的命令运行旧实验台。
 
-已选 **models.dev（模型目录数据源）**、**rust-genai / `genai`（模型调用协议）** 和 **官方 rmcp（MCP 工具协议）**。OpenBox 保留配置解析、权限、执行、预算、证据和恢复；分工见 [ADR-0004](docs/decisions/0004-model-catalog-and-mcp.md)，genai 原决定见 [ADR-0003](docs/decisions/0003-rust-genai-model-access.md)。选型已确认，代码接入与兼容验收尚未开始。
+原生 harness 已选 **models.dev（目录）**、**rust-genai / `genai`（模型协议）** 和 **官方 rmcp（MCP）**；外部 harness 默认保留自己的 provider/工具协议。分工见 [ADR-0004](docs/decisions/0004-model-catalog-and-mcp.md)、[ADR-0003](docs/decisions/0003-rust-genai-model-access.md)。选型已确认，代码接入与兼容验收尚未开始。
 
 ## 每个模块的完成定义
 

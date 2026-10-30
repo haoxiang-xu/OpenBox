@@ -41,3 +41,15 @@ Rust 二进制入口和 draw 的上游图结果为 UNKNOWN；Cargo target、二�
 
 机器验证摘要见 [architecture-review-20261023.json](evidence/architecture-review-20261023.json)。
 未请求真实模型、未执行上游测试，也没有进行生产 Listener、持久恢复或桥接验收。
+
+## 2026-10-30：OpenTUI 与多 Harness Box 设计更新
+
+本次只改文档、项目指引与架构图；Rust 源码、Cargo manifest/lock、前端依赖和 PuPu tickets 未改。
+
+- 新增平台总图与 [平台边界](platform-architecture.md)、[TUI 接入/最小验收](tui-integration.md)、ADR-0005；原图明确为原生 harness 内部架构。
+- 文档相对文件链接、JSON 语法、BC-001–015、SEQ-001–012 与 AC-001–023 的引用覆盖检查通过；Git diff whitespace 检查通过。
+- Mermaid CLI 12.0.0 解析平台源并生成 SVG，Chrome 渲染后目视检查 915×1839、21 个节点；没有安装新 TUI 依赖。
+- GitNexus 对 OpenBox 刷新索引并检查完整 `scope=all` 结果；实际变更仅文档 Section，无受影响执行流程。完整输出与差异范围检查留在本地审阅证据；不是生产行为验收。
+- 未重新跑 Cargo/PTY/模型测试：现有实现未改，本轮需要的是设计一致性和图/链接检查。新方案 T01–T08、真实 Bun/Rust 配对、原生/外部 harness、实际隔离后端和 real API tests 全部 **NOT_RUN**。
+
+中央共享研究通过独立分支与 PR 更新原选型状态及消费入口，保留初始候选比较和固定来源；项目细节仍以本仓为唯一维护位置。本次不合并、不发布、不启动付费测试。

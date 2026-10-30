@@ -168,6 +168,53 @@ models.dev 是数据来源，经受支持格式解析/校验/有作用域覆盖�
 AC-017（NOT_RUN）：目录 fixture 覆盖同模型多 host、缺失/未知字段、目录声称但 adapter 不支持、格式错误、
 离线/陈旧/损坏更新、有作用域覆盖、旧请求快照、恢复缺快照和价格/usage 分账；更新不扩大权限或改发送对象。
 
+## BC-012：未来 OpenTUI / headless ↔ Rust Box Host（DESIGN_PENDING）
+
+选型见 ADR-0005，细节见 [tui-integration.md](tui-integration.md)。首个探针拟用仅 loopback 的有界 HTTP JSON
+命令 + fetch SSE；独立鉴权、major/minor 与 capabilities、host epoch、session/generation、operation key、
+intent hash、approval revision 与 cursor 分层。UI 无权直接执行效果/授予权限；日志与终端/协议分别走独立通道。
+多客户端读投影，修改操作验控制权限；断线/detach 不隐式 cancel，stop Host/Box 是独立命令。
+首版只承诺同 epoch/保留窗口内的内存查询；重启/过期明确 ResumeUnavailable，不承诺磁盘恢复。
+
+AC-019（NOT_RUN）：T01–T08，经实际 Bun/OpenTUI 前端 + Rust 产物 + 本地传输，覆盖 headless 同义结果、
+allow/deny、并发工具、重复/冲突 key、审批过期/越权、忙时取消、断线按原操作查询、epoch/gap、队列限额、
+终端注入与 PTY 清理。记录版本/摘要/OS，不用前端 mock 或截图替代后端效果证据。
+
+## BC-013：未来规范会话接口 ↔ 原生/外部 Harness adapter（DESIGN_PENDING）
+
+普通 UI 会话、Box 生命周期、MCP Tool 与 ACP/原生协议分别协商。外部 harness 拥有自己的 loop、provider、
+MCP 与压缩；原生 genai/models.dev/rmcp 不自动注入外部。规范与原生 ID/配置/状态映射可追溯，
+capability unavailable/Unknown 显式返回；没有可靠事件时不能从文本制造 receipt 或审批已拦截的保证。
+真实效果控制只能承诺已验证的 mediation/执行后端约束；需要而不支持的权限/审批能力必须拒绝。
+
+AC-020（NOT_RUN）：至少一个真实固定版本 ACP 或 Codex app-server producer/adapter/consumer 配对，
+验证握手、输入/流终态、并发工具链、审批 allow/deny/stale、取消与完成竞态、错误/usage 来源、
+断线查询/恢复能力边界；无该能力时明确 unavailable。自写协议 fixture 不算真实 harness 兼容。
+
+## BC-014：未来 BoxTemplate ↔ 实例装配/运行环境（DESIGN_PENDING）
+
+语义对象见 [平台架构](platform-architecture.md)。模板有格式版本/不可变 digest、harness/adapter、
+目标平台、语言依赖、MCP/Skills 来源/哈希、策略、SecretRef 与 storage binding；本轮未发布 manifest schema。
+实例持有有效 revision/generation/进程 owner，安装步骤按执行内容授权。密钥只在运行时按范围解析注入，
+不得烘焙进模板/镜像/导出/日志。外部 Skills 格式与 MCP 能力须逐项验证，不宣称跨 harness 通用。
+
+AC-021（NOT_RUN）：固定实际 harness + 语言运行时 + MCP/Skill 的环境配对；验证缺依赖、平台/版本不兼容、
+来源变更/损坏、配置升级、凭据范围/撤销/脱敏、启动失败、停止/清理、临时环境销毁后证据保留。
+实例 Ready 不等于任务成功，重启 generation 不复用旧审批；不修改现有 Python/PuPu 生产环境。
+
+## BC-015：未来隔离要求 ↔ 实际执行后端（DESIGN_PENDING）
+
+requested/effective guarantees 分别保存；具体容器/VM 等后端未选型。host-process/venv 明确无 OS 隔离。
+只允许已验证的资源、路径、网络、进程约束，需求无法满足则拒绝，禁止无声降级。应用层权限与 OS 隔离
+分别验证；外部 harness 能否拦截工具调用不能从“装进 Box”推断。Rust 内存安全不是此边界的证明。
+
+AC-022（NOT_RUN）：实际 backend/OS/arch/产物组合验证声明的文件/挂载、网络、进程树、资源与凭据限制，
+含失败启动、取消、强杀、超时和清理后残留。报告未覆盖机制；未经过这些验证不能启用相应隔离承诺。
+
+AC-023（NOT_RUN，BC-010/012/013）：同一长输出/慢 UI 情况下控制命令仍可达，snapshot/cursor 补齐不丢
+关键事实；超保留窗口/host 重启显式失败，Unknown 不盲重发；原始工具/evidence 与规范投影可对应，
+终端清洗/截断不改原文。外部不提供信息时 Unknown/unavailable，不伪造零 usage 或统一终态。
+
 ## 状态序列
 
 - **SEQ-001 / M0 / AC-001–003、008：** Ready → Running → AwaitingApproval → allow →
@@ -193,6 +240,15 @@ AC-017（NOT_RUN）：目录 fixture 覆盖同模型多 host、缺失/未知字�
 - **SEQ-009 / 将来 / AC-017、018、005：** 固定目录快照 → 按 host/config 解析并验 adapter 支持 →
   编译预算/冻结模型 intent → genai → 工具提案 → 核心校验/冻结 intent 并按 profile 留账 → 审批与派发前复验 → 本地或 rmcp driver →
   关联 receipt/结算 → 下一轮模型 view。普通 MCP Invoke 从准入进入 SEQ-005，不额外调用 genai。
+
+- **SEQ-010 / 将来 / AC-019、023：** 协商/授权 → 开 session → 按 key 接纳 operation → snapshot/cursor +
+  增量投影 → 操作指定审批或 cancel → receipt/typed outcome；断线后同 epoch 查询原操作并补状态，
+  不因响应丢失重做。epoch/保留失效明确 ResumeUnavailable，外部效果未决保持 Unknown。
+- **SEQ-011 / 将来 / AC-020：** 固定 harness/adapter/协议 → 协商有效能力 → 规范输入映射原生身份 →
+  原生事件/交互 → adapter 验证并关联投影 → 原生完成/错误/未决结果；无工具审批/恢复能力不伪装支持。
+- **SEQ-012 / 将来 / AC-021、022：** 固定 BoxTemplate → 校验产物/环境/权限 → 核 requested/effective 隔离 →
+  装配实例并按范围注入凭据 → 启动/握手 → Ready → 操作 → 显式 stop/监督清理 → 结算或标记未决 →
+  按保留策略移交证据；缺必要保证即拒绝，不偷偷 host-process 降级。
 
 M0 的磁盘重启/远程部署为 N/A（实验状态按定义只在内存）；未来生产恢复、跨语言桥接、
 原生 provider、PuPu 正常/graph/subagent 与打包产物测试全部是 NOT_RUN，不属于 N/A。

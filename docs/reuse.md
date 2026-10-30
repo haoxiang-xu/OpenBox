@@ -6,6 +6,9 @@
 
 ## 四种接入方式
 
+2026-10-30 补充：新 TUI 采用锁定版本的公开 **npm 包** `@opentui/core` + `@opentui/react`，
+与 Cargo 依赖分别管理；详见 [ADR-0005](decisions/0005-opentui-and-box-platform.md)。不复制 OpenCode 私有 workspace。
+
 | 方式 | 适用条件 | 我们实际要维护的内容 |
 | --- | --- | --- |
 | Cargo crate + lockfile | 上游有合适的独立接口，领域逻辑可放 adapter 后 | 锁定版本、feature、升级对照、依赖审查；本轮 Ratatui/Crossterm 用此方式 |
@@ -24,7 +27,8 @@
 
 | 职责 | 候选 / 一手来源 | 选择理由与必须验证的点 | 接入状态 |
 | --- | --- | --- | --- |
-| TUI 绘制 | [Ratatui](https://ratatui.rs/), [TestBackend](https://docs.rs/ratatui/latest/ratatui/backend/struct.TestBackend.html) | 适合状态/事件面板，可无终端测试；终端清理和尺寸变化需实际测 | **采用 crate 0.30.2**，仅实验台 |
+| 新终端前端 | [OpenTUI](https://github.com/anomalyco/opentui)，公开 core + React 包 | Anomaly/OpenCode 生态，复用布局/输入/滚动/Markdown/code/diff；运行时/native assets 和退出需实测 | **已选外部 npm 包；研究基线0.8.0，尚未安装，验收 NOT_RUN**；独立 Bun 进程 + Rust 后端 |
+| 旧 TUI 绘制 | [Ratatui](https://ratatui.rs/), [TestBackend](https://docs.rs/ratatui/latest/ratatui/backend/struct.TestBackend.html) | 保留现有 M0 fixture 证据；不再作为新前端路线 | **采用 crate 0.30.2**，仅旧实验台 |
 | 终端输入/恢复 | [Crossterm](https://github.com/crossterm-rs/crossterm) | 与 Ratatui 配套；Press/Release、raw mode、退出恢复需要测试 | **采用 crate 0.29.0** |
 | TUI 备选 | [Cursive](https://github.com/gyscos/cursive/blob/main/README.md) | View/dialog/callback 组织方式；本实验台更需要直接画状态和时间线，因此先选 Ratatui | 未安装；不声称完成全面性能比较 |
 | 并发、队列、取消 | [Tokio](https://tokio.rs/tokio/tutorial/channels), tokio-util CancellationToken | 有界队列；领域核心不直接把 channel 当持久 inbox | 候选 crate；出现真实异步 IO 时接入 |
@@ -40,10 +44,15 @@
 | 事件观测 | [tracing](https://github.com/tokio-rs/tracing) | 调试 span 与可恢复领域 journal 分开；脱敏、因果 ID 与队列丢失可见 | 候选 crate |
 | Token/文本处理 | [Hugging Face tokenizers](https://github.com/huggingface/tokenizers) 等 | 先保留现有估算合同；真实 tokenizer 会改变预算语义，需模型/语言和二进制成本评估 | 研究候选，不与估算器混为一谈 |
 | Protobuf / RPC | [prost](https://github.com/tokio-rs/prost), [gRPC Rust / tonic](https://github.com/grpc/grpc-rust), 官方 protobuf Rust | 区分序列化和传输；unknown fields、可选值、代码生成、工具链版本逐项验证 | **延后实现**；TUI 不依赖它 |
+| 外部 Harness 会话 | [官方 Rust ACP SDK](https://github.com/agentclientprotocol/rust-sdk) 或 harness 原生服务协议 | 按 capabilities、固定版本产物对逐项验证；ACP 不等于 MCP，不替代 Box 管理 | 候选 adapter 依赖，未安装；不强制所有外部 harness 采用 ACP |
+| Box 执行环境/隔离 | 语言依赖锁定、容器/VM 等机制待比较 | 可复现配置与实际隔离保证分开；host-process 明确无 OS 隔离 | 设计边界已记录，具体执行后端未选型/未实现 |
 | 进程内 Python 备选 | [PyO3](https://pyo3.rs/) | 零 RPC 但涉及 ABI、GIL/并发、崩溃与打包，不能作为默认决定 | 延后比较 |
 
 本轮没有引入 genai、rmcp、Rig、Goose、Codex、Tokio、SQLite 或 Python bridge 的生产依赖，也未下载/安装 models.dev 运行快照。
 真实安装集合可由 `cargo metadata --locked` 及 Cargo.lock 检查。
+
+2026-10-30 的 OpenTUI/平台补充同样只有文档：没有新增 npm/Cargo manifest、锁文件、UI runtime 或执行后端。
+genai/models.dev/rmcp 选择适用于原生 harness/显式服务，外部 harness 仍使用其自己的协议栈。
 
 ## 从现成项目吸收的坑，转成我们的测试
 

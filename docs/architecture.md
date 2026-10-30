@@ -1,4 +1,8 @@
-# OpenBox 整体架构：两种能力模式，一个执行与结算核心
+# OpenBox 原生 Harness：两种能力模式，一个执行与结算核心
+
+**范围更新（2026-10-30）：** 本页与现有 SVG 描述原生 Rust harness 内部，不是整个多 harness Box 平台。
+外层 [平台架构与总图](platform-architecture.md)定义 PuPu/OpenTUI、Box Host、环境与外部 harness adapter；
+外部 harness 保留自己的 loop，不必实现下面的 AgentRuntime/Observer。新 TUI 已选 [OpenTUI 独立前端](tui-integration.md)。
 
 状态：**目标设计 / PROPOSED，未实施**。整理日期：2026-10-23（America/Vancouver）。当前 Rust 仍只有 M0 scripted TUI；图中的生产模块尚未实现。Python 基线仍是 `d2aa98f54a9daa4862ba4cf529fe12406e380e34`，范围见[核心盘点](core-inventory.md)。
 
@@ -6,7 +10,7 @@
 
 研究基线：[central-workspace 共享资料库](https://github.com/haoxiang-xu/central-workspace/tree/8f44525d646393c551ea4b093f397a2d887b9c56/data/projects/haoxiang-xu--central-workspace/research/agent-harnesses)（私有，需仓库权限）。通用分析留在那里；本页只记录 OpenBox 的适用判断，并提供关键公开来源。
 
-## 1. 完整架构图
+## 1. 原生 Harness 完整架构图
 
 ![OpenBox 目标架构：入口、Callable、按需 AgentRuntime、共享执行核心、证据与恢复](architecture.svg)
 
@@ -42,6 +46,8 @@ SDK、TUI、headless、未来 Python/Protobuf 是接入方式。同一能力可�
 ### 已选依赖：资料、模型协议与工具协议各有职责
 
 2026-10-25 的选型见 [ADR-0003](decisions/0003-rust-genai-model-access.md) 和 [ADR-0004](decisions/0004-model-catalog-and-mcp.md)。三项均为 **选型 ACCEPTED、接入 NOT_STARTED、兼容验收 NOT_RUN**；总图继续表示职责，不表示生产模块已经实施。
+
+此处依赖分工适用于原生 harness；封装外部 harness 不自动接管其模型目录/provider/MCP clients。
 
 | 依赖 | 在总图的位置 | 提供什么 | OpenBox 继续负责什么 |
 | --- | --- | --- | --- |
