@@ -5,6 +5,8 @@
 //! each dispatch permit directly to its supervised driver. Driver I/O and
 //! cancellation take place outside this state machine.
 
+pub mod sha256;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 

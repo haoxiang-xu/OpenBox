@@ -32,7 +32,8 @@
 | 终端输入/恢复 | [Crossterm](https://github.com/crossterm-rs/crossterm) | 与 Ratatui 配套；Press/Release、raw mode、退出恢复需要测试 | **采用 crate 0.29.0** |
 | TUI 备选 | [Cursive](https://github.com/gyscos/cursive/blob/main/README.md) | View/dialog/callback 组织方式；本实验台更需要直接画状态和时间线，因此先选 Ratatui | 未安装；不声称完成全面性能比较 |
 | 并发、队列、取消 | [Tokio](https://tokio.rs/tokio/tutorial/channels), tokio-util CancellationToken | 有界队列；领域核心不直接把 channel 当持久 inbox | 候选 crate；出现真实异步 IO 时接入 |
-| 序列化/类型 | [Serde](https://serde.rs/), serde_json，必要时 schemars | 明确未知字段、重复 JSON key、数值范围、null/缺省与来源哈希 | 候选 crate；先定真实领域合同 |
+| 序列化/类型 | [Serde](https://serde.rs/) 1.0.229、serde_json 1.0.154 | M1 的文本 Tool 在准入前拒绝未知或重复字段，锁定解码后的 UTF-8 字节 | **已采用外部 crate**，由 Cargo.lock 固定，升级重跑固定样例和负例 |
+| 文本摘要值 | [RustCrypto sha2](https://github.com/RustCrypto/hashes) 0.10.9 | 沿用工作区已有锁定版本，验证 ASCII、Unicode、NUL 与空输入的 SHA-256 值 | **已采用外部 crate**，默认 features，MIT 或 Apache-2.0；升级重跑固定样例 |
 | HTTP/stream | 模型协议由 [genai](https://github.com/jeremychone/rust-genai) 处理；非模型 HTTP 按需评估 [reqwest](https://github.com/seanmonstar/reqwest) | OpenBox 仍验证超时、取消、流式事件、错误体和发送后不确定性；HTTP 成功不等于模型任务成功 | 不自建各厂商模型 stream parser；实际依赖/features 待接入核定 |
 | LLM/provider 模块 | [rust-genai / genai](https://github.com/jeremychone/rust-genai) | 原生 Rust 统一模型接口；保留原生字段、工具链、usage 与错误/取消语义。维护集中度和升级需要持续核查 | **已选外部 crate；接入 NOT_STARTED，验收 NOT_RUN**，见 ADR-0003 |
 | 模型目录 / 能力 / 价格参考 | [models.dev](https://github.com/anomalyco/models.dev) | 校验并固定本地快照；区分模型/host、Unknown、来源与覆盖。目录不证明 genai 支持，不自动改变 endpoint、权限或核价信任链 | **已选数据源；接入 NOT_STARTED，验收 NOT_RUN**，见 ADR-0004；不引入 JS 框架 |

@@ -1,0 +1,69 @@
+{
+  "python_source": "9af29599b4e93f36eb2b93fefd1abb51907dfff9",
+  "manifest_digest": "sha256:8bb1c7d474eed7bd82f906ac6cd88a6b7e073a23f46319cf500ebbd6b50ff17b",
+  "cases": [
+    {
+      "name": "ascii",
+      "arguments": "{\"text\":\"abc\"}",
+      "expected": {
+        "digest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      }
+    },
+    {
+      "name": "unicode",
+      "arguments": "{\"text\":\"工具 🧰\"}",
+      "expected": {
+        "digest": "b022e5662e3026c4e0219a1c533fc2fcd001276b55127b22da59da36577f9b30"
+      }
+    },
+    {
+      "name": "empty",
+      "arguments": "{\"text\":\"\"}",
+      "expected": {
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "name": "embedded_nul",
+      "arguments": "{\"text\":\"a\\u0000b\"}",
+      "expected": {
+        "digest": "59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138"
+      }
+    },
+    {
+      "name": "wrong_type",
+      "arguments": "{\"text\":123}",
+      "expected": {
+        "error": "invalid_input"
+      }
+    },
+    {
+      "name": "missing_text",
+      "arguments": "{}",
+      "expected": {
+        "error": "invalid_input"
+      }
+    },
+    {
+      "name": "unknown_field",
+      "arguments": "{\"text\":\"abc\",\"extra\":true}",
+      "expected": {
+        "error": "invalid_input"
+      }
+    },
+    {
+      "name": "bad_json",
+      "arguments": "{\"text\":",
+      "expected": {
+        "error": "invalid_input"
+      }
+    },
+    {
+      "name": "wrong_shape",
+      "arguments": "[\"abc\"]",
+      "expected": {
+        "error": "invalid_input"
+      }
+    }
+  ]
+}

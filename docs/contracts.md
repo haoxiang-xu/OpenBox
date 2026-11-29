@@ -128,13 +128,13 @@ source IDs/range、revision、config、generation、原文引用和 usage。保�
 AC-010（NOT_RUN）：至少三轮压缩夹新证据、用户改口、失败工具及重启；验证工具配对、native metadata、
 未完成事项、原文回取、实际任务产物和模型请求/费用。单独核取消后迟到摘要、双 writer、模型/config 变更。
 
-## BC-008：未来能力提案 ↔ 共同准入/结算核心（DESIGN_PENDING）
+## BC-008：能力提案 ↔ 共同准入/结算核心（IN_PROGRESS）
 
 普通 Callable 拥有 Invocation，不强制创建 Run/Context。phase Observer 只取得 owned snapshot 与受限 handles，
 提出允许的 delta/effect；不能直接改 RunState、批准自己或伪造 receipt。phase/base revision/generation、
 参数与权限校验后才接纳；持久屏障由核心拥有。外部 I/O 和递归 dispatch 不在控制锁内执行。
 
-AC-011（NOT_RUN）：同一确定性能力分别由普通 Tool、Observer/策略触发，授权、审批、outcome 与关联规则一致，
+AC-011（[本地已验证，Host 待验](evidence/native-cp41.md#m1-本地验收)）：同一确定性能力分别由普通 Tool、Observer/策略触发，授权、审批、outcome 与关联规则一致，
 模型请求为零；未知提案、错 phase、旧版本、越权、回调重入被拒。单 run 串行提交但慢 I/O 不堵控制面。
 
 ## BC-009：未来 Agent.as_tool ↔ child Run / 父 Invocation（DESIGN_PENDING）
@@ -229,7 +229,7 @@ AC-023（NOT_RUN，BC-010/012/013）：同一长输出/慢 UI 情况下控制命
 - **SEQ-004 / 将来 / AC-009：** Agent Tool 调用或运行阶段通知 → 受限 snapshot/参数 →
   纯 value/delta/效果提案 → 合法性与权限检查 → 必要的审批/留账 → 才执行 IO → 关联回执；
   IO 型 handler 在 driver 中调用，不能在提案阶段先执行。Agent.as_tool 再进入子运行序列。
-- **SEQ-005 / 将来 / AC-011、015：** 普通调用 → Invocation → 最终 intent 校验/审批 →
+- **SEQ-005 / 本地已验证，Host 待验 / AC-011、015：** 普通调用 → Invocation → 最终 intent 校验/审批 →
   按 profile 留账 → supervised dispatch（纯结果可跳过外部 IO）→ receipt → 结算原 call ID；不创建 Agent Run。
 - **SEQ-006 / 将来 / AC-012：** 父 Invocation/delegation+WaitSet → 独立 child → 父 Waiting/yield slot →
   状态+cursor 等待 → child receipt → 原父调用一次结算；取消和重复恢复有独立负例。

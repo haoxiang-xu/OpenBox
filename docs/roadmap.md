@@ -14,7 +14,7 @@
 | 阶段 | 可检查的结果 | 当前状态 | 通过条件 |
 | --- | --- | --- | --- |
 | M0 | 核心盘点、架构总图、复用清单、本地 TUI 实验台 | INCEPTION：本轮交付 | 编译、按键流、审批允许/拒绝、headless 和终端恢复验证；不计算为 Python parity |
-| M1 | 第一个真实模块：运行领域类型 + 受限 effects/state transition | NOT_STARTED | 固定 Python 样例；Rust 结果/错误对照；ID、完成/等待/失败语义明确 |
+| M1 | 第一个真实模块：运行领域类型 + 受限 effects/state transition | [VERIFIED（本地）](evidence/native-cp41.md#m1-本地验收) | 固定 Python 样例；Rust 结果/错误对照；ID、完成/等待/失败语义明确 |
 | M2 | 最小真实纵向循环：genai 模型 adapter → 工具审批 → 工具结果 → 完成 | NOT_STARTED | 接入 TUI；脚本 provider 与至少一个真实 provider 各自验证；预算/取消可观察 |
 | M3 | 纯上下文算法：预算、合法后缀、trim、原文引用 | NOT_STARTED | 与 Python golden/fuzz 样例一致；性能测量；不迁移旧 DB |
 | M4 | Journal、回执、交互与恢复；再接 summary/Memory | NOT_STARTED | 崩溃点矩阵、重复/外来响应、证据回查；真实多轮摘要质量另评 |
@@ -23,7 +23,7 @@
 | M7 | Python 桥接、宿主接入与选择性替换 | NOT_STARTED | 严格 wire、产物配对、版本协商与端到端验证；按模块切换与回退 |
 | Later | 实际隔离执行后端与分发 | DESIGN_PENDING | Box 定义/实际保证从早期合同明确；具体容器/VM 等机制另选、另测，host-process 不算沙箱 |
 
-M1 的范围可在下一次动工前缩小。M3 适合尽早单独验证纯算法，但不因已有 Python 优化就
+M1 以有界文本 Tool 验证共享执行语义。M3 适合尽早单独验证纯算法，但不因已有 Python 优化就
 假定 Rust 自带额外性能收益。每次切片都测；模型延迟、网络和存储不一定因换语言而减少。
 
 2026-10-25 已确认 rust-genai（模型协议）、models.dev（目录数据源）和官方 rmcp（MCP 协议），见
@@ -31,7 +31,7 @@ M1 的范围可在下一次动工前缩小。M3 适合尽早单独验证纯算�
 目录解析/快照、MCP client/server 与模型闭环分别留验证证据；选型不启动新阶段，M2/M6 仍为 NOT_STARTED。
 
 架构重整见 [ADR-0002](decisions/0002-shared-execution-core.md)：共享准入/权限/效果/结算，普通 Callable
-不强制创建 Agent Run。上述阶段仍未开工，本次只细化设计，不调整版本范围。
+不强制创建 Agent Run。M1 由同一个本地执行核心接纳两种入口。
 M2 可明确为不承诺 restart 的受控实验；若真实写工具对外承诺恢复，最小 intent/receipt/Unknown
 记录和提交屏障须与它一起实现，不能等完整 M4 Memory/Jobs。Listener 的接纳/消费双游标、
 child 等待的资源规则随相应 adapter 接入验证，M0 scripted 场景不代替生产证据。
