@@ -15,7 +15,7 @@
 | --- | --- | --- | --- |
 | M0 | 核心盘点、架构总图、复用清单、本地 TUI 实验台 | INCEPTION：本轮交付 | 编译、按键流、审批允许/拒绝、headless 和终端恢复验证；不计算为 Python parity |
 | M1 | 第一个真实模块：运行领域类型 + 受限 effects/state transition | [VERIFIED（本地）](evidence/native-cp41.md#m1-本地验收) | 固定 Python 样例；Rust 结果/错误对照；ID、完成/等待/失败语义明确 |
-| M2 | 最小真实纵向循环：genai 模型 adapter → 工具审批 → 工具结果 → 完成 | NOT_STARTED | 接入 TUI；脚本 provider 与至少一个真实 provider 各自验证；预算/取消可观察 |
+| M2 | 最小真实纵向循环：genai 模型 adapter → 工具审批 → 工具结果 → 完成 | IN_PROGRESS，[headless 与首个真实模型已验](evidence/native-m2.md) | 接入 TUI；脚本 provider 与至少一个真实 provider 各自验证；预算/取消可观察 |
 | M3 | 纯上下文算法：预算、合法后缀、trim、原文引用 | NOT_STARTED | 与 Python golden/fuzz 样例一致；性能测量；不迁移旧 DB |
 | M4 | Journal、回执、交互与恢复；再接 summary/Memory | NOT_STARTED | 崩溃点矩阵、重复/外来响应、证据回查；真实多轮摘要质量另评 |
 | M5 | 外部监听入口的一种真实来源 | NOT_STARTED | 过滤/去重/有界排队、重连与游标政策；触发与工具权限分离；缺事件可见 |
@@ -28,7 +28,7 @@ M1 以有界文本 Tool 验证共享执行语义。M3 适合尽早单独验证�
 
 2026-10-25 已确认 rust-genai（模型协议）、models.dev（目录数据源）和官方 rmcp（MCP 协议），见
 [ADR-0003](decisions/0003-rust-genai-model-access.md)、[ADR-0004](decisions/0004-model-catalog-and-mcp.md)。
-目录解析/快照、MCP client/server 与模型闭环分别留验证证据；选型不启动新阶段，M2/M6 仍为 NOT_STARTED。
+模型闭环已完成首个本地模型实测。目录解析/快照、MCP client/server 各有独立验收，M6 为 NOT_STARTED。
 
 架构重整见 [ADR-0002](decisions/0002-shared-execution-core.md)：共享准入/权限/效果/结算，普通 Callable
 不强制创建 Agent Run。M1 由同一个本地执行核心接纳两种入口。
@@ -44,8 +44,8 @@ child 等待的资源规则随相应 adapter 接入验证，M0 scripted 场景�
 - **外部 harness**：先选一个有明确协议的固定版本配对，验证 session/工具/审批/取消/恢复与能力缺口；不套原生 Agent loop。环境封装与该 harness 会话支持分别计完成度。
 - **Box 环境**：早期明确 template/instance、资源、凭据引用和存储生命周期；实际语言运行时/MCP/Skills 配对与隔离 backend 分别验收。初期无隔离模式必须明确展示，安全要求不足时拒绝。
 
-这些是设计与验证边界，均未启动实现；不新增 PuPu Release 范围。real API 测试在 UI 离线切片通过后，
-分别用于原生 genai 两轮工具闭环、外部 harness 实际模型事件、summary 连续压缩与续做；有界预算与产物配对另记。
+原生路径先用 headless 完成离线合同和真实模型闭环，再由 UI 验收实际前后端配对。外部 harness 实际模型事件、
+summary 连续压缩与续做各自留真实模型证据。
 
 ```text
 Module ID / Python pinned commit:

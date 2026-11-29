@@ -23,7 +23,7 @@
 
 2026-10-25：用户已选择 **rust-genai / `genai`** 作为统一模型接入库，见
 [ADR-0003](decisions/0003-rust-genai-model-access.md)；另选择 **models.dev 数据源与官方 rmcp**，分工见
-[ADR-0004](decisions/0004-model-catalog-and-mcp.md)。选型已确认，接入仍为 NOT_STARTED，兼容验收 NOT_RUN。
+[ADR-0004](decisions/0004-model-catalog-and-mcp.md)。genai 的 Ollama 本地闭环进入 M2 实测，目录和 MCP 的原生接入各自跟踪。
 
 | 职责 | 候选 / 一手来源 | 选择理由与必须验证的点 | 接入状态 |
 | --- | --- | --- | --- |
@@ -35,7 +35,7 @@
 | 序列化/类型 | [Serde](https://serde.rs/) 1.0.229、serde_json 1.0.154 | M1 的文本 Tool 在准入前拒绝未知或重复字段，锁定解码后的 UTF-8 字节 | **已采用外部 crate**，由 Cargo.lock 固定，升级重跑固定样例和负例 |
 | 文本摘要值 | [RustCrypto sha2](https://github.com/RustCrypto/hashes) 0.10.9 | 沿用工作区已有锁定版本，验证 ASCII、Unicode、NUL 与空输入的 SHA-256 值 | **已采用外部 crate**，默认 features，MIT 或 Apache-2.0；升级重跑固定样例 |
 | HTTP/stream | 模型协议由 [genai](https://github.com/jeremychone/rust-genai) 处理；非模型 HTTP 按需评估 [reqwest](https://github.com/seanmonstar/reqwest) | OpenBox 仍验证超时、取消、流式事件、错误体和发送后不确定性；HTTP 成功不等于模型任务成功 | 不自建各厂商模型 stream parser；实际依赖/features 待接入核定 |
-| LLM/provider 模块 | [rust-genai / genai](https://github.com/jeremychone/rust-genai) | 原生 Rust 统一模型接口；保留原生字段、工具链、usage 与错误/取消语义。维护集中度和升级需要持续核查 | **已选外部 crate；接入 NOT_STARTED，验收 NOT_RUN**，见 ADR-0003 |
+| LLM/provider 模块 | [rust-genai / genai](https://github.com/jeremychone/rust-genai) | 原生 Rust 统一模型接口；保留原生字段、工具链、usage 与错误/取消语义。维护集中度和升级需要持续核查 | **已采用外部 crate 0.7.6**，见 [M2 验收](evidence/native-m2.md) 与 ADR-0003 |
 | 模型目录 / 能力 / 价格参考 | [models.dev](https://github.com/anomalyco/models.dev) | 校验并固定本地快照；区分模型/host、Unknown、来源与覆盖。目录不证明 genai 支持，不自动改变 endpoint、权限或核价信任链 | **已选数据源；接入 NOT_STARTED，验收 NOT_RUN**，见 ADR-0004；不引入 JS 框架 |
 | LLM 备选参考 | [Rig 模型层](https://docs.rs/rig-core/0.45.0/rig_core/) | 可独立复用模型层；本次选择 genai，不引入其 AgentRuntime | 研究参考，未安装 |
 | 完整 Agent 参考 | [Goose](https://github.com/aaif-goose/goose), [Codex Rust workspace](https://github.com/openai/codex/blob/main/codex-rs/Cargo.toml) | 看 CLI/runtime/协议/工具的拆分与测试；产品内部 crate 不自动是稳定公共 SDK | 参考与潜在小模块来源；未复制源码 |
@@ -49,7 +49,7 @@
 | Box 执行环境/隔离 | 语言依赖锁定、容器/VM 等机制待比较 | 可复现配置与实际隔离保证分开；host-process 明确无 OS 隔离 | 设计边界已记录，具体执行后端未选型/未实现 |
 | 进程内 Python 备选 | [PyO3](https://pyo3.rs/) | 零 RPC 但涉及 ABI、GIL/并发、崩溃与打包，不能作为默认决定 | 延后比较 |
 
-本轮没有引入 genai、rmcp、Rig、Goose、Codex、Tokio、SQLite 或 Python bridge 的生产依赖，也未下载/安装 models.dev 运行快照。
+M2 通过 genai 处理 Ollama wire，用 Tokio 和 tokio-util 处理本地异步等待与取消。reqwest 仅配置传输策略，Ollama 请求编码与响应转换由 genai 提供。
 真实安装集合可由 `cargo metadata --locked` 及 Cargo.lock 检查。
 
 2026-10-30 的 OpenTUI/平台补充同样只有文档：没有新增 npm/Cargo manifest、锁文件、UI runtime 或执行后端。

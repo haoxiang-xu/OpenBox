@@ -1,7 +1,7 @@
 # ADR-0003：选择 rust-genai 作为统一模型接入库
 
 - 日期：2026-10-25（America/Vancouver）
-- 状态：**ACCEPTED / 用户已确认选型；接入 NOT_STARTED，兼容验收 NOT_RUN**
+- 状态：**ACCEPTED / [M2 的本地 Ollama 闭环已验](../evidence/native-m2.md)**
 - 范围：模型厂商协议适配；不改变 [ADR-0002](0002-shared-execution-core.md) 的运行核心职责。
 - 研究依据：[共享模型接入与维护团队核验](https://github.com/haoxiang-xu/central-workspace/blob/aa59a7fbc393b9cd99c497de8e9dcd72366df8bb/data/projects/haoxiang-xu--central-workspace/research/agent-harnesses/model-access-2026-10-25.md)。
 
@@ -29,16 +29,14 @@ Rig 保留为研究参考；agentgateway 等独立网关不是本次默认部署
 
 本轮阅读的发布基线为 [v0.7.1](https://github.com/jeremychone/rust-genai/tree/v0.7.1)，不是 `main` 的 WIP，也不是已部署版本。实际接入时固定经验证的发布版、features 与 Cargo.lock，并记录 MSRV、目标平台及依赖成本。
 
-上游声明为 MIT OR Apache-2.0；接入时核验实际发布物及传递依赖的许可和 notices。本次不修改 Cargo.toml/Cargo.lock，不产生已安装依赖或生产可用的声明。
+M2 锁定 [0.7.6](https://crates.io/crates/genai/0.7.6)，实际发布物包含 MIT 和 Apache-2.0 许可。本地 HTTP 关闭默认 features，Cargo.lock 固定依赖。目标机的版本与制品摘要见 [M2 验收](../evidence/native-m2.md)。
 
 厂商接口变化由上游跟进，我们审查版本差异、验证实际产物后升级；已打包 OpenBox 不会随上游发布自动更新。对上游尚不支持的能力，明确返回限制；任何 fork 或源码引入另行记录原因与退出路径。
 
 ## 接入时的验证范围
 
-沿用 [BC-003、AC-005/015](../contracts.md) 与 [BC-007、AC-010](../contracts.md)；这些验收当前均为 NOT_RUN：
+沿用 [BC-003、AC-005/015](../contracts.md) 与 [BC-007、AC-010](../contracts.md)。后续完整验收：
 
 - 严格 fixture 与真实 provider 分开报告；核对至少两轮工具往返的 ID、流式参数、结果关联、签名/opaque 字段、Unicode 分块、usage 与未知停止/错误原因。
 - 验证断流、超时、发送后 Unknown、取消及资源收尾，确认不会重复执行工具或把未知结果记为成功。
 - 对 Summary 另验连续至少三轮压缩后证据、工具链、未完成事项和实际任务续做；库的序列化通过不能代替该验收。
-
-本 ADR 记录选型，不启动 M2 或真实模型测试，不改变其他模块状态。

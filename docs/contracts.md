@@ -30,9 +30,9 @@ bytes、时间和取消都需规定。未知版本/身份、超长帧、截断�
 AC-004（NOT_RUN）：用真实 producer 编码，独立严格 consumer 解码；双向、未知字段/版本、
 错身份、取消、背压、子进程退出与 exact artifact pair 测试。TUI 通过不能代替这一项。
 
-## BC-003：未来 IO driver ↔ provider / 工具（DESIGN_PENDING）
+## BC-003：IO driver ↔ provider / 工具（IN_PROGRESS）
 
-模型侧已选择 genai adapter（[ADR-0003](decisions/0003-rust-genai-model-access.md)），MCP 协议侧已选官方 rmcp（[ADR-0004](decisions/0004-model-catalog-and-mcp.md)）；接入与本节验收仍未开始，所选库不替代以下合同。
+模型侧已选择 genai adapter（[ADR-0003](decisions/0003-rust-genai-model-access.md)），MCP 协议侧已选官方 rmcp（[ADR-0004](decisions/0004-model-catalog-and-mcp.md)）。genai 的单工具本地 Ollama 闭环已验，见 [M2 验收](evidence/native-m2.md)。
 
 核心发出 typed intent，adapter 执行并返回 typed receipt。规范表示保留 call ID、参数、
 原始结果、usage、原生 provider extension 与错误分类。provider 原生数据可按显式 extension
@@ -41,11 +41,12 @@ AC-004（NOT_RUN）：用真实 producer 编码，独立严格 consumer 解码�
 审批绑定最终参数、资源、operation 与有效 policy revision；durable intent/approval 待办在暴露等待前提交，
 批准决定记录并复验后才派发。改变实际动作须重新校验和按需审批；ephemeral 待办不承诺重启恢复。
 无交互入口明确支持预授权、拒绝还是等待，不向不存在的 stdin 等回答。外部调用方不能伪造内部 receipt。
-AC-015（NOT_RUN）：测试原生工具两轮往返、Unicode 分块与内容保真、真实 adapter 的 executor/线程要求、
+AC-015（部分验收）：首个原生工具的两次模型请求和 UTF-8 参数往返已验。
+待验包括 Unicode 分块与内容保真、真实 adapter 的 executor/线程要求、
 保留输出上限后的持续 drain、取消/close/reap/join；分别报告 future 大小、实际执行栈和 debug/release。
 
-AC-005（NOT_RUN）：真实 provider wire、流式中断、工具并行/顺序、审批意图冻结、取消与
-发送后未知结果。先用严格 fixture 验证，再用真实模型验证需要模型参与的路径。
+AC-005（部分验收）：严格 Ollama HTTP fixture 核对工具提案、参数冻结、审批、取消和请求失败。一个真实 Ollama 模型完成两次请求的工具往返。
+待验范围包括流式中断、工具并行/顺序和发送后未知结果的对账。
 
 rmcp client 在初始化/能力协商成功后才接入可调用态。支持 stdio、Streamable HTTP（含 SSE 帧）；
 旧版独立 HTTP+SSE 需代理或另作兼容决定。保留 server/协议/工具/schema 快照与 scoped wire ID，
@@ -237,7 +238,7 @@ AC-023（NOT_RUN，BC-010/012/013）：同一长输出/慢 UI 情况下控制命
   候选产物 → generation/config/revision/CAS 复核 → 原子安装 view+cursor+baseline；失败保留原有效状态。
 - **SEQ-008 / 将来 / AC-011、013：** phase snapshot → Observer proposal → gate → reducer/效果；
   已提交事实 → 只读投影 → TUI/telemetry。用户操作另经命令准入，不从观察流回写。
-- **SEQ-009 / 将来 / AC-017、018、005：** 固定目录快照 → 按 host/config 解析并验 adapter 支持 →
+- **SEQ-009 / 本地单工具闭环已验 / AC-017、018、005：** 固定目录快照 → 按 host/config 解析并验 adapter 支持 →
   编译预算/冻结模型 intent → genai → 工具提案 → 核心校验/冻结 intent 并按 profile 留账 → 审批与派发前复验 → 本地或 rmcp driver →
   关联 receipt/结算 → 下一轮模型 view。普通 MCP Invoke 从准入进入 SEQ-005，不额外调用 genai。
 
