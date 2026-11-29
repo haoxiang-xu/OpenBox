@@ -1,10 +1,10 @@
 # OpenTUI 接入说明与最小交互验收
 
-日期：2026-10-30（America/Vancouver）。**OpenTUI + Rust 分离后端已选定；下面是待探针验证的设计，不是已实现 API。** 新 UI、传输、实际 harness 配对、打包与终端验收均 NOT_RUN。旧 Ratatui M0 结果见 [validation](validation.md)，不能转算为本方案通过。
+2026-11-29，OpenTUI 与原生 Rust 后端的单次工具任务已通过 macOS arm64 验收。[M2 验收](evidence/native-m2-tui.md)记录实际协议、离线审批/取消和本地 Qwen3 证据。下文保留通用 Box Host 设计及更广的交互验收矩阵。
 
 ## 1. 接入方式
 
-拟在本仓独立前端目录维护 OpenTUI 应用，以 `@opentui/core` + `@opentui/react` 的同版公开发布包作为外部 npm 依赖，锁文件固定实际依赖。首个研究基线 **0.8.0**；实施时再确认版本并记录升级差异。UI 由 Bun 启动，与 Rust Box Host 是两个进程。前端可用 JS/JSX，使用 OpenTUI JSX runtime；React 经验可复用，PuPu DOM 组件不能直接变成终端组件。
+M2 在 `apps/openbox-native-tui` 使用公开的 `@opentui/core` 和 `@opentui/react` 0.8.0。锁文件固定实际依赖。UI 由 Bun 1.3.14 启动，与本次原生 Rust Host 是两个进程。前端可用 JS/JSX，使用 OpenTUI JSX runtime；React 经验可复用，PuPu DOM 组件不能直接变成终端组件。
 
 Rust 拥有 session/operation/审批/取消/receipt 等真实状态；UI 只持有只读投影、编辑草稿与展示状态。TUI/headless 调相同的后端接口，不在 UI 里实现第二份 Agent loop、工具执行、模型 SDK、权限决定或凭据读取。
 
@@ -90,7 +90,7 @@ OpenTUI 主要节省终端 UI 基础设施，最费心的执行与恢复语义�
 | T07 过载与不可信输出 | 有限大输出、慢读、事件 gap、控制字符、工具 stderr | 内存/帧队列有界；取消可达；展示清洗不改原文；日志不污染协议或终端 |
 | T08 生命周期 | 正常退出、渲染/连接异常、可捕获信号、host/子进程退出 | raw mode/鼠标/光标/alternate screen 恢复；UI detach 与 stop 区分；不可捕获 kill 的恢复限制单独报告 |
 
-验证分三层：OpenTUI 内存按键/投影测试；**真实 Bun 前端 + Rust 二进制 + 本地传输**配对；真实 PTY。记录前端锁文件摘要、Bun/OpenTUI/React、Rust binary digest、OS/arch/终端与退出资源证据。首台以 macOS arm64 为实验目标，其余发布平台在实际宣布支持前逐项验证。T01–T08 与 BC-012/013、AC-019/020/023 对应，当前全为 NOT_RUN。
+验证分三层：OpenTUI 内存按键/投影测试；**真实 Bun 前端 + Rust 二进制 + 本地传输**配对；真实 PTY。记录前端锁文件摘要、Bun/OpenTUI/React、Rust binary digest、OS/arch/终端与退出资源证据。首台以 macOS arm64 为实验目标，其余发布平台在实际宣布支持前逐项验证。T01–T08 与 BC-012/013、AC-019/020/023 对应。M2 覆盖 T01 的单工具往返、T03 的取消、T08 的正常退出及部分 T02/T05/T06。通用前端其余矩阵待验。
 
 后续各自加验：
 

@@ -22,7 +22,7 @@ rust-genai 0.7.6 的原生 Ollama adapter 打到本地 HTTP fixture，再用 Oll
   仍未知。第二轮失败保留本次内存中的工具回执，传输和执行层均无自动重试。
 - 这是单 Tool、单提案、单进程的有界闭环。实际产物配对为本机编译的 Rust 命令与
   锁定的本地 Ollama 模型。持久恢复、流式中断、第二种模型协议、rmcp 和 OpenTUI
-  配对另行验收，M2 和 CP4.2 整体为 IN_PROGRESS。
+  配对分别验收。[后续 OpenTUI 验收](native-m2-tui.md)补齐了 M2，CP4.2 的第二种模型协议和 rmcp 仍待验。
 
 ## 验收
 

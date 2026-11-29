@@ -169,7 +169,7 @@ models.dev 是数据来源，经受支持格式解析/校验/有作用域覆盖�
 AC-017（NOT_RUN）：目录 fixture 覆盖同模型多 host、缺失/未知字段、目录声称但 adapter 不支持、格式错误、
 离线/陈旧/损坏更新、有作用域覆盖、旧请求快照、恢复缺快照和价格/usage 分账；更新不扩大权限或改发送对象。
 
-## BC-012：未来 OpenTUI / headless ↔ Rust Box Host（DESIGN_PENDING）
+## BC-012：OpenTUI / headless ↔ Rust Box Host（部分验收）
 
 选型见 ADR-0005，细节见 [tui-integration.md](tui-integration.md)。首个探针拟用仅 loopback 的有界 HTTP JSON
 命令 + fetch SSE；独立鉴权、major/minor 与 capabilities、host epoch、session/generation、operation key、
@@ -177,7 +177,12 @@ intent hash、approval revision 与 cursor 分层。UI 无权直接执行效果/
 多客户端读投影，修改操作验控制权限；断线/detach 不隐式 cancel，stop Host/Box 是独立命令。
 首版只承诺同 epoch/保留窗口内的内存查询；重启/过期明确 ResumeUnavailable，不承诺磁盘恢复。
 
-AC-019（NOT_RUN）：T01–T08，经实际 Bun/OpenTUI 前端 + Rust 产物 + 本地传输，覆盖 headless 同义结果、
+M2 已实现单终端单次运行的本地合同。前端通过私有子进程管道取得 v1、loopback 端口、bearer 和 run ID。
+`POST /v1/control` 接纳固定 schema 的 start/respond/cancel，`GET /v1/events` 发送带 revision 的完整 SSE
+快照。审批只对当前 run 的一次性 approval ID 生效。命令是否接纳和运行终态分别报告。
+见 [M2 的 schema 与测试记录](evidence/native-m2-tui.md)。
+
+AC-019（部分验收，M2）：T01–T08，经实际 Bun/OpenTUI 前端 + Rust 产物 + 本地传输，覆盖 headless 同义结果、
 allow/deny、并发工具、重复/冲突 key、审批过期/越权、忙时取消、断线按原操作查询、epoch/gap、队列限额、
 终端注入与 PTY 清理。记录版本/摘要/OS，不用前端 mock 或截图替代后端效果证据。
 
@@ -242,7 +247,7 @@ AC-023（NOT_RUN，BC-010/012/013）：同一长输出/慢 UI 情况下控制命
   编译预算/冻结模型 intent → genai → 工具提案 → 核心校验/冻结 intent 并按 profile 留账 → 审批与派发前复验 → 本地或 rmcp driver →
   关联 receipt/结算 → 下一轮模型 view。普通 MCP Invoke 从准入进入 SEQ-005，不额外调用 genai。
 
-- **SEQ-010 / 将来 / AC-019、023：** 协商/授权 → 开 session → 按 key 接纳 operation → snapshot/cursor +
+- **SEQ-010 / M2 单次交互已验 / AC-019、023：** 协商/授权 → 开 session → 按 key 接纳 operation → snapshot/cursor +
   增量投影 → 操作指定审批或 cancel → receipt/typed outcome；断线后同 epoch 查询原操作并补状态，
   不因响应丢失重做。epoch/保留失效明确 ResumeUnavailable，外部效果未决保持 Unknown。
 - **SEQ-011 / 将来 / AC-020：** 固定 harness/adapter/协议 → 协商有效能力 → 规范输入映射原生身份 →

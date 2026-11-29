@@ -27,7 +27,7 @@
 
 | 职责 | 候选 / 一手来源 | 选择理由与必须验证的点 | 接入状态 |
 | --- | --- | --- | --- |
-| 新终端前端 | [OpenTUI](https://github.com/anomalyco/opentui)，公开 core + React 包 | Anomaly/OpenCode 生态，复用布局/输入/滚动/Markdown/code/diff；运行时/native assets 和退出需实测 | **已选外部 npm 包；研究基线0.8.0，尚未安装，验收 NOT_RUN**；独立 Bun 进程 + Rust 后端 |
+| 新终端前端 | [OpenTUI](https://github.com/anomalyco/opentui)，公开 core + React 包 | Anomaly/OpenCode 生态，复用布局/输入/滚动/Markdown/code/diff；运行时/native assets 和退出需实测 | **已采用外部 npm 包 0.8.0**；独立 Bun 1.3.14 + Rust 后端，[M2 PTY 验收](evidence/native-m2-tui.md) |
 | 旧 TUI 绘制 | [Ratatui](https://ratatui.rs/), [TestBackend](https://docs.rs/ratatui/latest/ratatui/backend/struct.TestBackend.html) | 保留现有 M0 fixture 证据；不再作为新前端路线 | **采用 crate 0.30.2**，仅旧实验台 |
 | 终端输入/恢复 | [Crossterm](https://github.com/crossterm-rs/crossterm) | 与 Ratatui 配套；Press/Release、raw mode、退出恢复需要测试 | **采用 crate 0.29.0** |
 | TUI 备选 | [Cursive](https://github.com/gyscos/cursive/blob/main/README.md) | View/dialog/callback 组织方式；本实验台更需要直接画状态和时间线，因此先选 Ratatui | 未安装；不声称完成全面性能比较 |

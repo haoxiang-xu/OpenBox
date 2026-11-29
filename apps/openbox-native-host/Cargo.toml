@@ -1,0 +1,18 @@
+[package]
+name = "openbox-native-host"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+openbox-execution = { path = "../../crates/openbox-execution" }
+openbox-native = { path = "../../crates/openbox-native" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt", "sync"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["serde", "v4"] }

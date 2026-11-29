@@ -6,7 +6,7 @@ OpenBox 是封装 harness、MCP、Skills 与语言运行环境的 Box 平台，�
 
 **长期并行项目，不设整库重写截止日期。** 原生能力既可主动观察并响应，也可作为 Tool 被 Agent 调用，二者共享执行与结算核心。Box 的环境打包与实际隔离分别声明；容器/VM 等执行后端尚未选择，现有实验没有沙箱保证。
 
-新终端前端已选 **OpenTUI + React，独立 Bun 进程，Rust 后端**。接入设计已记录，代码尚未开始。仓库当前仍只有旧 **Ratatui scripted 实验台**；生产迁移、真实模型、监听、持久恢复与外部 harness 配对均未完成。
+原生引擎的 **OpenTUI + React** 已通过本地 M2 验收。它由独立 Bun 进程启动、连接 Rust 后端，经审批执行工具并把回执传回真实的本地 Qwen3。
 
 ## 先看这几份材料
 
@@ -24,6 +24,20 @@ OpenBox 是封装 harness、MCP、Skills 与语言运行环境的 Box 平台，�
 Python 参考版本固定为 `dev@d2aa98f54a9daa4862ba4cf529fe12406e380e34`。
 当前源码盘点为 340 个 Python 文件、151,223 行；这是范围测量，不是需要逐行翻译的清单。
 
+## 运行原生 OpenTUI
+
+需要 Rust stable、Bun 1.3.14 和本机 Ollama 中已安装的 `qwen3:14b`。从仓库根目录执行：
+
+```sh
+cargo build --locked -p openbox-native-host
+cd apps/openbox-native-tui
+bun install --frozen-lockfile
+bun --no-env-file src/main.jsx ../../target/debug/openbox-native-host
+```
+
+输入任务后按 F2。可用 F3 允许、F4 拒绝、F5 取消和 F10 退出。每次启动提供一次工具任务，
+显示模型回复、SHA-256 回执和 token 用量。[M2 实测与离线复跑](docs/evidence/native-m2-tui.md)。
+
 ## 运行现有 Ratatui 实验台
 
 需要 Rust stable：
@@ -38,9 +52,7 @@ cargo test --workspace --locked
 `1` 选择 Agent 调用 Tool 的场景，`2` 选择运行阶段 Observer/Hook 场景；空格逐步推进，`y/n` 处理实验审批，`r` 重置，`q` 退出。
 两个场景都使用本地预设数据，没有模型请求、真实文件写入或外部监听。Tool 场景保留调用与返回的关联 ID；它只是演示流程，尚未实现真实 Tool 分派。测试和 TUI 共用同一个 Rust 场景驱动器；不需要先接 Protobuf。
 
-当前只安装 Ratatui、Crossterm 及其锁定的传递依赖。OpenTUI/Bun 前端尚未添加；上面的命令运行旧实验台。
-
-原生 harness 已选 **models.dev（目录）**、**rust-genai / `genai`（模型协议）** 和 **官方 rmcp（MCP）**；外部 harness 默认保留自己的 provider/工具协议。分工见 [ADR-0004](docs/decisions/0004-model-catalog-and-mcp.md)、[ADR-0003](docs/decisions/0003-rust-genai-model-access.md)。选型已确认，代码接入与兼容验收尚未开始。
+原生 harness 已选 **models.dev（目录）**、**rust-genai / `genai`（模型协议）** 和 **官方 rmcp（MCP）**；外部 harness 默认保留自己的 provider/工具协议。分工见 [ADR-0004](docs/decisions/0004-model-catalog-and-mcp.md)、[ADR-0003](docs/decisions/0003-rust-genai-model-access.md)。genai 的单工具 Ollama 路径已通过 [M2 验收](docs/evidence/native-m2-tui.md)。
 
 ## 每个模块的完成定义
 
