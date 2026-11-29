@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/openbox-lab"]
+members = ["apps/openbox-lab", "crates/openbox-execution"]
 resolver = "3"
 
 [workspace.package]
