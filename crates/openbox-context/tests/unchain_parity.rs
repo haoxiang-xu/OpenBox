@@ -182,3 +182,72 @@ fn simultaneously_outstanding_calls_must_have_distinct_identities() {
         ContextError::InvalidToolLink
     );
 }
+
+#[test]
+fn duplicate_calls_or_results_within_one_message_are_rejected() {
+    let histories = [
+        vec![
+            json!({"role":"assistant","tool_calls":[
+                {"id":"x","function":{"name":"read","arguments":"{}"}},
+                {"id":"x","function":{"name":"read","arguments":"{}"}}
+            ]}),
+            json!({"role":"tool","tool_call_id":"x","content":"one result"}),
+        ],
+        vec![
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"x","name":"read","input":{}},
+                {"type":"tool_use","id":"x","name":"read","input":{}}
+            ]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"x","content":"one result"}]}),
+        ],
+        vec![
+            json!({"role":"assistant","parts":[
+                {"function_call":{"name":"read","args":{}}},
+                {"function_call":{"name":"read","args":{}}}
+            ]}),
+            json!({"role":"user","parts":[{"function_response":{"name":"read","response":"one result"}}]}),
+        ],
+        vec![
+            json!({"type":"function_call","call_id":"x","name":"read","arguments":"{}"}),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"x","content":"first result"},
+                {"type":"tool_result","tool_use_id":"x","content":"second result"}
+            ]}),
+        ],
+    ];
+    for history in histories {
+        let mut source = vec![json!({"role":"user","content":"x".repeat(2000)})];
+        source.extend(history);
+        source.push(json!({"role":"user","content":"latest"}));
+        for budget in [250, 10000] {
+            assert_eq!(
+                trim(&source, budget, 0).unwrap_err(),
+                ContextError::InvalidToolLink
+            );
+        }
+    }
+}
+
+#[test]
+fn a_direct_result_with_tool_role_is_one_source_and_conflicting_aliases_fail() {
+    let mut source = [
+        json!({"role":"user","content":"x".repeat(2000)}),
+        json!({"type":"function_call","call_id":"x","name":"read","arguments":"{}"}),
+        json!({"type":"function_call_output","role":"tool","call_id":"x","tool_call_id":"x","content":"original"}),
+        json!({"role":"user","content":"latest"}),
+    ];
+    let view = trim(&source, 250, 0).unwrap();
+    let archive = view.archive().unwrap();
+    assert_eq!(archive.tool_chain().len(), 1);
+    assert_eq!(archive.tool_chain()[0].result_source_ids.len(), 1);
+
+    for optional_alias in [Value::Null, json!("")] {
+        source[2]["tool_call_id"] = optional_alias;
+        assert!(trim(&source, 250, 0).is_ok());
+    }
+    source[2]["tool_call_id"] = json!("other-call");
+    assert_eq!(
+        trim(&source, 250, 0).unwrap_err(),
+        ContextError::InvalidToolLink
+    );
+}

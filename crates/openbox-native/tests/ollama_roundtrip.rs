@@ -274,3 +274,60 @@ async fn failed_continuation_preserves_receipt_and_does_not_retry() {
     fixture.request();
     fixture.assert_drained();
 }
+
+#[tokio::test]
+async fn oversized_first_model_turn_never_reaches_approval() {
+    let mut oversized = tool_proposal("sha256_text", json!({"text": TEXT}));
+    oversized["message"]["content"] = json!("x".repeat(1_100_000));
+    let mut fixture = Fixture::start([Reply::Chat(oversized)]).await;
+    let report = fixture
+        .model()
+        .run(
+            PROMPT,
+            &CancellationToken::new(),
+            |_| -> future::Ready<ApprovalDecision> {
+                panic!("an oversized provider turn reached approval");
+            },
+        )
+        .await;
+    assert!(matches!(
+        report.result,
+        Err(RunError::ModelOutput(
+            "Ollama response exceeds the byte limit"
+        ))
+    ));
+    assert!(report.tool.is_none());
+    assert_eq!(report.model_requests, 1);
+    fixture.request();
+    fixture.assert_drained();
+}
+
+#[tokio::test]
+async fn oversized_continuation_is_a_small_failure_with_the_original_receipt() {
+    let final_turn = json!({
+        "model": MODEL,
+        "message": {"role": "assistant", "content": "x".repeat(1_100_000)},
+        "done": true, "done_reason": "stop",
+        "prompt_eval_count": 72, "eval_count": 4
+    });
+    let mut fixture = Fixture::start([standard_proposal(), Reply::Chat(final_turn)]).await;
+    let report = fixture
+        .model()
+        .run(PROMPT, &CancellationToken::new(), |_| {
+            future::ready(ApprovalDecision::Allow)
+        })
+        .await;
+    assert!(matches!(
+        report.result,
+        Err(RunError::ModelOutput(
+            "Ollama response exceeds the byte limit"
+        ))
+    ));
+    assert_eq!(report.model_requests, 2);
+    let tool = report.tool.unwrap();
+    assert_eq!(tool.outcome, Outcome::Completed);
+    assert_eq!(tool.digest.as_deref(), Some(DIGEST));
+    fixture.request();
+    fixture.request();
+    fixture.assert_drained();
+}

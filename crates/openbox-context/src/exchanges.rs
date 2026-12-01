@@ -20,6 +20,7 @@ pub(crate) struct Link<'a> {
 pub(crate) struct Trace<'a> {
     pub links: Vec<Link<'a>>,
     pending: HashMap<&'a str, usize>,
+    completed: BTreeSet<&'a str>,
 }
 
 impl<'a> Trace<'a> {
@@ -37,6 +38,7 @@ impl<'a> Trace<'a> {
             };
         };
         for id in ids.calls {
+            self.completed.remove(id);
             if self.pending.insert(id, self.links.len()).is_some() {
                 return Err(ContextError::InvalidToolLink);
             }
@@ -49,6 +51,9 @@ impl<'a> Trace<'a> {
         for id in ids.results {
             if let Some(index) = self.pending.remove(id) {
                 self.links[index].result = Some(position);
+                self.completed.insert(id);
+            } else if self.completed.contains(id) {
+                return Err(ContextError::InvalidToolLink);
             } else {
                 self.links.push(Link {
                     id,
@@ -101,13 +106,25 @@ fn add<'a>(
         .iter()
         .find_map(|key| item.get(key)?.as_str().filter(|s| !s.is_empty()))
         .ok_or(ContextError::InvalidToolLink)?;
-    ids.insert(id);
+    if !ids.insert(id) {
+        return Err(ContextError::InvalidToolLink);
+    }
     Ok(())
 }
 
 fn ids(message: &Value) -> Result<Ids<'_>, ContextError> {
     let mut ids = Ids::default();
-    match message["type"].as_str().unwrap_or_default() {
+    let kind = message["type"].as_str().unwrap_or_default();
+    let direct_result = matches!(
+        kind,
+        "function_call_output"
+            | "computer_call_output"
+            | "tool_result"
+            | "custom_tool_call_output"
+            | "local_shell_call_output"
+            | "mcp_approval_response"
+    );
+    match kind {
         "function_call"
         | "computer_call"
         | "tool_call"
@@ -132,7 +149,17 @@ fn ids(message: &Value) -> Result<Ids<'_>, ContextError> {
         _ => {}
     }
 
-    if message["role"] == "tool" {
+    if message["role"] == "tool" && direct_result {
+        // The root object can carry both the provider type and the tool role.
+        // Validate the role's identity without counting the same source twice.
+        let role_id = ["tool_call_id", "call_id"]
+            .iter()
+            .find_map(|key| message.get(*key)?.as_str().filter(|id| !id.is_empty()))
+            .ok_or(ContextError::InvalidToolLink)?;
+        if !ids.results.contains(role_id) {
+            return Err(ContextError::InvalidToolLink);
+        }
+    } else if message["role"] == "tool" {
         result(
             &mut ids.results,
             message,

@@ -21,6 +21,26 @@ const MODEL_ACTOR: &str = "native-model";
 const APPROVER: &str = "local-operator";
 const MAX_PROMPT_BYTES: usize = 4 * 1024;
 const MAX_OUTPUT_TOKENS: u32 = 256;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
+// Bound the response retained by our protocol after genai decodes HTTP JSON.
+struct ResponseBudget {
+    remaining: usize,
+}
+
+impl std::io::Write for ResponseBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("provider response exceeds the byte limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// One explicitly configured loopback Ollama service and model.
 pub struct NativeModel {
@@ -300,6 +320,18 @@ impl NativeModel {
             .captured_raw_body
             .as_ref()
             .ok_or(RunError::ModelOutput("missing Ollama response body"))?;
+        if serde_json::to_writer(
+            ResponseBudget {
+                remaining: MAX_RESPONSE_BYTES,
+            },
+            raw,
+        )
+        .is_err()
+        {
+            return Err(RunError::ModelOutput(
+                "Ollama response exceeds the byte limit",
+            ));
+        }
         let reported_model = raw.get("model").and_then(Value::as_str);
         evidence.turns.push(ModelTurn {
             reported_model: reported_model.map(str::to_owned),

@@ -132,13 +132,16 @@ def ollama_fixture(text, case):
                         "tool_calls": [{"id": "fixture-call", **call}],
                     }
                 else:
-                    assert case == "allow" and len(requests) == 2, "Unexpected model round"
+                    assert case in {"allow", "oversized"} and len(requests) == 2, "Unexpected model round"
                     assert request["messages"] == [
                         requests[0]["messages"][0],
                         {"role": "assistant", "tool_calls": [call]},
                         {"role": "tool", "content": digest},
                     ]
-                    body["message"] = {"role": "assistant", "content": f"BOX-{digest}"}
+                    body["message"] = {
+                        "role": "assistant",
+                        "content": "x" * 1_100_000 if case == "oversized" else f"BOX-{digest}",
+                    }
                 content = json.dumps(body).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -286,6 +289,46 @@ def offline(args):
         print(f"{case}: {state}; requests={len(requests)}; TTY restored, child reaped")
 
 
+def long_approval(args):
+    text = "x" * 3000 + "UNIQUE-END"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    with ollama_fixture(text, "allow") as (endpoint, requests, entered):
+        with terminal(args, "long-approval", endpoint, "fixture:local") as tty:
+            tty.key(prompt_for(text).encode() + F2)
+            assert entered.wait(8), "Rust did not reach the Ollama fixture"
+            tty.wait("Awaiting approval")
+            tty.wait("PgUp/PgDn View")
+            assert "UNIQUE-END" not in tty.display, "Long input unexpectedly fits on one screen"
+            tty.key(b"\x1b[6~" * 3)
+            tty.wait("UNIQUE-END")
+            tty.key(b"\x1b[5~" * 3)
+            tty.wait("Awaiting approval")
+            tty.key(F3)
+            tty.wait("Completed")
+            tty.wait(f"BOX-{digest}")
+            tty.wait("Model requests: 2")
+            assert len(requests) == 2
+    print("long approval: PageDown reveals complete arguments; PageUp restores heading; approval completes")
+
+
+def oversized_output(args):
+    text = "OpenBox-oversized-response"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    with ollama_fixture(text, "oversized") as (endpoint, requests, entered):
+        with terminal(args, "oversized", endpoint, "fixture:local") as tty:
+            tty.key(prompt_for(text).encode() + F2)
+            assert entered.wait(8), "Rust did not reach the Ollama fixture"
+            tty.wait("Awaiting approval")
+            tty.key(F3)
+            tty.wait("Failed")
+            tty.wait("Ollama response exceeds the byte limit")
+            tty.wait(f"SHA-256 receipt: {digest}")
+            tty.wait("Model requests: 2")
+            assert "Lost connection" not in tty.display
+            assert len(requests) == 2
+    print("oversized output: bounded Failed snapshot retains the Tool receipt and connection")
+
+
 def live(args):
     text = f"OpenBox-TUI-{secrets.token_hex(8)}"
     digest = hashlib.sha256(text.encode()).hexdigest()
@@ -317,6 +360,8 @@ def main():
     else:
         offline(args)
         wire_contract(args)
+        long_approval(args)
+        oversized_output(args)
 
 
 if __name__ == "__main__":

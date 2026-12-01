@@ -31,12 +31,42 @@ impl Formatter for PythonJson {
     }
 
     fn write_f64<W: Write + ?Sized>(&mut self, w: &mut W, value: f64) -> io::Result<()> {
-        let text = format!("{value:?}");
-        if let Some((coefficient, exponent)) = text.split_once('e') {
-            let exponent: i16 = exponent.parse().expect("Rust f64 exponent");
-            write!(w, "{coefficient}e{exponent:+03}")
+        // Use the serializer's shortest round-trip digits, then apply Python's
+        // decimal/scientific notation rules. Rust Debug rounds ties differently.
+        let shortest = serde_json::to_string(&value).expect("finite JSON number");
+        let unsigned = shortest.strip_prefix('-').unwrap_or(&shortest);
+        let (coefficient, exponent) = unsigned.split_once('e').map_or((unsigned, 0), |(c, e)| {
+            (c, e.parse::<i16>().expect("JSON float exponent"))
+        });
+        let decimal = coefficient.find('.').unwrap_or(coefficient.len()) as i16;
+        let digits: String = coefficient.chars().filter(|c| *c != '.').collect();
+        let leading = digits.bytes().take_while(|byte| *byte == b'0').count();
+        let significant = digits[leading..].trim_end_matches('0');
+        if value.is_sign_negative() {
+            w.write_all(b"-")?;
+        }
+        if significant.is_empty() {
+            return w.write_all(b"0.0");
+        }
+        let decimal = decimal + exponent - leading as i16;
+        let scientific = decimal - 1;
+        if !(-4..16).contains(&scientific) {
+            w.write_all(&significant.as_bytes()[..1])?;
+            if significant.len() > 1 {
+                write!(w, ".{}", &significant[1..])?;
+            }
+            write!(w, "e{scientific:+03}")
+        } else if decimal <= 0 {
+            write!(w, "0.{}{significant}", "0".repeat((-decimal) as usize))
+        } else if decimal as usize >= significant.len() {
+            write!(
+                w,
+                "{significant}{}.0",
+                "0".repeat(decimal as usize - significant.len())
+            )
         } else {
-            w.write_all(text.as_bytes())
+            let (integer, fraction) = significant.split_at(decimal as usize);
+            write!(w, "{integer}.{fraction}")
         }
     }
 }

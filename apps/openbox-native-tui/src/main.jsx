@@ -32,6 +32,7 @@ function printable(value) {
 
 function Session({ client, quit }) {
   const editor = useRef(null);
+  const scroll = useRef(null);
   const controls = useRef(new Set());
   const [view, setView] = useState(null);
   const [notice, setNotice] = useState("");
@@ -73,6 +74,9 @@ function Session({ client, quit }) {
     if (key.name === "f10" || (key.ctrl && key.name === "c")) {
       key.preventDefault();
       quit();
+    } else if (phase !== "idle" && (key.name === "pageup" || key.name === "pagedown")) {
+      key.preventDefault();
+      scroll.current?.scrollBy(key.name === "pageup" ? -1 : 1, "viewport");
     } else if (view && key.name === "f2" && phase === "idle") {
       key.preventDefault();
       const prompt = editor.current?.plainText;
@@ -90,7 +94,7 @@ function Session({ client, quit }) {
     <box width="100%" height="100%" padding={1} flexDirection="column" backgroundColor={colors.background}>
       <text height={1} flexShrink={0} fg={colors.accent}>OpenBox</text>
       <text height={1} flexShrink={0} fg={colors.muted}>{view ? printable(view.model) : "Connecting to Rust Host"}</text>
-      <scrollbox flexGrow={1} flexBasis={0} minHeight={1}>
+      <scrollbox ref={scroll} flexGrow={1} flexBasis={0} minHeight={1}>
         <text fg={pending ? colors.approval : colors.text}>{labels[phase] ?? "Connecting"}</text>
         {pending && <box flexDirection="column">
           <text fg={colors.approval}>sha256_text</text>
@@ -117,7 +121,7 @@ function Session({ client, quit }) {
       />}
       <text height={1} flexShrink={0} fg={colors.muted}>{
         phase === "idle" ? "F2 Run · F10 Quit" :
-          pending ? "F3 Allow · F4 Deny · F5 Cancel · F10 Quit" :
+          pending ? "F3 Allow · F4 Deny · F5 Cancel · PgUp/PgDn View · F10 Quit" :
             canCancel ? "F5 Cancel · F10 Quit" : "F10 Quit"
       }</text>
     </box>
