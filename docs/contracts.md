@@ -118,7 +118,7 @@ AC-009（NOT_RUN）：分别对照 Python Tool.invoke、RuntimeHook、Agent.as_t
 若作为 MCP server 公开能力，rmcp 请求先映射为同一命令准入/Invocation；普通 Tool 不创建 Run，
 显式 Agent.as_tool 才建 child。选择 server 支持不自动启动服务/开放端口；本地与 MCP 入口共用授权和结算。
 
-## BC-007：未来 Context compiler / compact ↔ Journal 与模型视图（DESIGN_PENDING）
+## BC-007：Context compiler / compact ↔ Journal 与模型视图（M3 离线已验证）
 
 原始证据、运行 obligations、模型 view、Memory、展示投影分别持有身份。Trim 按合法 exchange/依赖边界选后缀，
 成本可证明单调时才二分，最后检查完整请求；不请求模型。Summary 是显式 Model Effect，绑定实际送入的
@@ -126,6 +126,12 @@ source IDs/range、revision、config、generation、原文引用和 usage。保�
 
 第一版严格 revision/CAS 安装；冲突、取消或过期产物不得覆盖有效 view。安装同步更新 cursor、baseline、
 配置重注入状态；原文回取权限和 retention 需真实可用。原文与完成事实不因压缩删除或改写。
+M3 的输入是单个完整原始历史快照和固定开销，由内存借用确保 view 与原文同寿命。
+输出携带保留消息、实际估算、归档标记和只读 source ID 回查；两个视图可以共用原文。
+AC-053（VERIFIED）：以固定 Unchain trim 生成的视图、估算、归档 ID 和回查页做精确对照。
+另验跨轮并行调用、未结算调用、无合法切点、错误引用、派生输入和 Unicode 分页。
+见 [M3 验收](evidence/native-m3.md)。
+
 AC-010（NOT_RUN）：至少三轮压缩夹新证据、用户改口、失败工具及重启；验证工具配对、native metadata、
 未完成事项、原文回取、实际任务产物和模型请求/费用。单独核取消后迟到摘要、双 writer、模型/config 变更。
 
@@ -239,7 +245,7 @@ AC-023（NOT_RUN，BC-010/012/013）：同一长输出/慢 UI 情况下控制命
   按 profile 留账 → supervised dispatch（纯结果可跳过外部 IO）→ receipt → 结算原 call ID；不创建 Agent Run。
 - **SEQ-006 / 将来 / AC-012：** 父 Invocation/delegation+WaitSet → 独立 child → 父 Waiting/yield slot →
   状态+cursor 等待 → child receipt → 原父调用一次结算；取消和重复恢复有独立负例。
-- **SEQ-007 / 将来 / AC-010：** 固定 revision/范围 → 编译预算 → Trim 或 Summary effect →
+- **SEQ-007 / 本地 Trim 已验证 / AC-010、053：** 固定 revision/范围 → 编译预算 → Trim 或 Summary effect →
   候选产物 → generation/config/revision/CAS 复核 → 原子安装 view+cursor+baseline；失败保留原有效状态。
 - **SEQ-008 / 将来 / AC-011、013：** phase snapshot → Observer proposal → gate → reducer/效果；
   已提交事实 → 只读投影 → TUI/telemetry。用户操作另经命令准入，不从观察流回写。

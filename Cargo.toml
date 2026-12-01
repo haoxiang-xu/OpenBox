@@ -2,6 +2,7 @@
 members = [
     "apps/openbox-lab",
     "apps/openbox-native-host",
+    "crates/openbox-context",
     "crates/openbox-execution",
     "crates/openbox-native",
 ]

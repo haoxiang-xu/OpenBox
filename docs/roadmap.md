@@ -16,7 +16,7 @@
 | M0 | 核心盘点、架构总图、复用清单、本地 TUI 实验台 | INCEPTION：本轮交付 | 编译、按键流、审批允许/拒绝、headless 和终端恢复验证；不计算为 Python parity |
 | M1 | 第一个真实模块：运行领域类型 + 受限 effects/state transition | [VERIFIED（本地）](evidence/native-cp41.md#m1-本地验收) | 固定 Python 样例；Rust 结果/错误对照；ID、完成/等待/失败语义明确 |
 | M2 | 最小真实纵向循环：genai 模型 adapter → 工具审批 → 工具结果 → 完成 | [VERIFIED（macOS arm64）](evidence/native-m2-tui.md) | 接入 TUI；脚本 provider 与至少一个真实 provider 各自验证；预算/取消可观察 |
-| M3 | 纯上下文算法：预算、合法后缀、trim、原文引用 | NOT_STARTED | 与 Python golden/fuzz 样例一致；性能测量；不迁移旧 DB |
+| M3 | 纯上下文算法：预算、合法后缀、trim、原文引用 | [VERIFIED（离线）](evidence/native-m3.md) | 与 Python golden/fuzz 样例一致；性能测量；不迁移旧 DB |
 | M4 | Journal、回执、交互与恢复；再接 summary/Memory | NOT_STARTED | 崩溃点矩阵、重复/外来响应、证据回查；真实多轮摘要质量另评 |
 | M5 | 外部监听入口的一种真实来源 | NOT_STARTED | 过滤/去重/有界排队、重连与游标政策；触发与工具权限分离；缺事件可见 |
 | M6 | 子 Agent、后台 Jobs、MCP/skills、工作流等逐项扩展 | NOT_STARTED | 每项单独 conformance、取消/恢复/范围测试；不要求一批全做完 |
