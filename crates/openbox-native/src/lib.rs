@@ -3,12 +3,12 @@
 use std::{future::Future, net::SocketAddr, time::Duration};
 
 use genai::{
-    Client,
+    Client, ModelIden, ServiceTarget,
     adapter::AdapterKind,
     chat::{
         ChatOptions, ChatRequest, ChatResponse, ReasoningEffort, StopReason, Tool, ToolResponse,
     },
-    resolver::Endpoint,
+    resolver::{AuthData, Endpoint},
 };
 use openbox_execution::{
     Actor, ApprovalDecision, EffectReceipt, Execution, ExecutionError, InvocationId, Outcome,
@@ -22,6 +22,19 @@ const APPROVER: &str = "local-operator";
 const MAX_PROMPT_BYTES: usize = 4 * 1024;
 const MAX_OUTPUT_TOKENS: u32 = 256;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+// Wire budgets enforced while bytes are read (see `transport`). The response budget
+// leaves room for the status line, headers and chunked framing around the body.
+const MAX_RESPONSE_WIRE_BYTES: usize = MAX_RESPONSE_BYTES + 16 * 1024;
+// Our own requests are bounded too. A continuation re-sends the prompt (escaped JSON
+// can be up to 6x its UTF-8 size), the assistant tool call genai decoded from a response
+// that already passed the response budget (re-serializing never grows it), and the
+// tool result. 1 MiB covers all of that with room for headers; see the const assert.
+const MAX_REQUEST_WIRE_BYTES: usize = 1024 * 1024;
+const _: () =
+    assert!(6 * MAX_PROMPT_BYTES + MAX_RESPONSE_WIRE_BYTES + 64 * 1024 <= MAX_REQUEST_WIRE_BYTES);
+const OVERSIZED: &str = "Ollama response exceeds the byte limit";
+
+mod transport;
 
 // Bound the response retained by our protocol after genai decodes HTTP JSON.
 struct ResponseBudget {
@@ -45,6 +58,7 @@ impl std::io::Write for ResponseBudget {
 /// One explicitly configured loopback Ollama service and model.
 pub struct NativeModel {
     client: Client,
+    endpoint: SocketAddr,
     model: String,
 }
 
@@ -94,6 +108,8 @@ pub enum RunError {
     HttpClient(#[from] reqwest::Error),
     #[error("prompt must contain 1 to {MAX_PROMPT_BYTES} UTF-8 bytes")]
     InvalidPrompt,
+    #[error("could not open the bounded model connection")]
+    Transport(#[source] std::io::Error),
     #[error("model request failed")]
     Provider(#[source] Box<genai::Error>),
     #[error("unsupported model output: {0}")]
@@ -122,8 +138,17 @@ impl NativeModel {
 
         let http = reqwest::Client::builder()
             .no_proxy()
+            // genai enables reqwest's gzip feature. Automatic decoding would let a small
+            // compressed body inflate past the wire budget before genai reads it all.
+            // Disable every decoder so the bytes genai reads are the bytes we counted.
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            // Each exchange gets its own relay connection; never reuse one.
+            .pool_max_idle_per_host(0)
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(90))
             .build()?;
@@ -143,7 +168,11 @@ impl NativeModel {
             )
             .build()
             .map_err(|error| RunError::Provider(Box::new(error)))?;
-        Ok(Self { client, model })
+        Ok(Self {
+            client,
+            endpoint,
+            model,
+        })
     }
 
     /// The trusted caller supplies an approval handler for this specific proposed invocation.
@@ -309,13 +338,38 @@ impl NativeModel {
         if cancel.is_cancelled() {
             return Err(RunError::Cancelled);
         }
+        let relay = transport::Relay::start(
+            self.endpoint,
+            transport::Limits {
+                request: MAX_REQUEST_WIRE_BYTES,
+                response: MAX_RESPONSE_WIRE_BYTES,
+            },
+        )
+        .await
+        .map_err(RunError::Transport)?;
+        let target = ServiceTarget {
+            endpoint: Endpoint::from_owned(format!("http://{}/", relay.addr())),
+            auth: AuthData::None,
+            model: ModelIden::new(AdapterKind::Ollama, self.model.as_str()),
+        };
         evidence.model_requests += 1;
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(RunError::Cancelled),
-            response = self.client.exec_chat(&self.model, request, None) =>
-                response.map_err(|error| RunError::Provider(Box::new(error)))?,
+            response = self.client.exec_chat(target, request, None) => match response {
+                // A close-delimited body cut at the limit can still parse; the relay
+                // records the cut before genai can see the connection end.
+                Ok(_) if relay.response_exceeded() => {
+                    return Err(RunError::ModelOutput(OVERSIZED));
+                }
+                Ok(response) => response,
+                Err(_) if relay.response_exceeded() => {
+                    return Err(RunError::ModelOutput(OVERSIZED));
+                }
+                Err(error) => return Err(RunError::Provider(Box::new(error))),
+            },
         };
+        drop(relay);
         let raw = response
             .captured_raw_body
             .as_ref()
@@ -328,9 +382,7 @@ impl NativeModel {
         )
         .is_err()
         {
-            return Err(RunError::ModelOutput(
-                "Ollama response exceeds the byte limit",
-            ));
+            return Err(RunError::ModelOutput(OVERSIZED));
         }
         let reported_model = raw.get("model").and_then(Value::as_str);
         evidence.turns.push(ModelTurn {

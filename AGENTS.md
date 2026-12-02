@@ -1,5 +1,19 @@
 # OpenBox project instructions
 
+## Resource use and handoff
+
+- Implementation is delegated to Claude. The coordinating chat handles requirements,
+  handoff, independent acceptance and feedback. Implementation defects go back to
+  Claude for a fix and then re-verification.
+- Default to deterministic offline fixtures. Before model downloads, local model
+  inference, real provider calls, builds, benchmarks, VMs or other high-load work,
+  explain the resource/cost scope and obtain explicit approval for that run.
+  Historical test authorization does not carry forward. Run approved heavy work
+  serially within the agreed limits.
+- qwen3:14b was removed at the user's request after the 2026-11-30 resource incident.
+- Start a handoff with docs/handoff/README.md and docs/handoff/state.md.
+
+
 - This is a long-term parallel project. Do not claim Python parity from a scripted
   fixture or translate every Python class mechanically. Keep explicit per-module status.
 - Product scope: PuPu is a desktop UI for multiple harnesses. OpenBox packages and

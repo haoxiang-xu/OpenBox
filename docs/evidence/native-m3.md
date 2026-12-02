@@ -3,7 +3,7 @@
 2026-11-30，Apple M3 Pro（macOS arm64）。`openbox-context` 提供预算解析、确定性 token
 估算、历史裁剪和原始证据回查。实现复用已有的 Serde、serde_json 与 sha2 依赖。
 
-## BC-007、SEQ-007、AC-053
+## BC-007、SEQ-007、AC-101（原 AC-053）
 
 - 输入是固定模型窗口、输出保留量、传输余量和已单独计入的固定开销。估算与 Python
   P0 规则一致，即取文本字符计数和规范 JSON UTF-8 字节计数中的较大值，再加入图片和

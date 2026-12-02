@@ -3,6 +3,11 @@
 本轮没有改动 Python/PuPu 的 producer 或 consumer。以下区分 M0 已实现接口和后续设计合同。
 Python 与 Rust 的持久化、provider wire、Protobuf 尚未做兼容性承诺。
 
+**编号规则（H01，2026-12-02）。** BC/SEQ/AC 是全项目共用账本。平台与 PuPu 线按顺序分配
+AC-001–099；原生 Rust 线新增的验收项从 AC-101 起分配，避免两条线并行时撞号。
+原生 M3 的预算/Trim 对照原记作 AC-053，与平台 PuPu Core 工具桥 AC-053 冲突，现改为 AC-101。
+平台的 AC-053 保持不变。BC/SEQ 的新增编号在两线合并前先在本节登记占用。
+
 ## BC-001：实验台 → 本地场景驱动器（M0 已实现）
 
 - Producer：终端按键或 headless 测试；consumer：同一 `App`。
@@ -47,6 +52,14 @@ AC-015（部分验收）：首个原生工具的两次模型请求和 UTF-8 参�
 
 AC-005（部分验收）：严格 Ollama HTTP fixture 核对工具提案、参数冻结、审批、取消和请求失败。一个真实 Ollama 模型完成两次请求的工具往返。
 待验范围包括流式中断、工具并行/顺序和发送后未知结果的对账。
+
+AC-102（VERIFIED，离线，H02）：模型 HTTP 交换在读取阶段受线上字节硬限额约束。genai 0.7.6 的非流式
+路径用 `Response::text()` 整体读取，reqwest 也没有可挂的读取钩子，因此每次请求经过一个私有回环中继：
+单连接、请求 1 MiB、响应 256 KiB + 16 KiB 头部/分块余量，关闭全部自动解压；即将越限时不转发该块，
+先记录原因再关闭两端，成功与失败路径都检查，
+报告与解码后检查相同的 `Ollama response exceeds the byte limit`。连接池关闭，每次交换独立连接；
+中继随请求 future 释放，取消可达；不重试。无尽分块响应在首轮不进入审批、在续轮保留已有 Tool 回执，
+见 [H02 记录](evidence/native-h02.md)。时间上限仍是 reqwest 整体 90 s；慢速滴流在此之前不会被提前切断。
 
 rmcp client 在初始化/能力协商成功后才接入可调用态。支持 stdio、Streamable HTTP（含 SSE 帧）；
 旧版独立 HTTP+SSE 需代理或另作兼容决定。保留 server/协议/工具/schema 快照与 scoped wire ID，
@@ -128,7 +141,7 @@ source IDs/range、revision、config、generation、原文引用和 usage。保�
 配置重注入状态；原文回取权限和 retention 需真实可用。原文与完成事实不因压缩删除或改写。
 M3 的输入是单个完整原始历史快照和固定开销，由内存借用确保 view 与原文同寿命。
 输出携带保留消息、实际估算、归档标记和只读 source ID 回查；两个视图可以共用原文。
-AC-053（VERIFIED）：以固定 Unchain trim 生成的视图、估算、归档 ID 和回查页做精确对照。
+AC-101（VERIFIED，原生线原编号 AC-053）：以固定 Unchain trim 生成的视图、估算、归档 ID 和回查页做精确对照。
 另验跨轮并行调用、未结算调用、无合法切点、错误引用、派生输入和 Unicode 分页。
 见 [M3 验收](evidence/native-m3.md)。
 

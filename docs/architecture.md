@@ -4,7 +4,7 @@
 外层 [平台架构与总图](platform-architecture.md)定义 PuPu/OpenTUI、Box Host、环境与外部 harness adapter；
 外部 harness 保留自己的 loop，不必实现下面的 AgentRuntime/Observer。新 TUI 已选 [OpenTUI 独立前端](tui-integration.md)。
 
-状态：**目标设计 / PROPOSED，未实施**。整理日期：2026-10-23（America/Vancouver）。当前 Rust 仍只有 M0 scripted TUI；图中的生产模块尚未实现。Python 基线仍是 `d2aa98f54a9daa4862ba4cf529fe12406e380e34`，范围见[核心盘点](core-inventory.md)。
+2026-12-01 状态补充。M1–M3 已形成共享内存执行、单工具模型闭环与 Trim/回查切片，见 [交接状态](handoff/state.md)。图中完整运行/持久模块仍按阶段实施。原设计盘点固定 Python `d2aa98f54a9daa4862ba4cf529fe12406e380e34`，实际 M1/M3 对照固定 `9af29599b4e93f36eb2b93fefd1abb51907dfff9`。
 
 **共用的是能力如何被授权、执行、留下证据并结算的规则。需要推理时，再由 AgentRuntime 使用这套核心。** 主动监听决定“何时、为何行动”，Callable 决定“被调用时做什么”，AgentRuntime 决定“下一步是否需要模型、工具或等待”。它们不共用一个万能上下文、全局锁或强制模型循环。
 
