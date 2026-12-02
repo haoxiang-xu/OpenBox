@@ -453,5 +453,5 @@ if __name__ == '__main__':
             print(json.dumps({'engine': engine, 'result': 'FAIL', 'error': f'{type(e).__name__}: {e}'[:3000]}), flush=True)
     print(json.dumps({'scope': 'Host-only pinned ACP/CLI + local fixture model + stub executor',
                       'not_run': ['PuPu Main/sidecar', 'Unchain runtime', 'GUI', 'vendor model/auth',
-                                  'kill during session/load', 'corrupt (not missing) transcript']}))
+                                  'Host kill after the interrupted run was recorded (timing; same path as unknown_at_restart)']}))
     sys.exit(1 if failed else 0)
