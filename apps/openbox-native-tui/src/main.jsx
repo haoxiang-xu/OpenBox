@@ -129,9 +129,11 @@ function Session({ client, quit }) {
 }
 
 async function main() {
-  const [binary, endpoint = "127.0.0.1:11434", model = "qwen3:14b", ...rest] = process.argv.slice(2);
-  if (!binary || rest.length) throw new Error("Usage: bun src/main.jsx <rust-host-binary> [ollama-address] [model]");
-  const host = await startHost(binary, endpoint, model);
+  const [binary, endpoint = "127.0.0.1:11434", model = "qwen3:14b", window = "8192", ...rest] = process.argv.slice(2);
+  if (!binary || rest.length) {
+    throw new Error("Usage: bun src/main.jsx <rust-host-binary> [ollama-address] [model] [num_ctx]");
+  }
+  const host = await startHost(binary, endpoint, model, window);
   try {
     const renderer = await createCliRenderer({ exitOnCtrlC: false, exitSignals: [] });
     const quit = () => renderer.destroy();

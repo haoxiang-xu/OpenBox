@@ -280,10 +280,14 @@ async fn authorize(State(host): State<Arc<Host>>, request: Request, next: Next) 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let arguments = env::args().skip(1).collect::<Vec<_>>();
-    let [endpoint, model] = arguments.as_slice() else {
-        return Err("usage: openbox-native-host <loopback-ollama-address> <model>".into());
+    let [endpoint, model, window] = arguments.as_slice() else {
+        return Err(
+            "usage: openbox-native-host <loopback-ollama-address> <model> <num_ctx>".into(),
+        );
     };
-    let native_model = NativeModel::ollama(endpoint.parse()?, model.clone())?;
+    let native_model = NativeModel::ollama(endpoint.parse()?, model.clone(), window.parse()?)?;
+    // Fail before bootstrap if the server would use a different window than we plan for.
+    native_model.verify_context_window().await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let authority = listener.local_addr()?.to_string();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());

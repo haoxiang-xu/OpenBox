@@ -45,6 +45,8 @@ enum Reply {
     CloseDelimitedPadded(Value),
     /// Headers and part of a body, then nothing; reports when the peer closes.
     Stall,
+    /// Like `Stall`, but waits long enough for the client's idle limit to act.
+    Pause,
 }
 
 /// What the fixture saw for one connection.
@@ -86,7 +88,7 @@ impl Fixture {
     }
 
     fn model(&self) -> NativeModel {
-        NativeModel::ollama(self.endpoint, MODEL).unwrap()
+        NativeModel::ollama(self.endpoint, MODEL, 32_768).unwrap()
     }
 
     async fn next_served(&mut self) -> Served {
@@ -198,7 +200,8 @@ async fn respond(
             socket.write_all(body.to_string().as_bytes()).await.unwrap();
             write_until_closed(socket, &[b' '; CHUNK], SELF_CAP).await
         }
-        Reply::Stall => {
+        Reply::Stall | Reply::Pause => {
+            let wait = if matches!(reply, Reply::Pause) { 20 } else { 5 };
             let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n";
             socket.write_all(head.as_bytes()).await.unwrap();
             let first = format!("{:x}\r\n{opening}\r\n", opening.len());
@@ -207,7 +210,7 @@ async fn respond(
             // The client never sends more, so a read only returns once it closes.
             let mut buf = [0; 1];
             let closed = matches!(
-                timeout(Duration::from_secs(5), socket.read(&mut buf)).await,
+                timeout(Duration::from_secs(wait), socket.read(&mut buf)).await,
                 Ok(Ok(0) | Err(_))
             );
             (opening.len(), closed)
@@ -379,8 +382,9 @@ async fn largest_legal_arguments_complete_the_continuation() {
             Reply::Json(final_reply()),
         ])
         .await;
-        let report = fixture
-            .model()
+        // The escaped case is ~60k estimated tokens; give it a window that fits.
+        let report = NativeModel::ollama(fixture.endpoint, MODEL, 131_072)
+            .unwrap()
             .run(PROMPT, &CancellationToken::new(), |request| {
                 assert_eq!(request.text, text);
                 future::ready(ApprovalDecision::Allow)
@@ -427,4 +431,35 @@ async fn cancelling_while_a_body_streams_closes_the_connection() {
         "cancellation left the upstream connection open"
     );
     fixture.assert_no_more_connections();
+}
+
+// After the first response byte, a silent upstream is cut by the relay's idle
+// limit (10 s) rather than holding the run until the 90 s overall timeout.
+#[tokio::test]
+async fn a_response_that_stops_mid_body_is_cut_as_stalled() {
+    let mut fixture = Fixture::start([Reply::Pause]).await;
+    let started = Instant::now();
+    let report = timeout(
+        Duration::from_secs(20),
+        fixture
+            .model()
+            .run(PROMPT, &CancellationToken::new(), no_approval),
+    )
+    .await
+    .expect("a stalled body must not wait for the overall timeout");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            report.result,
+            Err(RunError::ModelOutput("Ollama response stalled"))
+        ),
+        "{:?}",
+        report.result
+    );
+    assert!(
+        elapsed >= Duration::from_secs(9) && elapsed < Duration::from_secs(15),
+        "{elapsed:?}"
+    );
+    assert!(report.tool.is_none());
+    assert!(fixture.next_served().await.peer_closed);
 }

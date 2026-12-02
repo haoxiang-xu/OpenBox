@@ -30,12 +30,12 @@ async function readBootstrap(stdout) {
   }
 }
 
-export async function startHost(binary, endpoint, model) {
+export async function startHost(binary, endpoint, model, window) {
   // Keep the private Host credential on loopback even with ambient Bun proxies.
   for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
     delete process.env[key];
   }
-  const child = Bun.spawn([binary, endpoint, model], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+  const child = Bun.spawn([binary, endpoint, model, window], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
 
   async function close() {
     child.stdin.end();

@@ -38,6 +38,10 @@ OpenBox 远端为 `https://github.com/haoxiang-xu/OpenBox.git`。本次只读查
 一次终端 Qwen3 任务和 10,049 个额外数值样例。原文见
 [验收记录](../evidence/m1-m3-acceptance.md)。
 
+H17（2026-12-02，AC-103，离线验证）把 M3 预算/Trim 接入原生模型请求链：run 可接续 canonical 转写，
+放不下时在发送或审批前失败；Host 启动时核对 Ollama Modelfile 的 `num_ctx`。Host 仍为单次运行。
+响应首字节后 10 s 无数据即断开（H02 补充）。
+
 HTTP 读取峰值内存缺口已由 H02 关闭（2026-12-02，AC-102，离线验证）：每次模型交换经私有回环中继，
 响应超过 272 KiB 线上字节时立即断开。慢速滴流仍只受 90 s 整体超时约束。原生借用快照保证视图存活期间原文不可修改，
 当前还没有跨进程重启的 durable archive。

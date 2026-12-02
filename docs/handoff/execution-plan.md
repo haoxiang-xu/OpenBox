@@ -32,7 +32,7 @@ C0–C7 是产品成果，CP 是对应检查点，M0–M7 是原生移植阶段�
 | H14 模型 adapter 扩展 | M2 深化 / CP4.2 | genai 第二种原生协议、stream、多工具、原生 metadata、usage 与错误 | 原生工具往返、opaque 字段、限额/取消/Unknown，无静默降级 |
 | H15 模型目录 | CP4.2 / BC-011 | models.dev 固定本地快照、校验/覆盖、出处、Unknown、价格级别 | 坏快照/离线/过期/不支持 adapter 不改变已接纳请求 |
 | H16 原生 MCP | M6 提前切片 / CP4.2 | 官方 rmcp client/server、stdio/Streamable HTTP，工具 schema 与能力快照 | 真正两端握手、工具往返、拒绝、断线/迟到回执/Unknown；发现不授予执行权 |
-| H17 Context 进入主链 | M3 接入 | 真实消息/工具 schema/provider framing 的完整预算，接入现有 Trim | 实际请求与估算/固定开销一致，工具链完整，超预算明确失败 |
+| H17 Context 进入主链（离线已完成，AC-103） | M3 接入 | 真实消息/工具 schema/provider framing 的完整预算，接入现有 Trim | 实际请求与估算/固定开销一致，工具链完整，超预算明确失败 |
 | H18 模型回查证据 | M3 接入 / M4 前置 | 把归档 reader 作为 scoped Tool，校验来源/权限/retention/分页 | 实际模型或离线脚本通过 Tool 取回证据；错误引用/跨 scope/缺源拒绝 |
 | H19 最小持久执行 | M4 前半 / CP5.1 | Journal、effect intent、receipt、interaction、Unknown、单 writer/CAS/lease | 接纳、派发前后、外部完成、回执提交、等待审批的崩溃矩阵 |
 | H20 恢复与对账 | M4 / CP5.1 | 原身份查询、已完成复用、未知结果协调，控制与工作队列分开 | 断线/重启/重复/并发不会重做未知效果；取消和查询不被等待堵塞 |

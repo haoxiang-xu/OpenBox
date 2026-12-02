@@ -30,7 +30,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let start = Instant::now();
-    let model = NativeModel::ollama("127.0.0.1:11434".parse()?, "qwen3:14b")?;
+    // Requires a model variant whose Modelfile sets `PARAMETER num_ctx 8192`.
+    let model = NativeModel::ollama("127.0.0.1:11434".parse()?, "qwen3:14b", 8192)?;
+    model.verify_context_window().await?;
     let report = model
         .run(&prompt, &CancellationToken::new(), |request| {
             let decision = if request.text == input {
