@@ -25,7 +25,13 @@ const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 // Wire budgets enforced while bytes are read (see `transport`). The response budget
 // leaves room for the status line, headers and chunked framing around the body.
 const MAX_RESPONSE_WIRE_BYTES: usize = MAX_RESPONSE_BYTES + 16 * 1024;
-const MAX_REQUEST_WIRE_BYTES: usize = 64 * 1024;
+// Our own requests are bounded too. A continuation re-sends the prompt (escaped JSON
+// can be up to 6x its UTF-8 size), the assistant tool call genai decoded from a response
+// that already passed the response budget (re-serializing never grows it), and the
+// tool result. 1 MiB covers all of that with room for headers; see the const assert.
+const MAX_REQUEST_WIRE_BYTES: usize = 1024 * 1024;
+const _: () =
+    assert!(6 * MAX_PROMPT_BYTES + MAX_RESPONSE_WIRE_BYTES + 64 * 1024 <= MAX_REQUEST_WIRE_BYTES);
 const OVERSIZED: &str = "Ollama response exceeds the byte limit";
 
 mod transport;
@@ -132,6 +138,13 @@ impl NativeModel {
 
         let http = reqwest::Client::builder()
             .no_proxy()
+            // genai enables reqwest's gzip feature. Automatic decoding would let a small
+            // compressed body inflate past the wire budget before genai reads it all.
+            // Disable every decoder so the bytes genai reads are the bytes we counted.
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             // Each exchange gets its own relay connection; never reuse one.
@@ -344,6 +357,11 @@ impl NativeModel {
             biased;
             _ = cancel.cancelled() => return Err(RunError::Cancelled),
             response = self.client.exec_chat(target, request, None) => match response {
+                // A close-delimited body cut at the limit can still parse; the relay
+                // records the cut before genai can see the connection end.
+                Ok(_) if relay.response_exceeded() => {
+                    return Err(RunError::ModelOutput(OVERSIZED));
+                }
                 Ok(response) => response,
                 Err(_) if relay.response_exceeded() => {
                     return Err(RunError::ModelOutput(OVERSIZED));

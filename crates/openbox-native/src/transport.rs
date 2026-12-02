@@ -8,9 +8,15 @@
 //! drops both sockets the moment either direction would cross its byte budget. Nothing
 //! past the budget is buffered or forwarded, so genai's read fails with a short body.
 //!
-//! The relay owns at most one accepted connection and lives no longer than its
-//! `Relay` value: dropping it (request finished, failed or cancelled) aborts the task
-//! and closes every socket. It does not interpret HTTP and adds no retry.
+//! The relay reads at most one fixed 16 KiB chunk past what it forwards; a chunk that
+//! would cross the budget is discarded, not forwarded to genai. The over-limit reason
+//! is recorded before either socket is released, so by the time genai can observe the
+//! connection closing the reason is already readable on both its success and error paths.
+//!
+//! The relay owns at most one accepted connection. Dropping the `Relay` (request
+//! finished, failed or cancelled) requests task cancellation with `JoinHandle::abort`;
+//! the sockets close when the runtime next polls the aborted task, not synchronously
+//! inside `drop`. It does not interpret HTTP and adds no retry.
 
 use std::{
     io,
@@ -72,9 +78,7 @@ impl Relay {
             else {
                 return;
             };
-            if relay(client, server, limits).await == Some(Direction::Response) {
-                flag.store(true, Ordering::SeqCst);
-            }
+            relay(client, server, limits, &flag).await;
         });
         Ok(Self {
             addr,
@@ -88,7 +92,7 @@ impl Relay {
     }
 
     /// True once the upstream tried to send more than `Limits::response` bytes.
-    /// The relay records this before it closes the client socket.
+    /// Set before the relay releases any socket (see the module notes).
     pub(crate) fn response_exceeded(&self) -> bool {
         self.response_exceeded.load(Ordering::SeqCst)
     }
@@ -100,44 +104,38 @@ impl Drop for Relay {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Direction {
-    Request,
-    Response,
-}
-
 enum Pump {
     Eof,
     OverLimit,
     Failed,
 }
 
-/// Returns the direction that crossed its limit, if any. Both sockets close on return.
-async fn relay(client: TcpStream, server: TcpStream, limits: Limits) -> Option<Direction> {
+/// Both sockets close on return. `response_over` is set before that if the upstream
+/// crossed its limit.
+async fn relay(client: TcpStream, server: TcpStream, limits: Limits, response_over: &AtomicBool) {
     let _ = client.set_nodelay(true);
     let _ = server.set_nodelay(true);
     let (client_read, client_write) = client.into_split();
     let (server_read, server_write) = server.into_split();
-    let up = pump(client_read, server_write, limits.request);
-    let down = pump(server_read, client_write, limits.response);
+    let request_over = AtomicBool::new(false);
+    let up = pump(client_read, server_write, limits.request, &request_over);
+    let down = pump(server_read, client_write, limits.response, response_over);
     tokio::pin!(up, down);
     tokio::select! {
-        result = &mut down => match result {
-            Pump::OverLimit => Some(Direction::Response),
-            Pump::Eof | Pump::Failed => None,
-        },
-        result = &mut up => match result {
-            Pump::OverLimit => Some(Direction::Request),
-            Pump::Failed => None,
+        _ = &mut down => {}
+        result = &mut up => {
             // The client half-closed; let the response finish under its own limit.
-            Pump::Eof => matches!(down.await, Pump::OverLimit).then_some(Direction::Response),
-        },
+            if matches!(result, Pump::Eof) {
+                down.await;
+            }
+        }
     }
 }
 
 /// Copies bytes until EOF. It never writes a chunk that would take the running total
-/// past `limit`; such a chunk ends the copy and is discarded.
-async fn pump<R, W>(mut from: R, mut to: W, limit: usize) -> Pump
+/// past `limit`; such a chunk is discarded, `over` is set while `to` is still open,
+/// and the copy ends.
+async fn pump<R, W>(mut from: R, mut to: W, limit: usize, over: &AtomicBool) -> Pump
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -155,7 +153,10 @@ where
         };
         total = match total.checked_add(n) {
             Some(next) if next <= limit => next,
-            _ => return Pump::OverLimit,
+            _ => {
+                over.store(true, Ordering::SeqCst);
+                return Pump::OverLimit;
+            }
         };
         if to.write_all(&buf[..n]).await.is_err() {
             return Pump::Failed;
@@ -170,12 +171,22 @@ mod tests {
     #[tokio::test]
     async fn pump_stops_before_forwarding_past_the_limit() {
         let source: &[u8] = &[7; 100];
+        let over = AtomicBool::new(false);
         let mut sink = Vec::new();
-        assert!(matches!(pump(source, &mut sink, 99).await, Pump::OverLimit));
+        assert!(matches!(
+            pump(source, &mut sink, 99, &over).await,
+            Pump::OverLimit
+        ));
         assert!(sink.len() <= 99);
+        assert!(over.load(Ordering::SeqCst));
 
+        let over = AtomicBool::new(false);
         let mut sink = Vec::new();
-        assert!(matches!(pump(source, &mut sink, 100).await, Pump::Eof));
+        assert!(matches!(
+            pump(source, &mut sink, 100, &over).await,
+            Pump::Eof
+        ));
         assert_eq!(sink.len(), 100);
+        assert!(!over.load(Ordering::SeqCst));
     }
 }
