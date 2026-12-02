@@ -2,6 +2,7 @@
 mod generic_broker;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod official_acp;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod official_auth;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "acp_process.rs"]

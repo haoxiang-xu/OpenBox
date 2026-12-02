@@ -147,6 +147,11 @@ pub(crate) async fn run() -> io::Result<()> {
             _ = std::future::ready(()) => {}
         }
     }
+    // Not `?`: on macOS arm64 the offline ACP owner must be shut down first.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(clippy::question_mark)
+    )]
     if let Err(error) = write_bootstrap(&format!("http://{authority}"), &token) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(acp) = &state.offline_acp {
@@ -321,6 +326,7 @@ fn engine_session_config() -> io::Result<Option<engine_control::Config>> {
         ));
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[allow(clippy::needless_return)]
     {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,

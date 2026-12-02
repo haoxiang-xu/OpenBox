@@ -334,6 +334,10 @@ async fn mcp(State(s): State<Lab>, h: HeaderMap, Json(v): Json<Value>) -> Respon
 }
 pub(crate) struct ChatLab {
     lab: Lab,
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
     endpoint: String,
     server: tokio::task::JoinHandle<()>,
 }
@@ -371,6 +375,10 @@ impl ChatLab {
             server,
         })
     }
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
     pub fn declaration(&self) -> Value {
         json!({"type":"http","name":"pupu_callable","url":self.endpoint,"headers":[{"name":"Authorization","value":format!("Bearer {}",self.lab.tool)}]})
     }
