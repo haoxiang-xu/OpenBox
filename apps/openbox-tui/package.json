@@ -1,0 +1,15 @@
+{
+  "name": "@openbox/tui",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.3.14",
+  "scripts": {
+    "start": "bun --no-env-file src/main.jsx",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@opentui/core": "0.8.0",
+    "@opentui/react": "0.8.0",
+    "react": "19.2.0"
+  }
+}

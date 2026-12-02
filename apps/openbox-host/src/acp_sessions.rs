@@ -1,0 +1,2662 @@
+//! Durable offline ACP session ownership and correlation.
+use super::offline_acp_process::{Inbound, Process, ProcessConfig};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+    },
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{Mutex, RwLock};
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillIdentity {
+    source: String,
+    source_id: String,
+    name: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillSnapshot {
+    identity: SkillIdentity,
+    inventory_revision: String,
+    skill_revision: String,
+    body_sha256: String,
+    body: String,
+    #[serde(default)]
+    schema: Option<String>,
+    #[serde(default)]
+    resources: Option<Vec<SkillResource>>,
+    #[serde(default)]
+    scripts: Option<Vec<SkillScript>>,
+    #[serde(default)]
+    bundle_digest: Option<String>,
+}
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct SkillResource {
+    path: String,
+    size: usize,
+    sha256: String,
+}
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct SkillScript {
+    id: String,
+    sha256: String,
+    interpreter: String,
+    max_arguments: usize,
+    max_argument_bytes: usize,
+    timeout_seconds: usize,
+}
+impl SkillSnapshot {
+    fn valid(&self) -> bool {
+        use sha2::{Digest, Sha256};
+        fn revision(s: &str) -> bool {
+            s.strip_prefix("sha256:").is_some_and(valid_digest)
+        }
+        fn valid_digest(s: &str) -> bool {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        fn identity_part(s: &str) -> bool {
+            !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+        }
+        let identity = match self.identity.source.as_str() {
+            "skillpack" => {
+                self.identity.source_id.starts_with("skillpack.")
+                    && self.identity.source_id.len() > "skillpack.".len()
+            }
+            "project-unchain" | "project-agents" | "user-unchain" | "user-agents" => {
+                self.schema.as_deref() == Some("openbox.skill.bundle.v2")
+                    && self.identity.source_id.starts_with('/')
+            }
+            _ => false,
+        };
+        let basic = identity
+            && identity_part(&self.identity.source_id)
+            && identity_part(&self.identity.name)
+            && revision(&self.inventory_revision)
+            && revision(&self.skill_revision)
+            && valid_digest(&self.body_sha256)
+            && !self.body.trim().is_empty()
+            && self.body.len() <= 65536
+            && format!("{:x}", Sha256::digest(self.body.as_bytes())) == self.body_sha256;
+        if !basic {
+            return false;
+        }
+        let (Some(schema), Some(resources), Some(scripts), Some(bundle)) = (
+            &self.schema,
+            &self.resources,
+            &self.scripts,
+            &self.bundle_digest,
+        ) else {
+            return self.schema.is_none()
+                && self.resources.is_none()
+                && self.scripts.is_none()
+                && self.bundle_digest.is_none();
+        };
+        let safe_path = |p: &str| {
+            !p.is_empty()
+                && p.len() <= 1024
+                && !p.starts_with('/')
+                && !p.contains('\\')
+                && !p.chars().any(char::is_control)
+                && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+        };
+        if schema != "openbox.skill.bundle.v2"
+            || self.identity.source == "skillpack" && (!resources.is_empty() || !scripts.is_empty())
+            || self.identity.source != "skillpack"
+                && !resources.iter().any(|r| r.path == "SKILL.md")
+            || resources.len() > 256
+            || scripts.len() > 16
+            || !revision(bundle)
+            || resources.windows(2).any(|w| w[0].path >= w[1].path)
+            || resources
+                .iter()
+                .any(|r| !safe_path(&r.path) || r.size > 65536 || !valid_digest(&r.sha256))
+            || resources
+                .iter()
+                .try_fold(0usize, |n, r| n.checked_add(r.size))
+                .is_none_or(|n| n > 2 * 1024 * 1024)
+            || scripts.windows(2).any(|w| w[0].id >= w[1].id)
+            || scripts.iter().any(|script| {
+                !safe_path(&script.id)
+                    || !script.id.starts_with("scripts/")
+                    || !script.id.ends_with(".py")
+                    || script.interpreter != "packaged-python-stdlib-subset"
+                    || script.max_arguments != 32
+                    || script.max_argument_bytes != 4096
+                    || script.timeout_seconds != 30
+                    || !resources
+                        .iter()
+                        .any(|r| r.path == script.id && r.sha256 == script.sha256)
+            })
+        {
+            return false;
+        }
+        let core = json!({"identity":self.identity,"inventory_revision":self.inventory_revision,"skill_revision":self.skill_revision,"body_sha256":self.body_sha256,"resources":resources,"scripts":scripts});
+        let Ok(bytes) = serde_json::to_vec(&core) else {
+            return false;
+        };
+        *bundle == format!("sha256:{:x}", Sha256::digest(bytes))
+    }
+    fn metadata(&self) -> Value {
+        let mut result = json!({"identity":self.identity,"inventory_revision":self.inventory_revision,"skill_revision":self.skill_revision,"body_sha256":self.body_sha256});
+        if self.schema.is_some() {
+            result["schema"] = json!(self.schema);
+            result["bundle_digest"] = json!(self.bundle_digest);
+            result["resources"] = json!(self.resources);
+            result["scripts"] = json!(self.scripts);
+        }
+        result
+    }
+    fn projection(&self) -> String {
+        let mut projection = format!(
+            "Read-only skill snapshot\nName: {}\nSource: skillpack/{}\nRevision: {}\n\n{}",
+            self.identity.name, self.identity.source_id, self.skill_revision, self.body
+        );
+        if let (Some(resources), Some(scripts), Some(bundle)) =
+            (&self.resources, &self.scripts, &self.bundle_digest)
+        {
+            projection = projection.replacen("Read-only skill snapshot", "Skill snapshot", 1);
+            projection.push_str(&format!(
+                "\n\nFrozen skill bundle: {}\nResources: {}\nScripts: {}\nUse the selected skill_resource_read and skill_script_run tools when available; resource and script access remains subject to the tool's approval and execution policy.",
+                bundle,
+                json!(resources),
+                json!(scripts)
+            ));
+        }
+        projection
+    }
+}
+pub struct SessionConfig {
+    pub process: ProcessConfig,
+    pub state_dir: PathBuf,
+    pub engine: String,
+    pub mcp: PathBuf,
+    pub vfkit: PathBuf,
+    pub iso: PathBuf,
+    pub official_chat: bool,
+    pub pupu_chat: bool,
+    pub chat_capabilities: bool,
+}
+type GenericProcessSlot = (String, Arc<Process>, tokio::task::JoinHandle<()>);
+pub struct AcpSessions {
+    process: RwLock<Arc<Process>>,
+    process_config: ProcessConfig,
+    generic_processes: Mutex<HashMap<String, GenericProcessSlot>>,
+    generic_sessions: Mutex<HashSet<String>>,
+    root: PathBuf,
+    engine: String,
+    mcp: PathBuf,
+    vfkit: PathBuf,
+    iso: PathBuf,
+    official_chat: bool,
+    pupu_chat: bool,
+    chat_capabilities: bool,
+    labs: Mutex<HashMap<String, Arc<crate::tool_lab::ChatLab>>>,
+    generic_labs: Mutex<HashMap<String, Arc<crate::generic_broker::GenericToolLab>>>,
+    _lock: File,
+    state: Mutex<State>,
+    admission: Mutex<()>,
+    can_load: bool,
+}
+struct PendingQuestion {
+    rpc_id: Value,
+    process: Arc<Process>,
+    question: Value,
+}
+struct State {
+    threads: HashMap<String, String>,
+    thread_tools: HashMap<String, bool>,
+    thread_models: HashMap<String, String>,
+    runs: HashMap<String, Value>,
+    resumed: HashSet<String>,
+    pending: HashMap<String, (Value, String, String)>,
+    proposals: HashMap<String, Value>,
+    questions: HashMap<String, PendingQuestion>,
+    question_calls: HashSet<String>,
+    question_used_calls: HashSet<String>,
+    question_deliveries: HashMap<String, String>,
+    options: HashMap<String, Value>,
+}
+fn fail(s: impl ToString) -> String {
+    s.to_string()
+}
+fn codex_image_unsupported(error: &str) -> bool {
+    let Some(encoded) = error.strip_prefix("ACP error: ") else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(encoded) else {
+        return false;
+    };
+    value
+        == json!({"code":-32600,"message":"Invalid request","data":"The current model does not support image input"})
+}
+fn string<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+fn valid_id(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn valid_session(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
+}
+#[cfg(test)]
+use crate::official_auth::official_auth_result;
+use crate::official_auth::wait_for_official_auth;
+fn official_codex_text_is_model(update: &Value) -> bool {
+    !string(update, "messageId").is_empty()
+}
+fn model_config_id<'a>(session: &'a Value, model: &str) -> Option<&'a str> {
+    let options = session.get("configOptions")?.as_array()?;
+    let mut matching = options
+        .iter()
+        .filter(|v| string(v, "category") == "model" && string(v, "type") == "select");
+    let candidate = matching.next()?;
+    if matching.next().is_some()
+        || !candidate["options"]
+            .as_array()?
+            .iter()
+            .any(|v| string(v, "value") == model)
+    {
+        return None;
+    }
+    let id = string(candidate, "id");
+    (!id.is_empty()).then_some(id)
+}
+fn same_intent(run: &Value, chat: &str, text: &str, model: Option<&str>) -> bool {
+    string(run, "chat_id") == chat
+        && string(run, "input_text") == text
+        && run.get("model_id").and_then(Value::as_str) == model
+}
+#[allow(clippy::too_many_arguments)]
+fn validate_start(
+    official: bool,
+    pupu: bool,
+    capabilities: bool,
+    chat: &str,
+    text: &str,
+    rid: &str,
+    model: Option<&str>,
+    tool: Option<&str>,
+    skill: Option<&SkillSnapshot>,
+) -> Result<(), String> {
+    if chat.is_empty()
+        || chat.len() > 128
+        || text.is_empty()
+        || text.len() > 4096
+        || model.is_some_and(|m| m.is_empty() || m.len() > 256)
+        || (!(official || pupu) && model.is_some())
+        || (skill.is_some()
+            && (!(pupu || official && capabilities) || !skill.is_some_and(SkillSnapshot::valid)))
+        || (tool.is_some()
+            && (!(pupu || official && capabilities)
+                || !matches!(tool, Some("sha256_bytes" | "__generic__"))))
+        || !valid_id(rid)
+    {
+        return Err("invalid input".into());
+    }
+    Ok(())
+}
+#[allow(clippy::too_many_arguments)]
+fn admit_start(
+    s: &State,
+    official: bool,
+    pupu: bool,
+    chat: &str,
+    text: &str,
+    rid: &str,
+    model: Option<&str>,
+    tool: Option<&str>,
+    skill: &Value,
+) -> Result<Option<Value>, String> {
+    if let Some(r) = s.runs.get(rid) {
+        if !same_intent(r, chat, text, model)
+            || r.get("tool_id").and_then(Value::as_str) != tool
+            || r.get("skill").cloned().unwrap_or(Value::Null) != *skill
+        {
+            return Err("run identity conflict".into());
+        }
+        return Ok(Some(json!({"run_id":rid,"thread_id":r["thread_id"]})));
+    }
+    if (pupu || official)
+        && s.threads.contains_key(chat)
+        && s.thread_tools.get(chat).copied().unwrap_or(false) != tool.is_some()
+        || official
+            && tool == Some("sha256_bytes")
+            && s.runs.values().any(|r| string(r, "chat_id") == chat)
+    {
+        return Err("OPENBOX_TOOL_SELECTION_UNAVAILABLE".into());
+    }
+    if s.runs.values().any(|r| {
+        string(r, "chat_id") == chat
+            && matches!(
+                string(r, "state"),
+                "starting" | "running" | "approval" | "unknown"
+            )
+    }) {
+        return Err("chat busy".into());
+    }
+    Ok(None)
+}
+const FIXTURE_DIGEST: &str = "27de1653efba1a996add5a103e711109cd52502d25f8715f436d744689bc1726";
+fn valid_arguments(engine: &str, args: &Value) -> bool {
+    let request = string(args, "request_id");
+    let valid_request = if engine == "codex" {
+        request.strip_prefix("fixture-").is_some_and(valid_id)
+    } else {
+        request.len() == 16
+            && request
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    args.as_object().is_some_and(|v| v.len() == 3)
+        && valid_request
+        && string(args, "fixture_digest") == FIXTURE_DIGEST
+        && string(args, "input_base64") == "YWJj"
+}
+fn valid_pupu_args(args: &Value) -> bool {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    args.as_object().is_some_and(|map| map.len() == 1)
+        && args
+            .get("input_base64")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.len() <= 5464 && STANDARD.decode(s).is_ok_and(|b| b.len() <= 4096))
+}
+fn valid_receipt(receipt: &Value, args: &Value) -> bool {
+    receipt.is_object()
+        && string(receipt, "request_id") == string(args, "request_id")
+        && !string(receipt, "request_id").is_empty()
+        && string(receipt, "status") == "completed"
+        && string(receipt, "scope") == "passive_callable_fixture_only"
+        && string(receipt, "fixture") == "sha256_bytes"
+        && receipt["fixture_revision"] == json!(1)
+        && string(receipt, "fixture_digest") == FIXTURE_DIGEST
+        && receipt["input_bytes"] == json!(3)
+        && string(receipt, "algorithm") == "sha256"
+        && string(receipt, "digest")
+            == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+fn recognized_official_tool_initial(engine: &str, update: &Value) -> bool {
+    if string(update, "sessionUpdate") != "tool_call" || string(update, "toolCallId").is_empty() {
+        return false;
+    }
+    if engine == "codex" {
+        let raw = &update["rawInput"];
+        string(raw, "server") == "pupu_callable"
+            && string(raw, "tool") == "sha256_bytes"
+            && valid_pupu_args(&raw["arguments"])
+    } else {
+        string(update, "title") == "pupu_callable: sha256_bytes"
+            && string(update, "name") == "mcp__pupu_callable__sha256_bytes"
+            && update
+                .pointer("/_meta/claudeCode/toolName")
+                .and_then(Value::as_str)
+                == Some("mcp__pupu_callable__sha256_bytes")
+            && update["rawInput"].as_object().is_some_and(|v| v.is_empty())
+    }
+}
+fn recognized_official_tool_update(engine: &str, update: &Value, known: bool) -> bool {
+    if !known
+        || string(update, "sessionUpdate") != "tool_call_update"
+        || string(update, "toolCallId").is_empty()
+    {
+        return false;
+    }
+    if engine == "claude" {
+        if update
+            .pointer("/_meta/claudeCode/toolName")
+            .and_then(Value::as_str)
+            != Some("mcp__pupu_callable__sha256_bytes")
+        {
+            return false;
+        }
+        if !update["rawInput"].is_null() && !valid_pupu_args(&update["rawInput"]) {
+            return false;
+        }
+    } else if !update["rawInput"].is_null() {
+        return false;
+    }
+    true
+}
+fn generic_tool_name(run: &Value, name: &str) -> bool {
+    run["tool_binding"]["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| string(t, "name") == name))
+}
+fn generic_initial(engine: &str, u: &Value, run: &Value) -> bool {
+    if string(u, "sessionUpdate") != "tool_call" || string(u, "toolCallId").is_empty() {
+        return false;
+    }
+    if engine == "codex" {
+        let raw = &u["rawInput"];
+        string(raw, "server") == "pupu_tools"
+            && generic_tool_name(run, string(raw, "tool"))
+            && raw["arguments"].is_object()
+    } else {
+        let name = string(u, "name");
+        let Some(tool) = name.strip_prefix("mcp__pupu_tools__") else {
+            return false;
+        };
+        generic_tool_name(run, tool)
+            && string(u, "title") == format!("pupu_tools: {tool}")
+            && u.pointer("/_meta/claudeCode/toolName")
+                .and_then(Value::as_str)
+                == Some(name)
+            && u["rawInput"].as_object().is_some_and(|x| x.is_empty())
+    }
+}
+fn generic_update(engine: &str, u: &Value, run: &Value, proposal: Option<&Value>) -> bool {
+    if string(u, "sessionUpdate") != "tool_call_update"
+        || string(u, "toolCallId").is_empty()
+        || proposal.is_none()
+    {
+        return false;
+    }
+    if engine == "codex" {
+        u["rawInput"].is_null()
+    } else {
+        let name = u
+            .pointer("/_meta/claudeCode/toolName")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        name.strip_prefix("mcp__pupu_tools__")
+            .is_some_and(|n| generic_tool_name(run, n))
+            && proposal.is_some_and(|p| string(p, "name") == name)
+            && (u["rawInput"].is_null() || u["rawInput"].is_object())
+    }
+}
+fn generic_claude_permission(run: &Value, tool: &Value, proposal: Option<&Value>) -> bool {
+    let title = string(tool, "title");
+    title.strip_prefix("pupu_tools: ").is_some_and(|name| {
+        generic_tool_name(run, name)
+            && proposal.is_some_and(|p| string(p, "name") == format!("mcp__pupu_tools__{name}"))
+    }) && tool["rawInput"].is_object()
+}
+fn all_allowed_receipts_present(run: &Value) -> bool {
+    run["approval_history"].as_array().is_some_and(|history| {
+        history.iter().all(|a| {
+            string(a, "decision") != "allow" || valid_receipt(&a["receipt"], &a["arguments"])
+        })
+    })
+}
+impl AcpSessions {
+    pub async fn new(config: SessionConfig) -> Result<Arc<Self>, String> {
+        let root = &config.state_dir;
+        if !root.is_absolute()
+            || root
+                .symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            return Err(fail("invalid state directory"));
+        }
+        if !root.exists() {
+            fs::create_dir_all(root).map_err(fail)?;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700)).map_err(fail)?;
+        }
+        let md = fs::metadata(root).map_err(fail)?;
+        if !md.is_dir() || md.uid() != unsafe { libc::getuid() } || md.mode() & 0o077 != 0 {
+            return Err(fail("state directory must be private"));
+        }
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(root.join("host.lock"))
+            .map_err(fail)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(fail("state already locked"));
+        }
+        for d in ["work", "binding-home"] {
+            let p = root.join(d);
+            if !p.exists() {
+                fs::create_dir(&p).map_err(fail)?;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).map_err(fail)?;
+            }
+            let m = fs::symlink_metadata(&p).map_err(fail)?;
+            if !m.is_dir() || m.uid() != unsafe { libc::getuid() } || m.mode() & 0o077 != 0 {
+                return Err(fail("invalid private directory"));
+            }
+        }
+        let marker = root.join("engine");
+        let marker_value = if config.pupu_chat {
+            format!("pupu-chat:{}", config.engine)
+        } else {
+            config.engine.clone()
+        };
+        let statefile = root.join("state.json");
+        if marker.exists() {
+            if marker
+                .symlink_metadata()
+                .map_err(fail)?
+                .file_type()
+                .is_symlink()
+                || fs::read_to_string(&marker).map_err(fail)? != marker_value
+            {
+                return Err(fail("state engine mismatch"));
+            }
+        } else {
+            if statefile.exists() {
+                return Err(fail("missing state engine binding"));
+            }
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&marker)
+                .and_then(|mut f| {
+                    f.write_all(marker_value.as_bytes())?;
+                    f.sync_all()
+                })
+                .map_err(fail)?;
+        }
+        let mut state = State {
+            threads: HashMap::new(),
+            thread_tools: HashMap::new(),
+            thread_models: HashMap::new(),
+            runs: HashMap::new(),
+            resumed: HashSet::new(),
+            pending: HashMap::new(),
+            proposals: HashMap::new(),
+            questions: HashMap::new(),
+            question_calls: HashSet::new(),
+            question_used_calls: HashSet::new(),
+            question_deliveries: HashMap::new(),
+            options: HashMap::new(),
+        };
+        if statefile.exists() {
+            if statefile
+                .symlink_metadata()
+                .map_err(fail)?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(fail("invalid state binding"));
+            }
+            let v: Value =
+                serde_json::from_slice(&fs::read(&statefile).map_err(fail)?).map_err(fail)?;
+            if v.get("version") != Some(&json!(1)) {
+                return Err(fail("invalid state version"));
+            }
+            state.threads =
+                serde_json::from_value(v.get("threads").cloned().ok_or("invalid threads")?)
+                    .map_err(fail)?;
+            state.thread_tools =
+                serde_json::from_value(v.get("thread_tools").cloned().unwrap_or(json!({})))
+                    .map_err(fail)?;
+            state.thread_models =
+                serde_json::from_value(v.get("thread_models").cloned().unwrap_or(json!({})))
+                    .map_err(fail)?;
+            if state
+                .thread_tools
+                .keys()
+                .any(|chat| !state.threads.contains_key(chat))
+            {
+                return Err(fail("invalid tool binding"));
+            }
+            state.runs = serde_json::from_value(v.get("runs").cloned().ok_or("invalid runs")?)
+                .map_err(fail)?;
+            let mut unique = HashSet::new();
+            for (chat, sid) in &state.threads {
+                if chat.is_empty()
+                    || chat.len() > 128
+                    || !valid_session(sid)
+                    || !unique.insert(sid.clone())
+                {
+                    return Err(fail("invalid thread binding"));
+                }
+            }
+            for (id, run) in &mut state.runs {
+                let chat = string(run, "chat_id");
+                let sid = string(run, "thread_id");
+                if !valid_id(id)
+                    || state.threads.get(chat).map(String::as_str) != Some(sid)
+                    || !matches!(
+                        string(run, "state"),
+                        "starting" | "running" | "approval" | "completed" | "failed" | "unknown"
+                    )
+                {
+                    return Err(fail("invalid run binding"));
+                }
+                if matches!(string(run, "state"), "starting" | "running" | "approval") {
+                    run["state"] = json!("unknown");
+                    run["error"] = json!("host restarted while operation outcome was uncertain");
+                    run["approval"] = Value::Null;
+                }
+            }
+        }
+        let process_config = config.process.clone();
+        let (process, rx) = Process::spawn(config.process).await.map_err(fail)?;
+        let process = Arc::new(process);
+        let can_load = process
+            .capabilities
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let this = Arc::new(Self {
+            process: RwLock::new(process.clone()),
+            process_config,
+            generic_processes: Mutex::new(HashMap::new()),
+            generic_sessions: Mutex::new(HashSet::new()),
+            root: config.state_dir,
+            engine: config.engine,
+            mcp: config.mcp,
+            vfkit: config.vfkit,
+            iso: config.iso,
+            official_chat: config.official_chat,
+            pupu_chat: config.pupu_chat,
+            chat_capabilities: config.chat_capabilities,
+            labs: Mutex::new(HashMap::new()),
+            generic_labs: Mutex::new(HashMap::new()),
+            _lock: lock,
+            state: Mutex::new(state),
+            admission: Mutex::new(()),
+            can_load,
+        });
+        {
+            let s = this.state.lock().await;
+            this.save(&s)?;
+        }
+        let me = this.clone();
+        tokio::spawn(async move { me.events(rx, process, None).await });
+        Ok(this)
+    }
+    async fn cleanup_generic_process(&self, chat: &str, rid: &str) -> Result<(), String> {
+        let slot = {
+            let mut slots = self.generic_processes.lock().await;
+            if slots.get(chat).is_some_and(|(id, _, _)| id == rid) {
+                slots.remove(chat)
+            } else {
+                None
+            }
+        };
+        if let Some((_, process, task)) = slot {
+            task.abort();
+            let _ = task.await;
+            process
+                .shutdown()
+                .await
+                .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED".to_owned())?;
+        }
+        Ok(())
+    }
+    fn save(&self, s: &State) -> Result<(), String> {
+        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs});
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".state-")
+            .tempfile_in(&self.root)
+            .map_err(fail)?;
+        tmp.as_file_mut()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(fail)?;
+        serde_json::to_writer(&mut tmp, &data).map_err(fail)?;
+        tmp.as_file().sync_all().map_err(fail)?;
+        tmp.persist(self.root.join("state.json")).map_err(fail)?;
+        File::open(&self.root)
+            .and_then(|f| f.sync_all())
+            .map_err(fail)?;
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start(
+        self: &Arc<Self>,
+        chat: &str,
+        text: &str,
+        rid: &str,
+        model_id: Option<&str>,
+        tool_id: Option<&str>,
+        skill: Option<SkillSnapshot>,
+        tool_binding: Option<crate::generic_broker::ToolBinding>,
+        reasoning_effort: Option<&str>,
+        prompt_parts: Vec<crate::prompt_parts::PromptPart>,
+    ) -> Result<Value, String> {
+        let _guard = self.admission.lock().await;
+        let existed = self.generic_processes.lock().await.contains_key(chat);
+        let result = self
+            .start_inner(
+                chat,
+                text,
+                rid,
+                model_id,
+                tool_id,
+                skill,
+                tool_binding,
+                reasoning_effort,
+                prompt_parts,
+            )
+            .await;
+        if result.is_err() && !existed {
+            if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
+                lab.finish().await;
+            }
+            self.cleanup_generic_process(chat, rid).await?;
+        }
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner(
+        self: &Arc<Self>,
+        chat: &str,
+        text: &str,
+        rid: &str,
+        model_id: Option<&str>,
+        tool_id: Option<&str>,
+        skill: Option<SkillSnapshot>,
+        tool_binding: Option<crate::generic_broker::ToolBinding>,
+        reasoning_effort: Option<&str>,
+        prompt_parts: Vec<crate::prompt_parts::PromptPart>,
+    ) -> Result<Value, String> {
+        let (attachment_prompt, attachment_metadata) = crate::prompt_parts::prepare(&prompt_parts)?;
+        if attachment_prompt
+            .iter()
+            .any(|part| part["type"] == "resource")
+            && self.engine != "claude"
+        {
+            return Err("OPENBOX_ATTACHMENT_INVALID".into());
+        }
+        if !attachment_prompt.is_empty() && !(self.official_chat || self.pupu_chat) {
+            return Err("OPENBOX_ATTACHMENT_INVALID".into());
+        }
+        if reasoning_effort.is_some() && model_id.is_none() {
+            return Err("OPENBOX_EFFORT_UNAVAILABLE".into());
+        }
+        if reasoning_effort.is_some_and(|v| {
+            v.is_empty() || v.len() > 256 || !(self.official_chat || self.pupu_chat)
+        }) {
+            return Err("OPENBOX_EFFORT_UNAVAILABLE".into());
+        }
+        if tool_binding.is_some()
+            && (tool_id.is_some()
+                || !(self.pupu_chat || self.official_chat && self.chat_capabilities)
+                || !tool_binding.as_ref().is_some_and(|b| b.valid()))
+        {
+            return Err("invalid tool binding".into());
+        }
+        let tool_id = if tool_binding.is_some() {
+            Some("__generic__")
+        } else {
+            tool_id
+        };
+        validate_start(
+            self.official_chat,
+            self.pupu_chat,
+            self.chat_capabilities,
+            chat,
+            text,
+            rid,
+            model_id,
+            tool_id,
+            skill.as_ref(),
+        )?;
+        if let Some(snapshot) = &skill
+            && let (Some(resources), Some(scripts), Some(digest)) = (
+                &snapshot.resources,
+                &snapshot.scripts,
+                &snapshot.bundle_digest,
+            )
+        {
+            let has_tool = |name: &str| {
+                tool_binding.as_ref().is_some_and(|binding| {
+                    binding.tools.iter().any(|tool| {
+                        tool.name == name
+                            && tool.toolkit_id == "openbox.skill"
+                            && tool.description.contains(digest)
+                    })
+                })
+            };
+            if !resources.is_empty() && !has_tool("skill_resource_read")
+                || !scripts.is_empty() && !has_tool("skill_script_run")
+            {
+                return Err("OPENBOX_SKILL_UNAVAILABLE".into());
+            }
+        }
+        let skill_metadata = skill
+            .as_ref()
+            .map(SkillSnapshot::metadata)
+            .unwrap_or(Value::Null);
+        let skill_projection = skill.as_ref().map(SkillSnapshot::projection);
+        {
+            let s = self.state.lock().await;
+            if let Some(existing) = s.runs.get(rid)
+                && (existing.get("tool_binding").cloned().unwrap_or(Value::Null)
+                    != serde_json::to_value(&tool_binding).map_err(fail)?
+                    || existing.get("reasoning_effort").and_then(Value::as_str) != reasoning_effort
+                    || existing.get("attachments").cloned().unwrap_or(json!([]))
+                        != attachment_metadata)
+            {
+                return Err("run identity conflict".into());
+            }
+            if let Some(binding) = tool_binding.as_ref() {
+                if !s.runs.contains_key(rid)
+                    && s.runs
+                        .values()
+                        .any(|r| r["tool_binding"]["binding_id"] == binding.binding_id)
+                {
+                    return Err("run identity conflict".into());
+                }
+                if s.threads.contains_key(chat) {
+                    let previous = s
+                        .runs
+                        .values()
+                        .find(|r| {
+                            string(r, "chat_id") == chat && string(r, "tool_id") == "__generic__"
+                        })
+                        .ok_or("OPENBOX_TOOL_SELECTION_UNAVAILABLE")?;
+                    let old = &previous["tool_binding"];
+                    if old["revision"] != binding.revision
+                        || old["tools"] != serde_json::to_value(&binding.tools).map_err(fail)?
+                    {
+                        return Err("OPENBOX_TOOL_SELECTION_UNAVAILABLE".into());
+                    }
+                }
+            }
+            if let Some(replay) = admit_start(
+                &s,
+                self.official_chat,
+                self.pupu_chat,
+                chat,
+                text,
+                rid,
+                model_id,
+                tool_id,
+                &skill_metadata,
+            )? {
+                let mut replay = replay;
+                replay["effective_reasoning_effort"] = s.runs[rid]
+                    .get("effective_reasoning_effort")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                return Ok(replay);
+            }
+        }
+        let rebind = tool_binding.is_some() && self.state.lock().await.threads.contains_key(chat);
+        let pinned_model = if rebind && model_id.is_none() {
+            Some(
+                self.state
+                    .lock()
+                    .await
+                    .thread_models
+                    .get(chat)
+                    .cloned()
+                    .ok_or("OPENBOX_MODEL_UNAVAILABLE")?,
+            )
+        } else {
+            None
+        };
+        let selected_model = model_id.or(pinned_model.as_deref());
+        if rebind && !self.generic_sessions.lock().await.contains(chat) {
+            return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
+        }
+        let process = if tool_binding.is_some() {
+            let mut process_config = self.process_config.clone();
+            process_config.owned_broker = true;
+            let (child, rx) = Process::spawn(process_config)
+                .await
+                .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED")?;
+            if rebind
+                && !child
+                    .capabilities
+                    .pointer("/agentCapabilities/loadSession")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let _ = child.shutdown().await;
+                return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
+            }
+            let child = Arc::new(child);
+            let handler = child.clone();
+            let me = self.clone();
+            let scope = (chat.to_owned(), rid.to_owned());
+            let task = tokio::spawn(async move { me.events(rx, handler, Some(scope)).await });
+            self.generic_processes
+                .lock()
+                .await
+                .insert(chat.to_owned(), (rid.to_owned(), child.clone(), task));
+            child
+        } else {
+            self.process.read().await.clone()
+        };
+        let prompt_caps = &process.capabilities["agentCapabilities"]["promptCapabilities"];
+        if attachment_prompt.iter().any(|part| part["type"] == "image")
+            && prompt_caps["image"].as_bool() != Some(true)
+            || attachment_prompt
+                .iter()
+                .any(|part| part["type"] == "resource")
+                && prompt_caps["embeddedContext"].as_bool() != Some(true)
+        {
+            return Err("OPENBOX_ATTACHMENT_UNAVAILABLE".into());
+        }
+        if self.official_chat {
+            wait_for_official_auth(
+                || process.request("auth/status", json!({})),
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .map_err(str::to_owned)?;
+        }
+        let lab = if (self.pupu_chat || self.official_chat) && tool_id == Some("sha256_bytes") {
+            let mut labs = self.labs.lock().await;
+            if !labs.contains_key(chat) {
+                labs.insert(
+                    chat.to_owned(),
+                    Arc::new(crate::tool_lab::ChatLab::new().await?),
+                );
+            }
+            labs.get(chat).cloned()
+        } else {
+            None
+        };
+        let generic_lab = if let Some(binding) = tool_binding.clone() {
+            let lab =
+                Arc::new(crate::generic_broker::GenericToolLab::new(chat, rid, binding).await?);
+            self.generic_labs
+                .lock()
+                .await
+                .insert(chat.to_owned(), lab.clone());
+            Some(lab)
+        } else {
+            None
+        };
+        let params = if self.official_chat || self.pupu_chat {
+            let servers = lab
+                .as_ref()
+                .map(|lab| vec![lab.declaration()])
+                .or_else(|| generic_lab.as_ref().map(|lab| vec![lab.declaration()]))
+                .unwrap_or_default();
+            json!({"cwd":self.root.join("work"),"mcpServers":servers,"_meta":{"claudeCode":{"options":{"tools":["AskUserQuestion"],"settingSources":[],"allowDangerouslySkipPermissions":false}}}})
+        } else {
+            json!({"cwd":self.root.join("work"),"mcpServers":[{"name":"openbox_offline","command":self.mcp,"args":[self.vfkit,self.iso],"env":[]}]})
+        };
+        let mut session_options = Value::Null;
+        let existing = {
+            let s = self.state.lock().await;
+            s.threads.get(chat).cloned()
+        };
+        let sid = if let Some(sid) = existing {
+            let resumed = { self.state.lock().await.resumed.contains(chat) };
+            if !resumed || rebind {
+                if !self.can_load {
+                    return Err(fail("session load unsupported"));
+                }
+                let mut p = params.clone();
+                p["sessionId"] = json!(sid);
+                session_options = process.request("session/load", p).await.map_err(|e| {
+                    if self.official_chat {
+                        "OPENBOX_PROVIDER_ERROR".into()
+                    } else {
+                        fail(e)
+                    }
+                })?;
+                self.state.lock().await.resumed.insert(chat.to_owned());
+            }
+            sid
+        } else {
+            let result = process.request("session/new", params).await.map_err(|e| {
+                if self.official_chat {
+                    "OPENBOX_PROVIDER_ERROR".into()
+                } else {
+                    fail(e)
+                }
+            })?;
+            session_options = result.clone();
+            let sid = string(&result, "sessionId").to_owned();
+            if !valid_session(&sid) {
+                return Err(fail("invalid session id"));
+            }
+            let mut s = self.state.lock().await;
+            if s.threads.values().any(|v| v == &sid) {
+                return Err(fail("session identity collision"));
+            }
+            s.threads.insert(chat.to_owned(), sid.clone());
+            if self.pupu_chat || self.official_chat {
+                s.thread_tools.insert(chat.to_owned(), tool_id.is_some());
+            }
+            s.resumed.insert(chat.to_owned());
+            self.save(&s)?;
+            sid
+        };
+        if session_options.is_null() {
+            session_options = self
+                .state
+                .lock()
+                .await
+                .options
+                .get(chat)
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
+        if !session_options.is_null() {
+            self.state
+                .lock()
+                .await
+                .options
+                .insert(chat.to_owned(), session_options.clone());
+        }
+        let prepared: Result<Option<String>, String> = async {
+            let mut effective_reasoning_effort: Option<String> = None;
+            let setup = if self.engine == "claude" {
+                process
+                    .request(
+                        "session/set_mode",
+                        json!({"sessionId":sid,"modeId":"default"}),
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                process
+                    .request(
+                        "session/set_config_option",
+                        json!({"sessionId":sid,"configId":"mode","value":"read-only"}),
+                    )
+                    .await
+                    .and_then(|v| {
+                        let selected: Vec<_> = v["configOptions"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|x| string(x, "id") == "mode")
+                            .map(|x| string(x, "currentValue"))
+                            .collect();
+                        if selected == ["read-only"] {
+                            Ok(())
+                        } else {
+                            Err("read-only mode not accepted".into())
+                        }
+                    })
+            };
+            if let Err(e) = setup {
+                return Err(if self.official_chat {
+                    "OPENBOX_MODE_UNAVAILABLE".into()
+                } else {
+                    e.to_string()
+                });
+            }
+            if let Some(model) = selected_model {
+                let id =
+                    model_config_id(&session_options, model).ok_or("OPENBOX_MODEL_UNAVAILABLE")?;
+                let value = process
+                    .request(
+                        "session/set_config_option",
+                        json!({"sessionId":sid,"configId":id,"value":model}),
+                    )
+                    .await
+                    .map_err(|_| "OPENBOX_MODEL_UNAVAILABLE")?;
+                let accepted: Vec<_> = value["configOptions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| string(v, "id") == id && string(v, "currentValue") == model)
+                    .collect();
+                if accepted.len() != 1 {
+                    return Err("OPENBOX_MODEL_UNAVAILABLE".into());
+                }
+                self.state
+                    .lock()
+                    .await
+                    .options
+                    .insert(chat.to_owned(), value.clone());
+                session_options = value;
+            }
+            if let Some(effort) = reasoning_effort {
+                let option = crate::session_config::reasoning_option(&session_options)
+                    .ok_or("OPENBOX_EFFORT_UNAVAILABLE")?;
+                if !option["options"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|x| x["value"] == effort))
+                {
+                    return Err("OPENBOX_EFFORT_UNAVAILABLE".into());
+                }
+                let config = option["id"].as_str().ok_or("OPENBOX_EFFORT_UNAVAILABLE")?;
+                let value = process
+                    .request(
+                        "session/set_config_option",
+                        json!({"sessionId":sid,"configId":config,"value":effort}),
+                    )
+                    .await
+                    .map_err(|_| "OPENBOX_EFFORT_UNAVAILABLE")?;
+                let accepted = crate::session_config::reasoning_option(&value)
+                    .ok_or("OPENBOX_EFFORT_UNAVAILABLE")?;
+                if accepted["id"] != config
+                    || accepted["current_value"] != effort
+                    || selected_model.is_some_and(|model| {
+                        let matches: Vec<_> = value["configOptions"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|v| {
+                                v["category"] == "model"
+                                    && v["type"] == "select"
+                                    && v["currentValue"] == model
+                            })
+                            .collect();
+                        matches.len() != 1
+                    })
+                {
+                    return Err("OPENBOX_EFFORT_UNAVAILABLE".into());
+                }
+                self.state
+                    .lock()
+                    .await
+                    .options
+                    .insert(chat.to_owned(), value);
+                effective_reasoning_effort = Some(effort.to_owned());
+            }
+            Ok(effective_reasoning_effort)
+        }
+        .await;
+        let effective_reasoning_effort = match prepared {
+            Ok(value) => value,
+            Err(error) => {
+                if generic_lab.is_some() {
+                    if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
+                        lab.finish().await;
+                    }
+                    let mut state = self.state.lock().await;
+                    if !rebind && state.threads.get(chat).is_some_and(|id| id == &sid) {
+                        state.threads.remove(chat);
+                        state.thread_tools.remove(chat);
+                        state.thread_models.remove(chat);
+                        state.resumed.remove(chat);
+                        state.options.remove(chat);
+                        self.save(&state)?;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        {
+            let mut s = self.state.lock().await;
+            if tool_binding.is_some() {
+                let options: Vec<_> = session_options["configOptions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| v["category"] == "model" && v["type"] == "select")
+                    .collect();
+                if options.len() == 1
+                    && let Some(current) = options[0]["currentValue"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                {
+                    s.thread_models.insert(chat.to_owned(), current.to_owned());
+                }
+            }
+            s.runs.insert(rid.to_owned(),json!({"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":"starting","text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
+            self.save(&s)?;
+        }
+        if let Some(lab) = &lab
+            && let Err(error) = lab.start(chat, rid).await
+        {
+            let mut s = self.state.lock().await;
+            let r = s.runs.get_mut(rid).expect("run saved");
+            r["state"] = json!("failed");
+            r["error"] = json!("OPENBOX_TOOL_UNAVAILABLE");
+            self.save(&s)?;
+            return Err(error);
+        }
+        {
+            let mut s = self.state.lock().await;
+            s.runs.get_mut(rid).unwrap()["state"] = json!("running");
+            self.save(&s)?;
+        }
+        let has_images = attachment_prompt.iter().any(|part| part["type"] == "image");
+        let mut prompt = vec![json!({"type":"text","text":text})];
+        prompt.extend(attachment_prompt);
+        if let Some(projection) = skill_projection {
+            prompt.push(json!({"type":"text","text":projection}));
+        }
+        let me = self.clone();
+        let (rid, sid, chat) = (rid.to_owned(), sid.to_owned(), chat.to_owned());
+        if generic_lab.is_some() {
+            self.generic_sessions.lock().await.insert(chat.to_owned());
+        }
+        let out = json!({"run_id":rid,"thread_id":sid,"effective_reasoning_effort":effective_reasoning_effort});
+        tokio::spawn(async move {
+            let waiting = Arc::new(AtomicBool::new(false));
+            let watcher_waiting = waiting.clone();
+            let watcher_me = me.clone();
+            let watcher_chat = chat.clone();
+            let watcher_run = rid.clone();
+            let watcher_generic = generic_lab.clone();
+            let watcher_lab = lab.clone();
+            let watcher = tokio::spawn(async move {
+                loop {
+                    let question_or_native_approval = {
+                        let state = watcher_me.state.lock().await;
+                        state.questions.contains_key(&watcher_run)
+                            || state
+                                .question_deliveries
+                                .values()
+                                .any(|run| run == &watcher_run)
+                            || state
+                                .runs
+                                .get(&watcher_run)
+                                .is_some_and(|run| !run["approval"].is_null())
+                    };
+                    let generic_approval = if let Some(generic) = &watcher_generic {
+                        generic
+                            .poll(&watcher_chat, &watcher_run)
+                            .await
+                            .ok()
+                            .is_some_and(|snap| !snap["approval"].is_null())
+                    } else {
+                        false
+                    };
+                    let fixture_approval = if let Some(lab) = &watcher_lab {
+                        lab.poll(&watcher_chat, &watcher_run)
+                            .await
+                            .ok()
+                            .is_some_and(|snap| !snap["approval"].is_null())
+                    } else {
+                        false
+                    };
+                    watcher_waiting.store(
+                        question_or_native_approval || generic_approval || fixture_approval,
+                        Ordering::Release,
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            });
+            let result = process
+                .request_prompt(json!({"sessionId":sid,"prompt":prompt}), waiting)
+                .await;
+            watcher.abort();
+            let generic_result = if let Some(generic) = &generic_lab {
+                generic.finish().await;
+                generic.poll(&chat, &rid).await.ok()
+            } else {
+                None
+            };
+            let lab_result = if let Some(lab) = &lab {
+                lab.finish_empty(&chat, &rid).await;
+                lab.poll(&chat, &rid).await.ok()
+            } else {
+                None
+            };
+            if generic_lab.is_some() {
+                me.generic_labs.lock().await.remove(&chat);
+            }
+            let cleanup_failed =
+                generic_lab.is_some() && me.cleanup_generic_process(&chat, &rid).await.is_err();
+            let may_discard_empty = generic_lab.is_some()
+                && !rebind
+                && !cleanup_failed
+                && has_images
+                && me.engine == "codex"
+                && result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| codex_image_unsupported(e))
+                && !generic_result
+                    .as_ref()
+                    .is_some_and(|snapshot| string(snapshot, "state") == "unknown");
+            if may_discard_empty {
+                me.generic_sessions.lock().await.remove(&chat);
+            }
+            let mut s = me.state.lock().await;
+            s.question_calls
+                .retain(|key| !key.starts_with(&format!("{rid}:")));
+            s.question_used_calls
+                .retain(|key| !key.starts_with(&format!("{rid}:")));
+            let unanswered = s.questions.remove(&rid).is_some()
+                || s.question_deliveries.values().any(|run| run == &rid);
+            if let Some(r) = s.runs.get_mut(&rid) {
+                if unanswered {
+                    r["error"] = json!("OPENBOX_QUESTION_UNAVAILABLE");
+                }
+                if cleanup_failed {
+                    r["error"] = json!("process cleanup unconfirmed");
+                }
+                if let Some(snapshot) = &generic_result {
+                    r["approval_history"] = snapshot["approval_history"].clone();
+                    r["tool_history"] = snapshot["tool_history"].clone();
+                    if string(snapshot, "state") == "unknown" {
+                        r["error"] = json!("tool outcome unknown");
+                    }
+                }
+                if let Some(snapshot) = &lab_result {
+                    r["approval_history"] = snapshot["approval_history"].clone();
+                    r["receipt"] = snapshot["receipt"].clone();
+                    if string(snapshot, "state") == "unknown" {
+                        r["error"] = json!("tool outcome unknown");
+                    }
+                }
+                if !matches!(string(r, "state"), "running" | "approval") {
+                    return;
+                }
+                match result {
+                    Ok(v)
+                        if string(&v, "stopReason") == "end_turn"
+                            && r["error"].is_null()
+                            && (!me.official_chat
+                                || me.engine != "codex"
+                                || !string(r, "text").is_empty())
+                            && (me.pupu_chat
+                                || me.official_chat
+                                    && (lab.is_some() || generic_lab.is_some())
+                                || all_allowed_receipts_present(r)) =>
+                    {
+                        r["state"] = json!("completed")
+                    }
+                    Ok(v) => {
+                        r["state"] = json!("unknown");
+                        if r["error"].is_null() {
+                            r["error"] = json!(if me.official_chat {
+                                "OPENBOX_PROVIDER_ERROR".to_owned()
+                            } else {
+                                format!("unexpected stop reason: {}", string(&v, "stopReason"))
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if me.engine == "codex"
+                            && has_images
+                            && !cleanup_failed
+                            && r["error"].is_null()
+                            && codex_image_unsupported(&e)
+                        {
+                            r["state"] = json!("failed");
+                            r["error"] = json!("OPENBOX_IMAGE_UNSUPPORTED");
+                            r["no_request_sent"] = json!(true);
+                        } else {
+                            r["state"] = json!("unknown");
+                            r["error"] = json!(if me.official_chat {
+                                "OPENBOX_PROVIDER_ERROR".to_owned()
+                            } else {
+                                e.to_string()
+                            });
+                        }
+                    }
+                }
+                r["approval"] = Value::Null;
+            }
+            let discard_empty = generic_lab.is_some()
+                && !rebind
+                && s.runs
+                    .get(&rid)
+                    .is_some_and(|r| r["no_request_sent"] == true)
+                && s.threads.get(&chat).is_some_and(|id| id == &sid);
+            if discard_empty {
+                s.threads.remove(&chat);
+                s.thread_tools.remove(&chat);
+                s.thread_models.remove(&chat);
+                s.resumed.remove(&chat);
+                s.options.remove(&chat);
+            }
+            let _ = me.save(&s);
+            drop(s);
+            if me.official_chat {
+                me.labs.lock().await.remove(&chat);
+            }
+        });
+        Ok(out)
+    }
+    pub async fn media_capabilities(&self) -> Value {
+        let process = self.process.read().await;
+        let caps = &process.capabilities["agentCapabilities"]["promptCapabilities"];
+        let enabled = self.official_chat || self.pupu_chat;
+        let image = enabled && caps["image"].as_bool() == Some(true);
+        let native_pdf =
+            enabled && self.engine == "claude" && caps["embeddedContext"].as_bool() == Some(true);
+        json!({"schema":"openbox.offline.media-capabilities.v1","image":image,"native_pdf":native_pdf,"model_image_guard":if self.engine == "codex" {"adapter"} else {"unknown"},"max_part_bytes":4194304,"max_total_bytes":8388608,"max_parts":16})
+    }
+    pub fn supports_questions(&self) -> bool {
+        self.official_chat || self.pupu_chat
+    }
+    pub async fn check_auth(&self) -> Result<Value, String> {
+        if !self.official_chat {
+            return Err("NotFound".into());
+        }
+        let process = self.process.read().await.clone();
+        wait_for_official_auth(
+            || process.request("auth/status", json!({})),
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .map_err(str::to_owned)?;
+        Ok(json!({"status":"authenticated"}))
+    }
+    pub async fn poll(&self, rid: &str, chat: &str) -> Result<Value, String> {
+        let mut out = self.poll_inner(rid, chat).await?;
+        let state = self.state.lock().await;
+        let run = state
+            .runs
+            .get(rid)
+            .filter(|r| string(r, "chat_id") == chat)
+            .ok_or("unknown run")?;
+        out["question_history"] = run.get("question_history").cloned().unwrap_or(json!([]));
+        out["question"] = state
+            .questions
+            .get(rid)
+            .map(|q| q.question.clone())
+            .unwrap_or(Value::Null);
+        if !out["question"].is_null() {
+            out["state"] = json!("question");
+        }
+        Ok(out)
+    }
+    pub async fn cancel(&self, chat: &str, rid: &str) -> Result<Value, String> {
+        // Serialize against admission and other cancels. A start must have recorded
+        // its ownership before Stop can choose which process it may terminate.
+        let _admission = self.admission.lock().await;
+        let response = |status, cleanup, effects| json!({"schema":"openbox.offline.cancel.v1","status":status,"cleanup":cleanup,"effects":effects});
+        // No broker operation takes the run-state lock while holding its own
+        // lock. Clone the broker before taking state, then fence it while state
+        // is held so approval and the durable stop have one ordering.
+        let lab = { self.generic_labs.lock().await.get(chat).cloned() };
+        let sid = {
+            let mut state = self.state.lock().await;
+            let run = state
+                .runs
+                .get(rid)
+                .filter(|r| string(r, "chat_id") == chat)
+                .ok_or("unknown run")?;
+            if let Some(previous) = run.get("cancel_result") {
+                return Ok(previous.clone());
+            }
+            if string(run, "tool_id") != "__generic__" {
+                return Ok(response("unavailable", "not_applicable", "unchanged"));
+            }
+            if !matches!(string(run, "state"), "starting" | "running" | "approval") {
+                return Ok(response("already_terminal", "not_applicable", "unknown"));
+            }
+            let sid = string(run, "thread_id").to_owned();
+            let snapshot = if let Some(lab) = &lab {
+                lab.finish().await;
+                lab.poll(chat, rid).await.ok()
+            } else {
+                None
+            };
+            let run = state.runs.get_mut(rid).expect("checked");
+            if let Some(snapshot) = snapshot {
+                run["approval_history"] = snapshot["approval_history"].clone();
+                run["tool_history"] = snapshot["tool_history"].clone();
+            }
+            run["state"] = json!("unknown");
+            run["error"] = json!("OPENBOX_CANCELLED_EFFECTS_UNKNOWN");
+            run["approval"] = Value::Null;
+            state.pending.remove(rid);
+            state.questions.remove(rid);
+            self.save(&state)?;
+            sid
+        };
+        let slot = {
+            let mut processes = self.generic_processes.lock().await;
+            if processes.get(chat).is_some_and(|(run, _, _)| run == rid) {
+                processes.remove(chat)
+            } else {
+                None
+            }
+        };
+        let cleanup = if let Some((_, process, task)) = slot {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                process.cancel_session(&sid),
+            )
+            .await;
+            task.abort();
+            let _ = task.await;
+            if process.shutdown().await.is_ok() {
+                "confirmed"
+            } else {
+                "unconfirmed"
+            }
+        } else {
+            "unconfirmed"
+        };
+        let result = response(
+            if cleanup == "confirmed" {
+                "cancelled"
+            } else {
+                "unknown"
+            },
+            cleanup,
+            "unknown",
+        );
+        let mut state = self.state.lock().await;
+        if let Some(run) = state.runs.get_mut(rid) {
+            run["cancel_result"] = result.clone();
+        }
+        self.save(&state)?;
+        Ok(result)
+    }
+    async fn poll_inner(&self, rid: &str, chat: &str) -> Result<Value, String> {
+        let is_current = self
+            .generic_processes
+            .lock()
+            .await
+            .get(chat)
+            .is_some_and(|(run, _, _)| run == rid);
+        let generic = if is_current {
+            self.generic_labs.lock().await.get(chat).cloned()
+        } else {
+            None
+        };
+        if let Some(generic) = generic {
+            let snap = generic.poll(chat, rid).await?;
+            let s = self.state.lock().await;
+            let r = s
+                .runs
+                .get(rid)
+                .filter(|r| string(r, "chat_id") == chat)
+                .ok_or("unknown run")?;
+            let mut out = json!({"state":r["state"],"text":r["text"],"approval":null,"approval_history":snap["approval_history"],"tool_history":snap["tool_history"],"effective_reasoning_effort":r.get("effective_reasoning_effort").cloned().unwrap_or(Value::Null),"no_request_sent":r.get("no_request_sent").cloned().unwrap_or(Value::Null),"error":r["error"],"receipt":null,"thread_id":r["thread_id"]});
+            if matches!(string(r, "state"), "running" | "approval")
+                && string(&snap, "state") == "approval"
+            {
+                out["state"] = json!("approval");
+                out["approval"] = snap["approval"].clone();
+            }
+            if matches!(string(r, "state"), "running" | "approval")
+                && string(&snap, "state") == "unknown"
+            {
+                out["state"] = json!("unknown");
+            }
+            return Ok(out);
+        }
+        let (mut result, use_lab) = {
+            let s = self.state.lock().await;
+            let r = s
+                .runs
+                .get(rid)
+                .filter(|r| string(r, "chat_id") == chat)
+                .ok_or("unknown run")?;
+            (
+                json!({"state":r["state"],"text":r["text"],"approval":r["approval"],"approval_history":r["approval_history"],"tool_history":r.get("tool_history").cloned().unwrap_or(json!([])),"effective_reasoning_effort":r.get("effective_reasoning_effort").cloned().unwrap_or(Value::Null),"no_request_sent":r.get("no_request_sent").cloned().unwrap_or(Value::Null),"error":r["error"],"receipt":r["receipt"],"thread_id":r["thread_id"]}),
+                (self.pupu_chat || self.official_chat)
+                    && string(r, "tool_id") == "sha256_bytes"
+                    && matches!(string(r, "state"), "running" | "approval"),
+            )
+        };
+        if use_lab
+            && let Some(lab) = self.labs.lock().await.get(chat).cloned()
+            && let Ok(snapshot) = lab.poll(chat, rid).await
+        {
+            if string(&snapshot, "state") == "approval" {
+                result["state"] = json!("approval");
+                result["approval"] = snapshot["approval"].clone();
+            }
+            result["approval_history"] = snapshot["approval_history"].clone();
+            result["receipt"] = snapshot["receipt"].clone();
+        }
+        Ok(result)
+    }
+    pub async fn respond(
+        &self,
+        rid: &str,
+        chat: &str,
+        aid: &str,
+        decision: &str,
+    ) -> Result<Value, String> {
+        if let Some(generic) = { self.generic_labs.lock().await.get(chat).cloned() } {
+            return generic.respond(chat, rid, aid, decision).await;
+        }
+        if self.pupu_chat || self.official_chat {
+            let valid = {
+                let s = self.state.lock().await;
+                s.runs.get(rid).is_some_and(|r| {
+                    string(r, "chat_id") == chat
+                        && string(r, "tool_id") == "sha256_bytes"
+                        && string(r, "state") == "running"
+                })
+            };
+            if !valid {
+                return Err("stale approval".into());
+            }
+            let lab = self
+                .labs
+                .lock()
+                .await
+                .get(chat)
+                .cloned()
+                .ok_or("stale approval")?;
+            return lab.respond(chat, rid, aid, decision).await;
+        }
+        let mut s = self.state.lock().await;
+        let r = s
+            .runs
+            .get(rid)
+            .filter(|r| string(r, "chat_id") == chat)
+            .ok_or("unknown run")?;
+        if string(r, "state") != "approval"
+            || string(&r["approval"], "id") != aid
+            || !matches!(decision, "allow" | "deny")
+        {
+            return Err(fail("stale approval"));
+        }
+        let (rpc, allow, deny) = s.pending.remove(rid).ok_or("stale approval")?;
+        let r = s.runs.get_mut(rid).unwrap();
+        let mut a = r["approval"].clone();
+        a["decision"] = json!(decision);
+        a["receipt"] = Value::Null;
+        r["approval_history"].as_array_mut().unwrap().push(a);
+        r["approval"] = Value::Null;
+        r["state"] = json!("running");
+        self.save(&s)?;
+        drop(s);
+        let process = self.process.read().await.clone();
+        if let Err(error) = process.respond(rpc,json!({"outcome":{"outcome":"selected","optionId":if decision=="allow"{allow}else{deny}}})).await {
+            let mut s = self.state.lock().await;
+            if let Some(r) = s.runs.get_mut(rid) {
+                r["state"] = json!("unknown");
+                r["error"] = json!(format!("approval delivery uncertain: {error}"));
+            }
+            self.save(&s)?;
+            return Err(error);
+        }
+        Ok(json!({"ok":true}))
+    }
+    async fn events(
+        self: Arc<Self>,
+        mut rx: tokio::sync::mpsc::Receiver<Inbound>,
+        process: Arc<Process>,
+        scope: Option<(String, String)>,
+    ) {
+        while let Some(event) = rx.recv().await {
+            match event {
+                Inbound::Barrier(done) => {
+                    let _ = done.send(());
+                }
+                Inbound::Closed(reason) => {
+                    let affected: Vec<_> = {
+                        let s = self.state.lock().await;
+                        s.runs
+                            .iter()
+                            .filter(|(id, r)| {
+                                matches!(string(r, "state"), "running" | "approval" | "starting")
+                                    && scope.as_ref().map_or(
+                                        string(r, "tool_id") != "__generic__",
+                                        |(chat, run)| string(r, "chat_id") == chat && *id == run,
+                                    )
+                            })
+                            .map(|(id, r)| (string(r, "chat_id").to_owned(), id.clone()))
+                            .collect()
+                    };
+                    for (chat, rid) in affected {
+                        let generic = { self.generic_labs.lock().await.get(&chat).cloned() };
+                        let generic_snapshot = if let Some(generic) = generic {
+                            generic.finish().await;
+                            generic.poll(&chat, &rid).await.ok()
+                        } else {
+                            None
+                        };
+                        let lab = { self.labs.lock().await.get(&chat).cloned() };
+                        let snapshot = if let Some(lab) = &lab {
+                            lab.finish_empty(&chat, &rid).await;
+                            lab.poll(&chat, &rid).await.ok()
+                        } else {
+                            None
+                        };
+                        let mut s = self.state.lock().await;
+                        if let Some(r) = s.runs.get_mut(&rid)
+                            && matches!(string(r, "state"), "running" | "approval" | "starting")
+                        {
+                            if let Some(snapshot) = generic_snapshot {
+                                r["approval_history"] = snapshot["approval_history"].clone();
+                                r["tool_history"] = snapshot["tool_history"].clone();
+                            }
+                            if let Some(snapshot) = snapshot {
+                                r["approval_history"] = snapshot["approval_history"].clone();
+                                r["receipt"] = snapshot["receipt"].clone();
+                            }
+                            r["state"] = json!("unknown");
+                            r["error"] = json!(if self.official_chat {
+                                "OPENBOX_PROVIDER_ERROR".to_owned()
+                            } else {
+                                format!("ACP disconnected: {reason}")
+                            });
+                            r["approval"] = Value::Null;
+                        }
+                        s.pending.remove(&rid);
+                        s.questions.remove(&rid);
+                        let _ = self.save(&s);
+                        drop(s);
+                        if self.official_chat {
+                            self.labs.lock().await.remove(&chat);
+                        }
+                        self.generic_labs.lock().await.remove(&chat);
+                    }
+                }
+                Inbound::Notification { method, params } => {
+                    if method == "$/cancel_request" {
+                        let mut state = self.state.lock().await;
+                        let id = params.get("requestId");
+                        let affected = state
+                            .questions
+                            .iter()
+                            .find(|(_, q)| {
+                                Some(&q.rpc_id) == id && Arc::ptr_eq(&q.process, &process)
+                            })
+                            .map(|(rid, _)| rid.clone());
+                        if let Some(rid) = affected {
+                            state.questions.remove(&rid);
+                            if let Some(run) = state.runs.get_mut(&rid) {
+                                run["error"] = json!("OPENBOX_QUESTION_EXPIRED");
+                            }
+                            let _ = self.save(&state);
+                        }
+                        continue;
+                    }
+                    if method != "session/update" {
+                        continue;
+                    }
+                    let sid = string(&params, "sessionId");
+                    let u = &params["update"];
+                    let mut s = self.state.lock().await;
+                    let rid =
+                        s.runs
+                            .iter()
+                            .find(|(id, r)| {
+                                string(r, "thread_id") == sid
+                                    && scope.as_ref().map_or(
+                                        string(r, "tool_id") != "__generic__",
+                                        |(chat, run)| string(r, "chat_id") == chat && *id == run,
+                                    )
+                                    && matches!(string(r, "state"), "running" | "approval")
+                            })
+                            .map(|(id, _)| id.clone());
+                    let Some(rid) = rid else { continue };
+                    let generic = s
+                        .runs
+                        .get(&rid)
+                        .is_some_and(|r| string(r, "tool_id") == "__generic__");
+                    if generic
+                        && s.runs
+                            .get(&rid)
+                            .is_some_and(|r| generic_initial(&self.engine, u, r))
+                    {
+                        s.proposals.insert(
+                            format!("{}:{}", rid, string(u, "toolCallId")),
+                            json!({"title":u["title"],"name":u["name"],"arguments":u["rawInput"]}),
+                        );
+                    }
+                    if self.engine == "codex" && string(u, "sessionUpdate") == "tool_call" {
+                        let raw = &u["rawInput"];
+                        let args = &raw["arguments"];
+                        if (((self.pupu_chat || self.official_chat)
+                            && string(raw, "server") == "pupu_callable"
+                            && valid_pupu_args(args))
+                            || (!(self.pupu_chat || self.official_chat)
+                                && string(raw, "server") == "openbox_offline"
+                                && valid_arguments("codex", args)))
+                            && string(raw, "tool") == "sha256_bytes"
+                            && !string(u, "toolCallId").is_empty()
+                        {
+                            s.proposals.insert(
+                                format!("{}:{}", rid, string(u, "toolCallId")),
+                                json!({"title":u["title"],"arguments":args}),
+                            );
+                        }
+                    }
+                    if self.official_chat
+                        && self.engine == "claude"
+                        && recognized_official_tool_initial(&self.engine, u)
+                    {
+                        s.proposals.insert(
+                            format!("{}:{}", rid, string(u, "toolCallId")),
+                            json!({"title":u["title"]}),
+                        );
+                    }
+                    let call = string(u, "toolCallId");
+                    let call_key = format!("{}:{}", rid, call);
+                    let is_question_initial = self.engine == "claude"
+                        && string(u, "sessionUpdate") == "tool_call"
+                        && !call.is_empty()
+                        && string(u, "name") == "AskUserQuestion"
+                        && u.pointer("/_meta/claudeCode/toolName")
+                            .and_then(Value::as_str)
+                            == Some("AskUserQuestion");
+                    if is_question_initial {
+                        s.question_calls.insert(call_key.clone());
+                    }
+                    let question_update = s.question_calls.contains(&call_key)
+                        && string(u, "sessionUpdate") == "tool_call_update";
+                    let recognized = if generic {
+                        let r = s.runs.get(&rid).expect("run");
+                        if string(u, "sessionUpdate") == "tool_call" {
+                            generic_initial(&self.engine, u, r)
+                        } else {
+                            generic_update(
+                                &self.engine,
+                                u,
+                                r,
+                                s.proposals
+                                    .get(&format!("{}:{}", rid, string(u, "toolCallId"))),
+                            )
+                        }
+                    } else if string(u, "sessionUpdate") == "tool_call" {
+                        recognized_official_tool_initial(&self.engine, u)
+                    } else {
+                        recognized_official_tool_update(
+                            &self.engine,
+                            u,
+                            s.proposals.contains_key(&format!(
+                                "{}:{}",
+                                rid,
+                                string(u, "toolCallId")
+                            )),
+                        )
+                    };
+                    let r = s.runs.get_mut(&rid).unwrap();
+                    if self.official_chat
+                        && matches!(string(u, "sessionUpdate"), "tool_call" | "tool_call_update")
+                        && !(is_question_initial || question_update)
+                        && (!matches!(string(r, "tool_id"), "sha256_bytes" | "__generic__")
+                            || !recognized)
+                    {
+                        r["error"] = json!("OPENBOX_UNEXPECTED_TOOL");
+                    }
+                    if string(u, "sessionUpdate") == "agent_message_chunk"
+                        && string(&u["content"], "type") == "text"
+                        && (!self.official_chat
+                            || self.engine != "codex"
+                            || official_codex_text_is_model(u))
+                    {
+                        let old = string(r, "text").to_owned();
+                        r["text"] = json!(format!("{}{}", old, string(&u["content"], "text")));
+                    }
+                    if !generic
+                        && string(u, "sessionUpdate") == "tool_call_update"
+                        && !u["rawOutput"].is_null()
+                    {
+                        let call = string(u, "toolCallId");
+                        let hist = r["approval_history"].as_array_mut().unwrap();
+                        let matches: Vec<_> = hist
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, a)| {
+                                string(a, "tool_call_id") == call
+                                    && string(a, "decision") == "allow"
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        if matches.len() == 1 {
+                            let i = matches[0];
+                            let mut receipt = if let Some(raw) = u["rawOutput"].as_str() {
+                                serde_json::from_str::<Value>(raw).unwrap_or(Value::Null)
+                            } else {
+                                u["rawOutput"].clone()
+                            };
+                            if self.engine == "codex" {
+                                receipt = receipt
+                                    .pointer("/result/structuredContent")
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                            }
+                            if valid_receipt(&receipt, &hist[i]["arguments"]) {
+                                hist[i]["receipt"] = receipt.clone();
+                                r["receipt"] = receipt;
+                            } else {
+                                r["error"] = json!("invalid tool receipt");
+                            }
+                        }
+                    }
+                    let _ = self.save(&s);
+                }
+                Inbound::Request { id, method, params } => {
+                    let mut s = self.state.lock().await;
+                    let sid = string(&params, "sessionId");
+                    let rid =
+                        s.runs
+                            .iter()
+                            .find(|(id, r)| {
+                                string(r, "thread_id") == sid
+                                    && scope.as_ref().map_or(
+                                        string(r, "tool_id") != "__generic__",
+                                        |(chat, run)| string(r, "chat_id") == chat && *id == run,
+                                    )
+                                    && string(r, "state") == "running"
+                            })
+                            .map(|(id, _)| id.clone());
+                    let mut accepted = false;
+                    let mut native_allow: Option<String> = None;
+                    let mut question_reject = false;
+                    if method == "elicitation/create" {
+                        let call = string(&params, "toolCallId");
+                        let origin = rid.as_ref().is_some_and(|rid| {
+                            let key = format!("{}:{}", rid, call);
+                            if self.engine == "claude" {
+                                s.question_calls.contains(&key) && !s.proposals.contains_key(&key)
+                            } else {
+                                let meta = &params["_meta"]["codex"];
+                                !call.is_empty()
+                                    && meta.as_object().is_some_and(|m| {
+                                        m.len() == 1 && m.contains_key("autoResolutionMs")
+                                    })
+                                    && (meta["autoResolutionMs"].is_null()
+                                        || meta["autoResolutionMs"].as_u64().is_some())
+                                    && !s.proposals.contains_key(&key)
+                            }
+                        });
+                        if origin
+                            && let Some(rid) = rid.as_ref()
+                            && !s.questions.contains_key(rid)
+                            && !s.question_used_calls.contains(&format!("{}:{}", rid, call))
+                            && s.runs.get(rid).is_some_and(|r| {
+                                r["question_history"].as_array().is_some_and(|h| {
+                                    h.len() < 128
+                                        && h.iter().map(|v| v.to_string().len()).sum::<usize>()
+                                            < 1048576
+                                })
+                            })
+                        {
+                            let mut a = [0u8; 16];
+                            let mut b = [0u8; 16];
+                            if getrandom::fill(&mut a).is_ok() && getrandom::fill(&mut b).is_ok() {
+                                let qid = a.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                                let revision =
+                                    b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                                if let Ok(question) = crate::question::parse_question(
+                                    &self.engine,
+                                    &params,
+                                    &qid,
+                                    &revision,
+                                ) {
+                                    s.question_used_calls.insert(format!("{}:{}", rid, call));
+                                    s.questions.insert(
+                                        rid.clone(),
+                                        PendingQuestion {
+                                            rpc_id: id.clone(),
+                                            process: process.clone(),
+                                            question,
+                                        },
+                                    );
+                                    accepted = true;
+                                }
+                            }
+                        }
+                        if !accepted {
+                            question_reject = true;
+                            if let Some(rid) = rid.as_ref()
+                                && let Some(r) = s.runs.get_mut(rid)
+                            {
+                                r["error"] = json!("OPENBOX_QUESTION_UNAVAILABLE");
+                            }
+                        }
+                    }
+
+                    if (self.pupu_chat || self.official_chat)
+                        && method == "session/request_permission"
+                        && let Some(rid) = &rid
+                    {
+                        let opts = params["options"].as_array().cloned().unwrap_or_default();
+                        let choices: Vec<_> = opts
+                            .iter()
+                            .filter(|o| {
+                                string(o, "kind") == "allow_once"
+                                    && !string(o, "optionId").is_empty()
+                            })
+                            .collect();
+                        let tool = &params["toolCall"];
+                        let call = string(tool, "toolCallId");
+                        let selected_run = s.runs.get(rid);
+                        let is_generic =
+                            selected_run.is_some_and(|r| string(r, "tool_id") == "__generic__");
+                        let selected = selected_run.is_some_and(|r| {
+                            matches!(string(r, "tool_id"), "sha256_bytes" | "__generic__")
+                        });
+                        let valid = if is_generic && self.engine == "claude" {
+                            generic_claude_permission(
+                                selected_run.expect("generic run"),
+                                tool,
+                                s.proposals.get(&format!("{}:{}", rid, call)),
+                            )
+                        } else if self.engine == "codex" {
+                            s.proposals.contains_key(&format!("{}:{}", rid, call))
+                        } else {
+                            string(tool, "title") == "pupu_callable: sha256_bytes"
+                                && valid_pupu_args(&tool["rawInput"])
+                        };
+                        if selected && !call.is_empty() && choices.len() == 1 && valid {
+                            native_allow = Some(string(choices[0], "optionId").to_owned());
+                        }
+                    }
+                    if !self.official_chat
+                        && !self.pupu_chat
+                        && method == "session/request_permission"
+                        && let Some(rid) = rid
+                    {
+                        let opts = params["options"].as_array().cloned().unwrap_or_default();
+                        let allow: Vec<_> = opts
+                            .iter()
+                            .filter(|o| string(o, "kind") == "allow_once")
+                            .collect();
+                        let deny: Vec<_> = opts
+                            .iter()
+                            .filter(|o| string(o, "kind") == "reject_once")
+                            .collect();
+                        let tool = &params["toolCall"];
+                        let call = string(tool, "toolCallId");
+                        let proposal = s.proposals.get(&format!("{}:{}", rid, call)).cloned();
+                        if allow.len() == 1
+                            && deny.len() == 1
+                            && !call.is_empty()
+                            && !string(allow[0], "optionId").is_empty()
+                            && !string(deny[0], "optionId").is_empty()
+                            && if self.engine == "codex" {
+                                proposal.is_some()
+                            } else {
+                                string(tool, "title") == "openbox_offline: sha256_bytes"
+                                    && valid_arguments("claude", &tool["rawInput"])
+                            }
+                        {
+                            let mut bytes = [0u8; 16];
+                            if getrandom::fill(&mut bytes).is_ok() {
+                                let aid =
+                                    bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                                let (title, args) = if let Some(p) = proposal {
+                                    (p["title"].clone(), p["arguments"].clone())
+                                } else {
+                                    (tool["title"].clone(), tool["rawInput"].clone())
+                                };
+                                let r = s.runs.get_mut(&rid).unwrap();
+                                r["approval"] = json!({"id":aid,"tool":title,"arguments":args,"tool_call_id":call});
+                                r["state"] = json!("approval");
+                                s.pending.insert(
+                                    rid,
+                                    (
+                                        id.clone(),
+                                        string(allow[0], "optionId").to_owned(),
+                                        string(deny[0], "optionId").to_owned(),
+                                    ),
+                                );
+                                accepted = self.save(&s).is_ok();
+                            }
+                        }
+                    }
+                    drop(s);
+                    if question_reject {
+                        let _ = process.respond(id, json!({"action":"cancel"})).await;
+                    } else if let Some(option) = native_allow {
+                        let _ = process
+                            .respond(
+                                id,
+                                json!({"outcome":{"outcome":"selected","optionId":option}}),
+                            )
+                            .await;
+                    } else if !accepted {
+                        let _ = process
+                            .respond(id, json!({"outcome":{"outcome":"cancelled"}}))
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+    pub async fn question_respond(
+        &self,
+        chat: &str,
+        rid: &str,
+        qid: &str,
+        revision: &str,
+        action: &str,
+        answers: Value,
+    ) -> Result<Value, String> {
+        let mut state = self.state.lock().await;
+        let run = state
+            .runs
+            .get(rid)
+            .filter(|r| string(r, "chat_id") == chat)
+            .ok_or("unknown run")?;
+        if let Some(prior) = run["question_history"]
+            .as_array()
+            .and_then(|history| history.iter().find(|h| h["question"]["id"] == qid))
+        {
+            if string(run, "state") == "unknown" || state.question_deliveries.contains_key(qid) {
+                return Err("question outcome unknown".into());
+            }
+            if prior["question"]["revision"] == revision
+                && prior["response"] == json!({"action":action,"answers":answers})
+            {
+                return Ok(json!({"ok":true,"replayed":true}));
+            }
+            return Err("stale question".into());
+        }
+        if string(run, "state") != "running" {
+            return Err("stale question".into());
+        }
+        let pending = state
+            .questions
+            .get(rid)
+            .filter(|p| p.question["id"] == qid && p.question["revision"] == revision)
+            .ok_or("stale question")?;
+        crate::question::validate_answer(&pending.question, action, &answers)?;
+        let pending = state.questions.remove(rid).expect("checked");
+        state
+            .question_deliveries
+            .insert(qid.to_owned(), rid.to_owned());
+        drop(state);
+        let response = if action == "accept" {
+            json!({"action":action,"content":answers})
+        } else {
+            json!({"action":action})
+        };
+        if pending
+            .process
+            .respond(pending.rpc_id, response)
+            .await
+            .is_err()
+        {
+            let mut state = self.state.lock().await;
+            if let Some(run) = state.runs.get_mut(rid) {
+                run["state"] = json!("unknown");
+                run["error"] = json!("question response delivery unknown");
+            }
+            self.save(&state)?;
+            return Err("question outcome unknown".into());
+        }
+        let mut state = self.state.lock().await;
+        let run = state.runs.get_mut(rid).ok_or("unknown run")?;
+        if !run["question_history"].is_array() {
+            run["question_history"] = json!([]);
+        }
+        run["question_history"].as_array_mut().expect("array").push(
+            json!({"question":pending.question,"response":{"action":action,"answers":answers}}),
+        );
+        state.question_deliveries.remove(qid);
+        if self.save(&state).is_err() {
+            if let Some(run) = state.runs.get_mut(rid) {
+                run["state"] = json!("unknown");
+                run["error"] = json!("question journal unavailable");
+            }
+            return Err("question outcome unknown".into());
+        }
+        if state
+            .runs
+            .get(rid)
+            .is_some_and(|run| string(run, "state") == "unknown")
+        {
+            return Err("question outcome unknown".into());
+        }
+        Ok(json!({"ok":true,"replayed":false}))
+    }
+    pub async fn generic_claim(&self, chat: &str, rid: &str) -> Result<Value, String> {
+        let lab = self
+            .generic_labs
+            .lock()
+            .await
+            .get(chat)
+            .cloned()
+            .ok_or("unknown run")?;
+        lab.claim(chat, rid).await
+    }
+    pub async fn generic_update(
+        &self,
+        chat: &str,
+        rid: &str,
+        claim: &str,
+        kind: &str,
+        data: Value,
+    ) -> Result<Value, String> {
+        let lab = self
+            .generic_labs
+            .lock()
+            .await
+            .get(chat)
+            .cloned()
+            .ok_or("unknown run")?;
+        lab.update(chat, rid, claim, kind, data).await
+    }
+    pub async fn generic_decision(
+        &self,
+        chat: &str,
+        rid: &str,
+        claim: &str,
+        interaction: &str,
+    ) -> Result<Value, String> {
+        let lab = self
+            .generic_labs
+            .lock()
+            .await
+            .get(chat)
+            .cloned()
+            .ok_or("unknown run")?;
+        lab.decision(chat, rid, claim, interaction).await
+    }
+    pub async fn shutdown(&self) -> Result<(), String> {
+        let keys: Vec<_> = self
+            .generic_processes
+            .lock()
+            .await
+            .iter()
+            .map(|(chat, (rid, _, _))| (chat.clone(), rid.clone()))
+            .collect();
+        for (chat, rid) in keys {
+            self.cleanup_generic_process(&chat, &rid).await?;
+        }
+        let process = self.process.read().await.clone();
+        process.shutdown().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_bundle_v2_validates_canonical_digest_and_manifest() {
+        use sha2::{Digest, Sha256};
+        let body = "Skill 中文 body";
+        let mut value = json!({"schema":"openbox.skill.bundle.v2","identity":{"source":"project-agents","source_id":"/tmp/skill/SKILL.md","name":"示例"},"inventory_revision":format!("sha256:{}","1".repeat(64)),"skill_revision":format!("sha256:{}","2".repeat(64)),"body_sha256":format!("{:x}",Sha256::digest(body.as_bytes())),"body":body,"resources":[{"path":"SKILL.md","size":7,"sha256":"a".repeat(64)},{"path":"scripts/run.py","size":6,"sha256":"b".repeat(64)}],"scripts":[{"id":"scripts/run.py","sha256":"b".repeat(64),"interpreter":"packaged-python-stdlib-subset","max_arguments":32,"max_argument_bytes":4096,"timeout_seconds":30}]});
+        let core = json!({"identity":value["identity"],"inventory_revision":value["inventory_revision"],"skill_revision":value["skill_revision"],"body_sha256":value["body_sha256"],"resources":value["resources"],"scripts":value["scripts"]});
+        value["bundle_digest"] = json!(format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&core).unwrap())
+        ));
+        let parsed: SkillSnapshot = serde_json::from_value(value.clone()).unwrap();
+        assert!(parsed.valid());
+        assert!(parsed.projection().contains("scripts/run.py"));
+        value["resources"][1]["sha256"] = json!("c".repeat(64));
+        assert!(
+            !serde_json::from_value::<SkillSnapshot>(value)
+                .unwrap()
+                .valid()
+        );
+    }
+
+    #[test]
+    fn skill_snapshot_is_closed_bounded_and_digest_bound() {
+        use sha2::{Digest, Sha256};
+        let body = "PUPU_QA_READONLY_SKILL_v1";
+        let snapshot = json!({"identity":{"source":"skillpack","source_id":"skillpack.qa","name":"QA"},"inventory_revision":format!("sha256:{}","1".repeat(64)),"skill_revision":format!("sha256:{}","2".repeat(64)),"body_sha256":format!("{:x}",Sha256::digest(body.as_bytes())),"body":body});
+        let parsed: SkillSnapshot = serde_json::from_value(snapshot.clone()).unwrap();
+        assert!(parsed.valid());
+        assert!(!parsed.metadata().to_string().contains(body));
+        assert_eq!(
+            parsed.projection(),
+            format!(
+                "Read-only skill snapshot\nName: QA\nSource: skillpack/skillpack.qa\nRevision: sha256:{}\n\n{}",
+                "2".repeat(64),
+                body
+            )
+        );
+        let mut changed = snapshot.clone();
+        changed["body"] = json!("tampered");
+        assert!(
+            !serde_json::from_value::<SkillSnapshot>(changed)
+                .unwrap()
+                .valid()
+        );
+        let mut bad_id = snapshot.clone();
+        bad_id["identity"]["name"] = json!("bad\nname");
+        assert!(
+            !serde_json::from_value::<SkillSnapshot>(bad_id)
+                .unwrap()
+                .valid()
+        );
+        let mut extra = snapshot.clone();
+        extra["extra"] = json!(true);
+        assert!(serde_json::from_value::<SkillSnapshot>(extra).is_err());
+        let mut large = snapshot;
+        large["body"] = json!("a".repeat(65537));
+        assert!(
+            !serde_json::from_value::<SkillSnapshot>(large)
+                .unwrap()
+                .valid()
+        );
+    }
+    #[test]
+    fn official_tool_projection_requires_known_selected_call() {
+        let codex = json!({"sessionUpdate":"tool_call","toolCallId":"c1","rawInput":{"server":"pupu_callable","tool":"sha256_bytes","arguments":{"input_base64":"YWJj"}}});
+        assert!(recognized_official_tool_initial("codex", &codex));
+        let mut wrong = codex.clone();
+        wrong["rawInput"]["tool"] = json!("shell");
+        assert!(!recognized_official_tool_initial("codex", &wrong));
+        let update =
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"});
+        assert!(recognized_official_tool_update("codex", &update, true));
+        assert!(!recognized_official_tool_update("codex", &update, false));
+        let claude = json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"pupu_callable: sha256_bytes","name":"mcp__pupu_callable__sha256_bytes","rawInput":{},"_meta":{"claudeCode":{"toolName":"mcp__pupu_callable__sha256_bytes"}}});
+        assert!(recognized_official_tool_initial("claude", &claude));
+        let mut input = json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","rawInput":{"input_base64":"YWJj"},"_meta":{"claudeCode":{"toolName":"mcp__pupu_callable__sha256_bytes"}}});
+        assert!(recognized_official_tool_update("claude", &input, true));
+        input["rawInput"]["extra"] = json!(true);
+        assert!(!recognized_official_tool_update("claude", &input, true));
+        input["_meta"]["claudeCode"]["toolName"] = json!("other");
+        assert!(!recognized_official_tool_update("claude", &input, true));
+    }
+    #[test]
+    fn official_capability_admission_replay_and_session_binding() {
+        let rid = "1".repeat(32);
+        assert!(
+            validate_start(
+                true,
+                false,
+                false,
+                "chat",
+                "hello",
+                &rid,
+                None,
+                Some("sha256_bytes"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_start(
+                true,
+                false,
+                true,
+                "chat",
+                "hello",
+                &rid,
+                None,
+                Some("other"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_start(
+                true,
+                false,
+                true,
+                "chat",
+                "hello",
+                &rid,
+                None,
+                Some("sha256_bytes"),
+                None
+            )
+            .is_ok()
+        );
+        let mut s = State {
+            threads: HashMap::new(),
+            thread_tools: HashMap::new(),
+            thread_models: HashMap::new(),
+            runs: HashMap::new(),
+            resumed: HashSet::new(),
+            pending: HashMap::new(),
+            proposals: HashMap::new(),
+            questions: HashMap::new(),
+            question_calls: HashSet::new(),
+            question_used_calls: HashSet::new(),
+            question_deliveries: HashMap::new(),
+            options: HashMap::new(),
+        };
+        s.threads.insert("chat".into(), "session".into());
+        s.thread_tools.insert("chat".into(), true);
+        s.runs.insert(rid.clone(), json!({"chat_id":"chat","input_text":"hello","model_id":null,"tool_id":"sha256_bytes","skill":null,"thread_id":"session","state":"completed"}));
+        assert!(
+            admit_start(
+                &s,
+                true,
+                false,
+                "chat",
+                "hello",
+                &rid,
+                None,
+                Some("sha256_bytes"),
+                &Value::Null
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            admit_start(
+                &s,
+                true,
+                false,
+                "chat",
+                "different",
+                &rid,
+                None,
+                Some("sha256_bytes"),
+                &Value::Null
+            )
+            .is_err()
+        );
+        assert_eq!(
+            admit_start(
+                &s,
+                true,
+                false,
+                "chat",
+                "next",
+                &"2".repeat(32),
+                None,
+                Some("sha256_bytes"),
+                &Value::Null
+            )
+            .unwrap_err(),
+            "OPENBOX_TOOL_SELECTION_UNAVAILABLE"
+        );
+        assert_eq!(
+            admit_start(
+                &s,
+                true,
+                false,
+                "chat",
+                "next",
+                &"2".repeat(32),
+                None,
+                None,
+                &Value::Null
+            )
+            .unwrap_err(),
+            "OPENBOX_TOOL_SELECTION_UNAVAILABLE"
+        );
+        s.threads.insert("text".into(), "session2".into());
+        assert!(
+            admit_start(
+                &s,
+                true,
+                false,
+                "text",
+                "next",
+                &"3".repeat(32),
+                None,
+                None,
+                &Value::Null
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+    #[test]
+    fn official_auth_distinguishes_pending_from_signed_out() {
+        assert_eq!(official_auth_result(&json!({"state":"unknown"})), None);
+        assert_eq!(official_auth_result(&json!({})), None);
+        assert_eq!(
+            official_auth_result(&json!({"state":"unauthenticated"})),
+            Some(Err("OPENBOX_AUTH_REQUIRED"))
+        );
+        assert_eq!(
+            official_auth_result(&json!({"state":"authenticated"})),
+            Some(Ok(()))
+        );
+    }
+    #[tokio::test]
+    async fn auth_wait_requires_current_child_confirmation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = AtomicUsize::new(0);
+        let value = wait_for_official_auth(
+            || async {
+                let i = count.fetch_add(1, Ordering::Relaxed);
+                Ok(json!({"state":if i < 2 {"unknown"} else {"authenticated"}}))
+            },
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(value, Ok(()));
+        let unknown = wait_for_official_auth(
+            || async { Ok(json!({"state":"unknown"})) },
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(unknown, Err("OPENBOX_AUTH_STATUS_UNAVAILABLE"));
+        let signed_out = wait_for_official_auth(
+            || async { Ok(json!({"state":"unauthenticated"})) },
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(signed_out, Err("OPENBOX_AUTH_REQUIRED"));
+    }
+    #[test]
+    fn generic_admission_is_restricted_to_fixture_or_enabled_official() {
+        let rid = "1".repeat(32);
+        assert!(
+            validate_start(
+                false,
+                true,
+                false,
+                "chat",
+                "text",
+                &rid,
+                None,
+                Some("__generic__"),
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_start(
+                true,
+                false,
+                true,
+                "chat",
+                "text",
+                &rid,
+                None,
+                Some("__generic__"),
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_start(
+                true,
+                false,
+                false,
+                "chat",
+                "text",
+                &rid,
+                None,
+                Some("__generic__"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_start(
+                false,
+                false,
+                false,
+                "chat",
+                "text",
+                &rid,
+                None,
+                Some("__generic__"),
+                None
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn generic_tool_events_are_bound_to_declared_names_and_call_ids() {
+        let run = json!({"tool_binding":{"tools":[{"name":"search"}]}});
+        let codex = json!({"sessionUpdate":"tool_call","toolCallId":"c1","rawInput":{"server":"pupu_tools","tool":"search","arguments":{"q":"x"}}});
+        assert!(generic_initial("codex", &codex, &run));
+        let mut wrong = codex.clone();
+        wrong["rawInput"]["tool"] = json!("other");
+        assert!(!generic_initial("codex", &wrong, &run));
+        let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"c1"});
+        assert!(!generic_update("codex", &update, &run, None));
+        assert!(generic_update("codex", &update, &run, Some(&codex)));
+        let claude = json!({"sessionUpdate":"tool_call","toolCallId":"c2","title":"pupu_tools: search","name":"mcp__pupu_tools__search","rawInput":{},"_meta":{"claudeCode":{"toolName":"mcp__pupu_tools__search"}}});
+        assert!(generic_initial("claude", &claude, &run));
+        let run_two = json!({"tool_binding":{"tools":[{"name":"search"},{"name":"other"}]}});
+        let proposal = json!({"name":"mcp__pupu_tools__search"});
+        let correct = json!({"sessionUpdate":"tool_call_update","toolCallId":"c2","_meta":{"claudeCode":{"toolName":"mcp__pupu_tools__search"}}});
+        assert!(generic_update(
+            "claude",
+            &correct,
+            &run_two,
+            Some(&proposal)
+        ));
+        let mut other = correct.clone();
+        other["_meta"]["claudeCode"]["toolName"] = json!("mcp__pupu_tools__other");
+        assert!(!generic_update("claude", &other, &run_two, Some(&proposal)));
+        assert!(generic_claude_permission(
+            &run_two,
+            &json!({"title":"pupu_tools: search","rawInput":{}}),
+            Some(&proposal)
+        ));
+        assert!(!generic_claude_permission(
+            &run_two,
+            &json!({"title":"pupu_tools: other","rawInput":{}}),
+            Some(&proposal)
+        ));
+        let mut wrong = claude;
+        wrong["_meta"]["claudeCode"]["toolName"] = json!("mcp__pupu_tools__other");
+        assert!(!generic_initial("claude", &wrong, &run));
+    }
+    #[test]
+    fn codex_text_requires_structured_model_origin() {
+        assert!(official_codex_text_is_model(
+            &json!({"messageId":"item-1","content":{"text":"Warning: user text"}})
+        ));
+        assert!(!official_codex_text_is_model(
+            &json!({"content":{"text":"Warning: /private/secret"}})
+        ));
+        assert!(!official_codex_text_is_model(&json!({"messageId":""})));
+    }
+    #[test]
+    fn official_model_must_be_advertised_and_is_part_of_intent() {
+        let options = json!({"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"a","options":[{"value":"a"},{"value":"b"}]}]});
+        assert_eq!(model_config_id(&options, "b"), Some("model"));
+        assert_eq!(model_config_id(&options, "c"), None);
+        let mut ambiguous = options.clone();
+        ambiguous["configOptions"]
+            .as_array_mut()
+            .unwrap()
+            .push(options["configOptions"][0].clone());
+        assert_eq!(model_config_id(&ambiguous, "a"), None);
+        let run = json!({"chat_id":"chat","input_text":"hello","model_id":"a"});
+        assert!(same_intent(&run, "chat", "hello", Some("a")));
+        assert!(!same_intent(&run, "chat", "hello", Some("b")));
+        assert!(!same_intent(&run, "chat", "hello", None));
+    }
+    #[test]
+    fn fixture_arguments_and_receipts_are_bound_to_exact_operation() {
+        let args = json!({"request_id":"0123456789abcdef", "fixture_digest":FIXTURE_DIGEST, "input_base64":"YWJj"});
+        assert!(valid_arguments("claude", &args));
+        assert!(!valid_arguments("codex", &args));
+        let mut receipt = json!({"request_id":"0123456789abcdef", "status":"completed", "scope":"passive_callable_fixture_only", "fixture":"sha256_bytes", "fixture_revision":1, "fixture_digest":FIXTURE_DIGEST, "input_bytes":3, "algorithm":"sha256", "digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"});
+        assert!(valid_receipt(&receipt, &args));
+        assert!(!all_allowed_receipts_present(
+            &json!({"approval_history":[{"decision":"allow","arguments":args,"receipt":null}]})
+        ));
+        assert!(all_allowed_receipts_present(
+            &json!({"approval_history":[{"decision":"deny","arguments":args,"receipt":null}]})
+        ));
+        receipt["digest"] = json!("wrong");
+        assert!(!valid_receipt(&receipt, &args));
+        let mut extra = args.clone();
+        extra["extra"] = json!(true);
+        assert!(!valid_arguments("claude", &extra));
+    }
+}

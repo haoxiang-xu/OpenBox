@@ -1,0 +1,36 @@
+name: Offline engine candidate
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/engine-candidate.yml
+      - apps/openbox-engine-probe/**
+      - Cargo.lock
+      - Cargo.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  initialize:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p openbox-engine-probe --locked
+      - run: cargo build -p openbox-engine-probe --locked
+      - run: python3 -B -m unittest discover -s apps/openbox-engine-probe -p 'test_*.py'
+      - name: Stage fixed artifacts and verify offline initialization
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate_dir=$(mktemp -d "${RUNNER_TEMP}/openbox-candidate.XXXXXX")
+          trap 'rm -rf -- "$candidate_dir"' EXIT
+          python3 -B apps/openbox-engine-probe/stage_candidates.py "$candidate_dir/bundle" --download --include-node
+          python3 -B apps/openbox-engine-probe/offline_gate.py \
+            --probe "$GITHUB_WORKSPACE/target/debug/openbox-engine-probe" \
+            --staged-root "$candidate_dir/bundle"

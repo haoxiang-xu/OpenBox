@@ -1,6 +1,6 @@
 # OpenTUI 接入说明与最小交互验收
 
-日期：2026-10-30（America/Vancouver）。**OpenTUI + Rust 分离后端已选定；下面是待探针验证的设计，不是已实现 API。** 新 UI、传输、实际 harness 配对、打包与终端验收均 NOT_RUN。旧 Ratatui M0 结果见 [validation](validation.md)，不能转算为本方案通过。
+日期：2026-10-30（America/Vancouver）。2026-11-28 更新。**OpenTUI + Rust 分离后端已进入 C1 实施。** 当前只有本地确定性切片。实际覆盖以[验证记录](validation.md)为准，下面包含后续拟实现能力。
 
 ## 1. 接入方式
 
@@ -43,6 +43,10 @@ Host 只绑定 loopback 随机端口，首次启动从受控 launcher/私有管�
 所有命令至少关联 `protocol_version / request_id / operation_key / instance_id / session_id / generation / expected_revision` 中适用字段；字段适用性按命令固定，不能要求未分配的 ID。事件包含 `epoch / cursor / event_id / session_id / generation / kind / revision`，调用/工具/审批事件再带原 operation、invocation/tool-call、approval ID。ID 与 cursor 按不透明字符串传输，避免 JS 数值精度问题。HTTP request ID 只做关联，不能当权限或幂等键。
 
 版本按协议 major/minor 与 capability 独立协商。新增可选展示字段可兼容忽略；未知可执行命令、必需事件或未支持 schema 显式拒绝/要求升级，不猜测执行。未知可选事件只在协议明确允许且可用 snapshot 补齐时跳过。错误分 `InvalidRequest / Unsupported / PermissionDenied / Conflict / NotFound / ResumeUnavailable / ResourceExhausted / TransportLost / Internal` 等语义；**错误码、CancelRequested 接纳状态与最终 operation outcome 分开**，TransportLost 不能推断 Failed 或可重做。实现时再冻结精确枚举和状态码映射。
+
+当前 C1 切片使用 Host 协议 `1.0`。`POST /v1/control` 接收封闭的 `version`、`request_id` 和带 `type` 的 `command`。实现 `negotiate`、`open_session`、`snapshot`、`submit`、`operation`、`respond`、`cancel`、`artifact`，以及只允许两种确定性引擎的 `select_fixture_binding`。选择绑定要求当前 epoch 和 `binding.revision`。新会话冻结当时的引擎和配置，后续切换只影响新会话，已打开会话继续按原 scope 查询、审批和停止。
+
+会话内操作绑定 `epoch`、`session_id`、`generation`。`GET /v1/events` 按该作用域与 `after` 游标发送 `update` 或 `error`。控制与订阅共享每次启动生成的 Bearer 凭据。可信 launcher 通过专用管道接收有长度和时限的启动记录，再经 FD 3 传给 TUI。Host 的 stderr 单独写入 launcher 管理的临时文件。Host 最多保留 4 个内存会话，每个会话最多 32 个操作和最近 64 条事件。游标过期须重新获取同一会话的快照，满额时仍能查询及结算已接纳操作。全部会话和回执随 Host 退出结束保留。
 
 UI reducer 按 epoch/cursor/revision 合并事实，不用“最后到达文本”判定终态；重复事件幂等，旧 generation 不推进新会话。过载时输出可合并/截断展示但标记 gap，原文保持受控可查。控制/取消/审批保留独立配额与调度机会，队列满返回 ResourceExhausted，不无限堆内存。
 
@@ -90,7 +94,7 @@ OpenTUI 主要节省终端 UI 基础设施，最费心的执行与恢复语义�
 | T07 过载与不可信输出 | 有限大输出、慢读、事件 gap、控制字符、工具 stderr | 内存/帧队列有界；取消可达；展示清洗不改原文；日志不污染协议或终端 |
 | T08 生命周期 | 正常退出、渲染/连接异常、可捕获信号、host/子进程退出 | raw mode/鼠标/光标/alternate screen 恢复；UI detach 与 stop 区分；不可捕获 kill 的恢复限制单独报告 |
 
-验证分三层：OpenTUI 内存按键/投影测试；**真实 Bun 前端 + Rust 二进制 + 本地传输**配对；真实 PTY。记录前端锁文件摘要、Bun/OpenTUI/React、Rust binary digest、OS/arch/终端与退出资源证据。首台以 macOS arm64 为实验目标，其余发布平台在实际宣布支持前逐项验证。T01–T08 与 BC-012/013、AC-019/020/023 对应，当前全为 NOT_RUN。
+验证分三层：OpenTUI 内存按键/投影测试、**真实 Bun 前端 + Rust 二进制 + 本地传输**配对、真实 PTY。记录前端锁文件摘要、Bun/OpenTUI/React、Rust binary digest、OS/arch/终端与退出资源证据。首台以 macOS arm64 为实验目标，其余发布平台在实际宣布支持前逐项验证。T01–T08 与 BC-012/013、AC-019/020/023 对应，已有覆盖与未运行项见[验证记录](validation.md)。
 
 后续各自加验：
 

@@ -1,0 +1,711 @@
+//! Offline-only, pinned ACP subprocess transport. This is not a Box sandbox.
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, Command},
+    sync::{Mutex, mpsc, oneshot},
+    time::timeout,
+};
+
+const LIMIT: usize = 1_048_576;
+const PROFILE: &str = "(version 1) (allow default) (deny network*) (allow network-outbound (remote ip \"localhost:*\"))";
+
+#[derive(Clone)]
+pub struct ProcessConfig {
+    pub engine: String,
+    pub assets: PathBuf,
+    pub node: Option<PathBuf>,
+    pub private_root: PathBuf,
+    pub model_port: u16,
+    pub official: bool,
+    pub official_chat: bool,
+    pub pupu_chat: bool,
+    pub owned_broker: bool,
+}
+#[derive(Debug)]
+pub enum Inbound {
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Closed(String),
+    Barrier(oneshot::Sender<()>),
+}
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+pub struct Process {
+    pub capabilities: Value,
+    official: bool,
+    official_chat: bool,
+    pub pid: u32,
+    stdin: Arc<Mutex<ChildStdin>>,
+    child: Mutex<Child>,
+    pending: Pending,
+    server_ids: Arc<Mutex<HashSet<String>>>,
+    next: AtomicU64,
+    stopped: AtomicBool,
+}
+
+fn private_dir(path: &Path) -> Result<(), String> {
+    let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "not an owned private directory: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+fn directory(path: &Path) -> Result<(), String> {
+    match std::fs::create_dir(path) {
+        Ok(()) => std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.to_string()),
+    }
+    private_dir(path)
+}
+async fn verify(path: &Path, digest: &str) -> Result<(), String> {
+    if !std::fs::symlink_metadata(path)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_file()
+    {
+        return Err("artifact is not a regular file".into());
+    }
+    let out = timeout(
+        Duration::from_secs(30),
+        Command::new("/usr/bin/shasum")
+            .arg("-a")
+            .arg("256")
+            .arg(path)
+            .env_clear()
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "digest timeout")?
+    .map_err(|e| e.to_string())?;
+    if !out.status.success()
+        || String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            != Some(digest)
+    {
+        return Err(format!("artifact digest mismatch: {}", path.display()));
+    }
+    Ok(())
+}
+fn official_method_allowed(method: &str) -> bool {
+    matches!(
+        method,
+        "initialize" | "auth/status" | "session/options" | "session/new"
+    )
+}
+// The broker enforces a 300-second total call deadline. This only prevents the
+// pinned Claude CLI's shorter default transport timeout from preempting it.
+fn configure_owned_broker_timeout(
+    cmd: &mut Command,
+    pupu_chat: bool,
+    official_chat: bool,
+    engine: &str,
+    owned_broker: bool,
+) {
+    if (pupu_chat || official_chat) && engine == "claude" && owned_broker {
+        cmd.env("MCP_TOOL_TIMEOUT", "380000");
+    }
+}
+impl Process {
+    pub async fn spawn(config: ProcessConfig) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err("offline ACP requires macOS arm64".into());
+        }
+        if !config.assets.is_absolute()
+            || !config.private_root.is_absolute()
+            || (!config.official && config.model_port == 0)
+        {
+            return Err("invalid paths or port".into());
+        }
+        private_dir(&config.private_root)?;
+        if !config.official {
+            // Exercise the actual Seatbelt profile with this executable: a real
+            // loopback listener must be reachable and external connect must be denied.
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .map_err(|e| format!("network guard listener: {e}"))?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+            let guard = timeout(
+                Duration::from_secs(5),
+                Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", PROFILE])
+                    .arg(executable)
+                    .arg("--offline-network-guard")
+                    .arg(port.to_string())
+                    .env_clear()
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .map_err(|_| "network guard timeout")?
+            .map_err(|e| e.to_string())?;
+            if !guard.status.success() {
+                return Err("network guard failed".into());
+            }
+        }
+        let assets = std::fs::canonicalize(&config.assets).map_err(|e| e.to_string())?;
+        let home = config.private_root.join(if config.engine == "claude" {
+            "claude-home"
+        } else {
+            "home"
+        });
+        directory(&home)?;
+        let (program, args, cli) = match config.engine.as_str() {
+            "codex" => {
+                let node = config.node.ok_or("missing Node")?;
+                if !node.is_absolute() {
+                    return Err("Node path must be absolute".into());
+                }
+                let node = std::fs::canonicalize(node).map_err(|e| e.to_string())?;
+                let a = assets.join("codex-acp-v2.12.1/dist/index.js");
+                let c = assets.join("codex-v0.172.0/codex-aarch64-apple-darwin");
+                verify(
+                    &node,
+                    "ee6fb0e015284d83a91e8ec5213f43a157f8a392b58555301682892ba928c04a",
+                )
+                .await?;
+                verify(
+                    &a,
+                    "df41d2b8fc9d1247c035adcaf73d639c610b579ed84dbe5e6e98f51cc2940827",
+                )
+                .await?;
+                verify(
+                    &c,
+                    "f30a99714dc984876864239ef60563949b1e21421a7c9180422f51fd39186bc6",
+                )
+                .await?;
+                (node, vec![a], c)
+            }
+            "claude" => {
+                if config.node.is_some() {
+                    return Err("Claude does not use Node".into());
+                }
+                let a = assets.join("claude-v0.113.0/claude-agent-acp");
+                let c = assets.join("claude-v0.113.0/claude");
+                verify(
+                    &a,
+                    "bf613014aa60443a256a2d8168544c02694f1015e09bbbd9c928955b331f63d9",
+                )
+                .await?;
+                verify(
+                    &c,
+                    "4874591dc39bff1188921b82cbeb8a44e3a33b0f92c888b3d43639b9344101f7",
+                )
+                .await?;
+                (a, vec![], c)
+            }
+            _ => return Err("unknown engine".into()),
+        };
+        let code_mode_host = if config.engine == "codex" {
+            let host = assets.join("codex-v0.172.0/codex-code-mode-host");
+            verify(
+                &host,
+                "0694f0e5c606a0015786cb94fb527b9526b4d892574cf5ba0e6bc7618cbc0d9d",
+            )
+            .await?;
+            Some(host)
+        } else {
+            None
+        };
+        if config.engine == "codex" && !config.official {
+            let path = home.join("config.toml");
+            let mut contents = format!(
+                "model_provider = \"fixture\"\nmodel = \"fixture\"\n[model_providers.fixture]\nname = \"offline fixture\"\nbase_url = \"http://127.0.0.1:{}/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\n",
+                config.model_port
+            );
+            // Only the isolated loopback fixture may supply a synthetic model catalog.
+            let fixture_catalog = home.join("fixture-model-catalog.json");
+            if config.pupu_chat && fixture_catalog.exists() {
+                let info =
+                    std::fs::symlink_metadata(&fixture_catalog).map_err(|e| e.to_string())?;
+                if !info.is_file() || info.file_type().is_symlink() {
+                    return Err("invalid fixture catalog".into());
+                }
+                let catalog = std::fs::canonicalize(&fixture_catalog).map_err(|e| e.to_string())?;
+                let encoded =
+                    serde_json::to_string(catalog.to_str().ok_or("invalid fixture catalog")?)
+                        .map_err(|e| e.to_string())?;
+                contents = format!("model_catalog_json = {encoded}\n{contents}");
+            }
+            // Configuration is generated from a literal loopback origin; never follow a link.
+            if path.exists()
+                && std::fs::symlink_metadata(&path)
+                    .map_err(|e| e.to_string())?
+                    .file_type()
+                    .is_symlink()
+            {
+                return Err("config symlink".into());
+            }
+            std::fs::write(path, contents).map_err(|e| e.to_string())?;
+        }
+        let mut cmd = if (config.official_chat && config.engine == "codex") || config.pupu_chat {
+            // Permit only the pinned adapter runtime and pinned Codex binary to exec.
+            // This blocks shell/child commands but is not a filesystem or network sandbox.
+            let quote = |p: &Path| -> Result<String, String> {
+                let s = p.to_str().ok_or("non-UTF8 executable path")?;
+                if s.chars().any(char::is_control) {
+                    return Err("invalid executable path".into());
+                }
+                Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
+            };
+            let helper = code_mode_host
+                .as_ref()
+                .map(|p| quote(p).map(|p| format!(" (literal \"{p}\")")))
+                .transpose()?
+                .unwrap_or_default();
+            let profile = format!(
+                "(version 1) (allow default) (deny process-exec) (allow process-exec (literal \"{}\") (literal \"{}\"){} )",
+                quote(&program)?,
+                quote(&cli)?,
+                helper
+            );
+            let profile = if config.pupu_chat {
+                format!(
+                    "{profile} (deny network*) (allow network-outbound (remote ip \"localhost:*\"))"
+                )
+            } else {
+                profile
+            };
+            let mut command = Command::new("/usr/bin/sandbox-exec");
+            command.arg("-p").arg(profile).arg(&program);
+            command
+        } else if config.official {
+            Command::new(&program)
+        } else {
+            let mut command = Command::new("/usr/bin/sandbox-exec");
+            command.arg("-p").arg(PROFILE).arg(&program);
+            command
+        };
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("TMPDIR", &config.private_root)
+            .env("DISABLE_UPDATES", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        if config.engine == "codex" {
+            cmd.env("CODEX_HOME", &home).env("CODEX_PATH", cli);
+            if config.official_chat || config.pupu_chat {
+                cmd.env(
+                    "CODEX_CONFIG",
+                    json!({"features":{"default_mode_request_user_input":true}}).to_string(),
+                );
+            }
+        } else if config.official {
+            let config_dir = home.join(".claude");
+            directory(&config_dir)?;
+            cmd.env("CLAUDE_CONFIG_DIR", config_dir)
+                .env("CFFIXED_USER_HOME", &home);
+        } else {
+            cmd.env(
+                "ANTHROPIC_BASE_URL",
+                format!("http://127.0.0.1:{}", config.model_port),
+            )
+            .env("ANTHROPIC_API_KEY", "offline-test-placeholder")
+            .env("DISABLE_TELEMETRY", "1")
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        }
+        configure_owned_broker_timeout(
+            &mut cmd,
+            config.pupu_chat,
+            config.official_chat,
+            &config.engine,
+            config.owned_broker,
+        );
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let pid = child.id().ok_or("missing PID")?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("missing stdin")?));
+        let stdout = child.stdout.take().ok_or("missing stdout")?;
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let server_ids = Arc::new(Mutex::new(HashSet::new()));
+        let (tx, rx) = mpsc::channel(256);
+        let p = pending.clone();
+        let ids = server_ids.clone();
+        tokio::spawn(async move {
+            let mut seen_server_ids = HashSet::new();
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            let reason = loop {
+                buf.clear();
+                let n = match (&mut reader)
+                    .take((LIMIT + 1) as u64)
+                    .read_until(b'\n', &mut buf)
+                    .await
+                {
+                    Ok(n) => n,
+                    Err(e) => break e.to_string(),
+                };
+                if n == 0 {
+                    break "ACP stdout closed".into();
+                }
+                if n > LIMIT || buf.last() != Some(&b'\n') {
+                    break "ACP frame too large or incomplete".into();
+                }
+                let msg: Value = match serde_json::from_slice(&buf) {
+                    Ok(v) => v,
+                    Err(_) => break "invalid ACP JSON".into(),
+                };
+                if msg.get("jsonrpc") != Some(&json!("2.0")) {
+                    break "invalid JSON-RPC version".into();
+                }
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    let params = msg.get("params").cloned().unwrap_or(json!({}));
+                    let event = if let Some(id) = msg.get("id") {
+                        if !(id.is_string() || id.is_number()) {
+                            break "invalid request id".into();
+                        }
+                        let key = id.to_string();
+                        if seen_server_ids.len() >= 65_536
+                            || !seen_server_ids.insert(key.clone())
+                            || !ids.lock().await.insert(key)
+                        {
+                            break "duplicate server request id".into();
+                        }
+                        Inbound::Request {
+                            id: id.clone(),
+                            method: method.into(),
+                            params,
+                        }
+                    } else {
+                        if method == "$/cancel_request"
+                            && let Some(id) = params.get("requestId")
+                        {
+                            ids.lock().await.remove(&id.to_string());
+                        }
+                        Inbound::Notification {
+                            method: method.into(),
+                            params,
+                        }
+                    };
+                    if tx.send(event).await.is_err() {
+                        break "ACP receiver closed".into();
+                    }
+                } else {
+                    let Some(id) = msg.get("id").and_then(Value::as_u64) else {
+                        break "invalid response id".into();
+                    };
+                    let Some(waiter) = p.lock().await.remove(&id) else {
+                        break "unexpected response id".into();
+                    };
+                    let result = if let Some(e) = msg.get("error") {
+                        Err(format!("ACP error: {e}"))
+                    } else if let Some(v) = msg.get("result") {
+                        Ok(v.clone())
+                    } else {
+                        Err("missing ACP result".into())
+                    };
+                    if id != 1 {
+                        let (barrier_tx, barrier_rx) = oneshot::channel();
+                        if tx.send(Inbound::Barrier(barrier_tx)).await.is_err()
+                            || barrier_rx.await.is_err()
+                        {
+                            let _ = waiter.send(Err("ACP event receiver closed".into()));
+                            break "ACP event receiver closed".into();
+                        }
+                    }
+                    let _ = waiter.send(result);
+                }
+            };
+            for (_, waiter) in p.lock().await.drain() {
+                let _ = waiter.send(Err(reason.clone()));
+            }
+            let _ = tx.send(Inbound::Closed(reason)).await;
+        });
+        let mut process = Self {
+            capabilities: Value::Null,
+            official: config.official,
+            official_chat: config.official_chat,
+            pid,
+            stdin,
+            child: Mutex::new(child),
+            pending,
+            server_ids,
+            next: AtomicU64::new(1),
+            stopped: AtomicBool::new(false),
+        };
+        let capabilities = if (config.official_chat || config.pupu_chat) && config.engine == "codex"
+        {
+            json!({"session":{"notices":{}},"elicitation":{"form":{}}})
+        } else if config.official_chat || config.pupu_chat {
+            json!({"elicitation":{"form":{}}})
+        } else {
+            json!({})
+        };
+        let init = process.request("initialize", json!({"protocolVersion":1,"clientCapabilities":capabilities,"clientInfo":{"name":"openbox-offline","version":"0.1"}})).await;
+        match init {
+            Ok(v)
+                if v["protocolVersion"] == 1
+                    && v["agentInfo"]["version"]
+                        == if config.engine == "codex" {
+                            "2.12.1"
+                        } else {
+                            "0.113.0"
+                        }
+                    && v["agentInfo"]["name"]
+                        == if config.engine == "codex" {
+                            "@agentclientprotocol/codex-acp"
+                        } else {
+                            "@agentclientprotocol/claude-agent-acp"
+                        }
+                    && v["agentCapabilities"].is_object() =>
+            {
+                process.capabilities = v;
+                Ok((process, rx))
+            }
+            Ok(v) => {
+                let _ = process.shutdown().await;
+                Err(format!(
+                    "unexpected ACP initialize identity/capabilities: {v}"
+                ))
+            }
+            Err(e) => {
+                let _ = process.shutdown().await;
+                Err(e)
+            }
+        }
+    }
+    async fn send(&self, value: Value) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+        let limit = if value.get("method").and_then(Value::as_str) == Some("session/prompt") {
+            12 * 1024 * 1024
+        } else {
+            LIMIT
+        };
+        if bytes.len() >= limit {
+            return Err("ACP frame too large".into());
+        }
+        bytes.push(b'\n');
+        let mut stdin = self.stdin.lock().await;
+        stdin.write_all(&bytes).await.map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())
+    }
+    pub async fn request_metadata_model(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Value, String> {
+        if !self.official
+            || self.official_chat
+            || session_id.is_empty()
+            || config_id.is_empty()
+            || value.is_empty()
+            || session_id.len() > 256
+            || config_id.len() > 256
+            || value.len() > 256
+        {
+            return Err("invalid metadata model selection".into());
+        }
+        self.request_inner(
+            "session/set_config_option",
+            json!({"sessionId":session_id,"configId":config_id,"value":value}),
+            true,
+            None,
+        )
+        .await
+    }
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_inner(method, params, false, None).await
+    }
+    pub async fn request_prompt(
+        &self,
+        params: Value,
+        waiting: Arc<AtomicBool>,
+    ) -> Result<Value, String> {
+        self.request_inner("session/prompt", params, false, Some(waiting))
+            .await
+    }
+    pub async fn cancel_session(&self, session_id: &str) -> Result<(), String> {
+        self.send(
+            json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}}),
+        )
+        .await
+    }
+    async fn request_inner(
+        &self,
+        method: &str,
+        params: Value,
+        metadata_model: bool,
+        waiting: Option<Arc<AtomicBool>>,
+    ) -> Result<Value, String> {
+        if self.official
+            && !self.official_chat
+            && !official_method_allowed(method)
+            && !(metadata_model && method == "session/set_config_option")
+        {
+            return Err("method unavailable in metadata-only mode".into());
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        if id == u64::MAX {
+            return Err("request id exhausted".into());
+        }
+        let (tx, mut rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        if let Err(e) = self
+            .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await
+        {
+            self.pending.lock().await.remove(&id);
+            return Err(e);
+        }
+        let mut active = Duration::ZERO;
+        loop {
+            let start = tokio::time::Instant::now();
+            let paused = waiting.as_ref().is_some_and(|w| w.load(Ordering::Acquire));
+            match timeout(Duration::from_millis(200), &mut rx).await {
+                Ok(Ok(result)) => return result,
+                Ok(Err(_)) => return Err("ACP connection closed".into()),
+                Err(_) => {
+                    if !paused && !waiting.as_ref().is_some_and(|w| w.load(Ordering::Acquire)) {
+                        active += start.elapsed();
+                    }
+                    if active >= Duration::from_secs(120) {
+                        self.pending.lock().await.remove(&id);
+                        return Err("ACP request timed out; outcome unknown".into());
+                    }
+                }
+            }
+        }
+    }
+    pub async fn respond(&self, id: Value, result: Value) -> Result<(), String> {
+        if !self.server_ids.lock().await.remove(&id.to_string()) {
+            return Err("unknown or already answered server request".into());
+        }
+        self.send(json!({"jsonrpc":"2.0","id":id,"result":result}))
+            .await
+    }
+    pub async fn shutdown(&self) -> Result<(), String> {
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGTERM);
+        }
+        let mut child = self.child.lock().await;
+        if timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+            unsafe {
+                libc::kill(-(self.pid as i32), libc::SIGKILL);
+            }
+            child.wait().await.map_err(|e| e.to_string())?;
+        }
+        // A completed foreground process does not establish descendant cleanup.
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        }
+        for _ in 0..100 {
+            let result = unsafe { libc::kill(-(self.pid as i32), 0) };
+            if result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                self.stopped.store(true, Ordering::Release);
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err("owned process group cleanup unconfirmed".into())
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // Never leave a detached adapter or its owned descendants on drop.
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(test)]
+mod official_method_tests {
+    #[test]
+    fn official_methods_exclude_prompt_and_authentication() {
+        for method in [
+            "session/prompt",
+            "authenticate",
+            "session/load",
+            "session/set_config_option",
+        ] {
+            assert!(!super::official_method_allowed(method));
+        }
+        for method in [
+            "initialize",
+            "auth/status",
+            "session/options",
+            "session/new",
+        ] {
+            assert!(super::official_method_allowed(method));
+        }
+    }
+}
+
+#[cfg(test)]
+mod broker_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_is_scoped_to_pupu_claude_owned_broker() {
+        for (pupu, official_chat, engine, owned, expected) in [
+            (true, false, "claude", true, Some("380000")),
+            (false, true, "claude", true, Some("380000")),
+            (true, false, "claude", false, None),
+            (false, true, "claude", false, None),
+            (false, false, "claude", true, None),
+            (true, false, "codex", true, None),
+            (false, true, "codex", true, None),
+        ] {
+            let config = ProcessConfig {
+                engine: engine.into(),
+                assets: PathBuf::new(),
+                node: None,
+                private_root: PathBuf::new(),
+                model_port: 1,
+                official: false,
+                official_chat,
+                pupu_chat: pupu,
+                owned_broker: owned,
+            };
+            let mut command = Command::new("unused");
+            command.env_clear();
+            configure_owned_broker_timeout(
+                &mut command,
+                config.pupu_chat,
+                config.official_chat,
+                &config.engine,
+                config.owned_broker,
+            );
+            let value = command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "MCP_TOOL_TIMEOUT")
+                .and_then(|(_, value)| value)
+                .and_then(|value| value.to_str());
+            assert_eq!(
+                value, expected,
+                "pupu={pupu}, official_chat={official_chat}, engine={engine}, owned={owned}"
+            );
+        }
+    }
+}

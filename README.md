@@ -4,9 +4,9 @@ OpenBox 是封装 harness、MCP、Skills 与语言运行环境的 Box 平台，�
 
 **PuPu 面向多种 harness 提供桌面 UI；OpenBox 管理可配置、可调用、可监督的运行环境。** 原生 Rust harness 是一种选择，外部 harness 保留自己的运行循环，通过能力明确的 adapter 接入。Agent Builder 服务于这些 Agent/Box 的构建、验证与交付。
 
-**长期并行项目，不设整库重写截止日期。** 原生能力既可主动观察并响应，也可作为 Tool 被 Agent 调用，二者共享执行与结算核心。Box 的环境打包与实际隔离分别声明；容器/VM 等执行后端尚未选择，现有实验没有沙箱保证。
+**长期并行项目，不设整库重写截止日期。** 原生能力既可主动观察并响应，也可作为 Tool 被 Agent 调用，二者共享执行与结算核心。Box 的环境打包与实际隔离分别声明。`vfkit` 已用于本地 VM、只读设备和 Callable 实验，生产隔离与分发资格另行验收。
 
-新终端前端已选 **OpenTUI + React，独立 Bun 进程，Rust 后端**。接入设计已记录，代码尚未开始。仓库当前仍只有旧 **Ratatui scripted 实验台**；生产迁移、真实模型、监听、持久恢复与外部 harness 配对均未完成。
+新终端前端采用 **OpenTUI + React，独立 Bun 进程，Rust 后端**。C1 已有可运行的本地确定性切片，进度与验收范围见[工程计划](docs/engineering-milestones.md#c1opentui-与-rust-host-真正往返)。
 
 ## 先看这几份材料
 
@@ -24,7 +24,38 @@ OpenBox 是封装 harness、MCP、Skills 与语言运行环境的 Box 平台，�
 Python 参考版本固定为 `dev@d2aa98f54a9daa4862ba4cf529fe12406e380e34`。
 当前源码盘点为 340 个 Python 文件、151,223 行；这是范围测量，不是需要逐行翻译的清单。
 
-## 运行现有 Ratatui 实验台
+## 运行 C1 OpenTUI
+
+需要 Rust stable、Bun 1.3.14 和 Python 3。在仓库根目录运行以下命令。
+
+```sh
+cargo build -p openbox-host --locked
+(cd apps/openbox-tui && bun install --frozen-lockfile --ignore-scripts)
+python3 apps/openbox-tui/launcher.py
+```
+
+F2 提交草稿，F3/F4 批准或拒绝，F5 停止，F6 查询，F10 离开界面。离开后由 launcher 保留 Host，回车重新接入，`q` 显式结束 Host。若 Bun 安装在独立目录，可传 `--bun` 和实际路径。会话、工具回执和产物均来自 Rust 的本地确定性场景，模型请求数为零。
+
+## 验证 C2 离线引擎候选
+
+在 macOS arm64 上，用官方归档建立完整候选，再离线验证 Codex ACP、Claude ACP 与原生 Codex App Server。用 `--archives <归档目录>` 替换 `--download` 可以用已有归档，目标 `bundle` 目录须尚未存在。
+
+```sh
+cargo build --locked -p openbox-engine-probe
+candidate_dir=$(mktemp -d)
+python3 -B apps/openbox-engine-probe/stage_candidates.py "$candidate_dir/bundle" --download --include-node
+python3 -B apps/openbox-engine-probe/offline_gate.py \
+  --probe "$PWD/target/debug/openbox-engine-probe" \
+  --staged-root "$candidate_dir/bundle"
+```
+
+候选检查只发本地初始化消息。真实会话、认证、权限和模型工具闭环分别验收。验证范围与固定产物见[记录](docs/validation.md#2026-11-28-c2-固定适配器离线初始化)。
+
+隔离来宾会话准备可用 [engine_readiness.py](apps/openbox-box-probe/engine_readiness.py) 复跑。该命令读取固定的 vfkit、Alpine ISO 和本地候选文件，只发送 ACP 初始化与新建会话。被动工具和独立 MCP 实验的实际配对见 [C3 验收](docs/validation.md#2026-11-28-c3-本地虚拟机实验)。
+
+Host 以 `--offline-engine-sessions <绝对 vfkit 路径> <绝对 ISO 路径> <绝对候选目录>` 显式启用 Linux 来宾的引擎控制。实际 HTTP 验收入口为 [engine_control_offline.py](apps/openbox-host/tests/engine_control_offline.py)。候选文件布局由 [engine_readiness.py](apps/openbox-box-probe/engine_readiness.py) 声明。该路径只允许启动、查询和停止离线引擎。
+
+## 运行旧 Ratatui 实验台
 
 需要 Rust stable：
 
@@ -38,9 +69,7 @@ cargo test --workspace --locked
 `1` 选择 Agent 调用 Tool 的场景，`2` 选择运行阶段 Observer/Hook 场景；空格逐步推进，`y/n` 处理实验审批，`r` 重置，`q` 退出。
 两个场景都使用本地预设数据，没有模型请求、真实文件写入或外部监听。Tool 场景保留调用与返回的关联 ID；它只是演示流程，尚未实现真实 Tool 分派。测试和 TUI 共用同一个 Rust 场景驱动器；不需要先接 Protobuf。
 
-当前只安装 Ratatui、Crossterm 及其锁定的传递依赖。OpenTUI/Bun 前端尚未添加；上面的命令运行旧实验台。
-
-原生 harness 已选 **models.dev（目录）**、**rust-genai / `genai`（模型协议）** 和 **官方 rmcp（MCP）**；外部 harness 默认保留自己的 provider/工具协议。分工见 [ADR-0004](docs/decisions/0004-model-catalog-and-mcp.md)、[ADR-0003](docs/decisions/0003-rust-genai-model-access.md)。选型已确认，代码接入与兼容验收尚未开始。
+原生 harness 已选 **models.dev（目录）**、**rust-genai / `genai`（模型协议）** 和 **官方 rmcp（MCP）**；外部 harness 默认保留自己的 provider/工具协议。分工见 [ADR-0004](docs/decisions/0004-model-catalog-and-mcp.md)、[ADR-0003](docs/decisions/0003-rust-genai-model-access.md)。`rmcp` 已通过独立 stdio 实验，原生引擎接入按独立路线推进。
 
 ## 每个模块的完成定义
 

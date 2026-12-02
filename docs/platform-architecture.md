@@ -1,6 +1,6 @@
 # OpenBox 平台架构：客户端、Harness 与 Box 环境分开
 
-日期：2026-10-30（America/Vancouver）。**产品方向与 OpenTUI 选型已确认；本页接口与部署设计为 PROPOSED，接入 NOT_STARTED，验收 NOT_RUN。** 当前可运行内容仍是旧 Ratatui scripted lab。
+日期：2026-10-30（America/Vancouver）。2026-11-28 补记。**平台目标按本页推进，C1 进入实施。** 当前可运行的是 OpenTUI 与 Rust Host 的本地确定性切片及旧 Ratatui 实验台。已验证范围见[验证记录](validation.md)。
 
 ## 1. 项目要服务什么
 

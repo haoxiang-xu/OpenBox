@@ -175,10 +175,12 @@ AC-017（NOT_RUN）：目录 fixture 覆盖同模型多 host、缺失/未知字�
 intent hash、approval revision 与 cursor 分层。UI 无权直接执行效果/授予权限；日志与终端/协议分别走独立通道。
 多客户端读投影，修改操作验控制权限；断线/detach 不隐式 cancel，stop Host/Box 是独立命令。
 首版只承诺同 epoch/保留窗口内的内存查询；重启/过期明确 ResumeUnavailable，不承诺磁盘恢复。
+C1 的 A/B fixture 选择使用 epoch 与选择修订作准入。开会话时冻结引擎及修订。按旧 scope 查询、审批、取回执
+仍对应原引擎。会话各自保留内存事件与游标，不接受其他会话的 operation、approval 或 artifact IDs。
 
-AC-019（NOT_RUN）：T01–T08，经实际 Bun/OpenTUI 前端 + Rust 产物 + 本地传输，覆盖 headless 同义结果、
+AC-019（C1 本地确定性范围已验）：T01–T08，经实际 Bun/OpenTUI 前端 + Rust 产物 + 本地传输，覆盖 headless 同义结果、
 allow/deny、并发工具、重复/冲突 key、审批过期/越权、忙时取消、断线按原操作查询、epoch/gap、队列限额、
-终端注入与 PTY 清理。记录版本/摘要/OS，不用前端 mock 或截图替代后端效果证据。
+终端注入与 PTY 清理。细分证据见 [C1 验证记录](validation.md#2026-11-28-g1-独立验收)。记录版本/摘要/OS，不用前端 mock 或截图替代后端效果证据。
 
 ## BC-013：未来规范会话接口 ↔ 原生/外部 Harness adapter（DESIGN_PENDING）
 
@@ -187,7 +189,17 @@ MCP 与压缩；原生 genai/models.dev/rmcp 不自动注入外部。规范与�
 capability unavailable/Unknown 显式返回；没有可靠事件时不能从文本制造 receipt 或审批已拦截的保证。
 真实效果控制只能承诺已验证的 mediation/执行后端约束；需要而不支持的权限/审批能力必须拒绝。
 
-AC-020（NOT_RUN）：至少一个真实固定版本 ACP 或 Codex app-server producer/adapter/consumer 配对，
+C2 的确定性 Host 已分别投影单选 Question 与 Permission。`answer_question` 绑定 scope、operation、question、
+intent revision 和 choice；回答完成后仍需独立审批才可产生效果。同答返回首次回执且不发新事件，Stop 拒绝后续回答。
+回执、终态与事件仍以原会话为范围。参与者的产品 ACL、外部 harness 的提问映射及持久恢复按后续合同验收。
+
+离线引擎命令沿用 Host 的 loopback、独立 bearer 和 epoch 校验。可信启动方固定适配器、运行时及 VM 资产。
+调用方提交引擎和 request key，按同一 key 查询原尝试或请求停止。重放同一绑定只读取原记录，跨引擎重用 key 返回冲突。
+启动、会话准入、驻留状态和取消结算分别记录。结束的准备探针返回 `session_observed_closed`；只有实际连接仍在、
+且适配器进程经该隔离实例观察到时，才返回驻留会话。鉴权需求按 `auth_required` 返回。旧 epoch 拒绝恢复；未能确认清理或准入结果时保留未决。
+离线路径只允许 ACP `initialize` 和 `session/new`，以及 Host 自己的状态检查与关闭。模型、登录、工具执行和会话恢复有各自的准入条件。
+
+AC-020（Host 离线子集已验）：至少一个真实固定版本 ACP 或 Codex app-server producer/adapter/consumer 配对，
 验证握手、输入/流终态、并发工具链、审批 allow/deny/stale、取消与完成竞态、错误/usage 来源、
 断线查询/恢复能力边界；无该能力时明确 unavailable。自写协议 fixture 不算真实 harness 兼容。
 
@@ -208,12 +220,119 @@ requested/effective guarantees 分别保存；具体容器/VM 等后端未选型
 只允许已验证的资源、路径、网络、进程约束，需求无法满足则拒绝，禁止无声降级。应用层权限与 OS 隔离
 分别验证；外部 harness 能否拦截工具调用不能从“装进 Box”推断。Rust 内存安全不是此边界的证明。
 
-AC-022（NOT_RUN）：实际 backend/OS/arch/产物组合验证声明的文件/挂载、网络、进程树、资源与凭据限制，
+当前离线 Box 验收以固定 vfkit 和来宾资产为基线。准入逐个检查网络、凭据、宿主挂载、可写状态、输入只读及资源要求。
+来宾的运行数据按实例分开，合成输入可用同一只读块。隔离结论取自真实重叠运行的来宾观测、宿主摘要与进程回收，
+按实际验证的设备、进程和资源范围报告。驻留引擎只允许该实例的私有控制通道，诊断通道单独保留。
+
+AC-022（本地固定 VM 子集已验）：实际 backend/OS/arch/产物组合验证声明的文件/挂载、网络、进程树、资源与凭据限制，
 含失败启动、取消、强杀、超时和清理后残留。报告未覆盖机制；未经过这些验证不能启用相应隔离承诺。
 
-AC-023（NOT_RUN，BC-010/012/013）：同一长输出/慢 UI 情况下控制命令仍可达，snapshot/cursor 补齐不丢
+AC-023（C1 子集已验，BC-010/012/013）：同一长输出/慢 UI 情况下控制命令仍可达，snapshot/cursor 补齐不丢
 关键事实；超保留窗口/host 重启显式失败，Unknown 不盲重发；原始工具/evidence 与规范投影可对应，
 终端清洗/截断不改原文。外部不提供信息时 Unknown/unavailable，不伪造零 usage 或统一终态。
+
+## BC-016 引擎包发布与加载
+
+状态 `DESIGN_PENDING`。Producer 是 OpenBox 的候选构建和验证任务及独立发布签名流程。发布端将实际产物、
+验证报告和授权范围规范化为不可变的引擎组合及资格记录，再发布带签名的目标元数据与包。HTTPS 交付的
+元数据由严格 updater 校验，并在本地不可变缓存中安装。Host 消费已激活资格及确切 `bundleId`，以实际
+启动路径、可执行摘要与握手结果确认加载身份。详见[实施计划](engineering-milestones.md#引擎包自动验证灰度与回退)。
+
+准入 `VERSIONED`。记录 schema、engine/channel、OS/arch/ABI、Host 合同版本、ACP 协商能力、认证方式、
+权限 profile、可写状态读写版本、组件摘要与长度、来源和证据。未知必需字段、关键版本不支持、身份或摘要
+不匹配、签名过期/重放、资格不齐或摘要撤回时拒绝激活并给出原因。仅按协商保留可选扩展。一次操作持久
+绑定 `bundleId`、配置/权限修订及实际进程身份。发行资格与用户运行时授予的权限分别验证。
+
+- **AC-024（NOT_RUN）**：真实指定平台发布候选 → 严格 updater/实际 Host。验证有真实可执行组合的干净安装、
+  启动身份、握手、有效权限及失败清理。分别验证批准、拒绝、提问、MCP、取消和未决分支。确定性夹具与获授权
+  的代表性模型/工具闭环分别记录。覆盖错误 CLI 路径、缺资产或错误 digest、能力不符，以及把 API Key 证据
+  用于订阅时拒绝晋级。用户最终使用的实际 Host 与适配器/CLI 按精确配对留证。
+- **AC-025（NOT_RUN）**：真实签名索引和发行包 → 目标机器的严格 updater/实际 Host。验证正确分批启用、
+  下载/解包/指针提交失败或断电重启、并行安装、过期或跨通道元数据、旧元数据重放、撤回和密钥轮换。验证更高
+  元数据序号切回仍合格的旧包，活动会话及旧状态可读，新候选不覆盖用户目录、账号存储与 journal。验证无外部
+  效果的初始化才可有界回退，以及派发后失联只查原 operation 或保留 Unknown。
+
+## BC-017 Agent Builder 调用 Box
+
+状态 `DESIGN_PENDING`。Builder 产生已发布 Box 定义及逻辑凭据引用，Workflow 准入将可达依赖规范化为不可变
+执行快照，调用 adapter 经版本化 Host 命令/事件接口收发类型化数据。Host 负责 Box 可调用生命周期、原交互
+请求、权威状态和结果。Builder 与独立消费者校验投影。组件依据 [CP6](engineering-milestones.md#agent-builder-接入)
+复用 BC-012/013/014/015 及 SEQ-006/010–012 的能力和生命周期语义。
+
+准入 `VERSIONED`。调用绑定父 Workflow run、node、attempt、request ID、Box revision/digest、目标平台、
+实际 `bundleId` 与 Host 合同。输入输出使用已发布 schema。事件带游标和可查运行身份，产物带摘要及可读
+作用域。不同输入复用 request ID 明确冲突，未知必需 schema/能力、身份错配、撤回、权限缺失或输入不合法时
+拒绝执行。已支持扩展按版本协商。Query 与 Respond 检查调用方权限。`Question` 与 `Permission` 分别投影并
+绑定 actor、interaction、attempt、策略修订及到期信息。`ResumeUnavailable` 与 `Unknown` 按可观察事实返回，
+结果未确认时保留原操作与证据，暂停下游。
+
+- **AC-026（NOT_RUN）**：实际 PuPu Builder 产物 → 实际 Host/Box 组合；经同一公开接口验证预检、重复及冲突
+  request ID、两类交互与晚到/越权应答、审批拒绝、detach、Stop 和清理、事件断档、冷重连或准确拒绝恢复。
+  A/B 切换覆盖尚未走到的 Box 节点，重复查询可读原 attempt。撤回或权限缺失阻止恢复。失联且效果未决时
+  保存 Unknown，拒绝下游和重派。
+- **AC-027（NOT_RUN）**：Builder 导出 → 独立严格消费者和实际 Host，在 PuPu 关闭的干净目标环境验证同一
+  Box 修订、对应平台组合、逻辑凭据重绑、权限、结果和产物。导出物排除密钥、认证缓存、本机绝对路径及在途
+  运行身份。覆盖缺组合、错摘要、错版本/必需能力、无授权和有效旧修订回退。更新另发修订，回退验证既有状态
+  与产物未被覆盖。每个声明支持的引擎及平台分别留证。
+
+## BC-018 PuPu 聊天历史与 Unchain 持久层
+
+PuPu 是聊天记录的所有者。PuPu 聊天入口与 OpenBox 分别产生用户输入及运行事件，经 PuPu 侧的版本化编排写入 Unchain 的实际持久层。原始记录含聊天、引擎/原生会话绑定、运行和事件身份、顺序、消息内容、工具交互及已知终态。用户可见投影从已提交记录恢复。CLI 内部状态独立保存，模型摘要和上下文裁剪不会改写聊天原文。
+
+准入 `VERSIONED`。写入验 schema、聊天归属、已有绑定及事件身份，序号连续、同键同内容幂等，同键异内容冲突。外部未知事件按协商范围记录，无法投影的必要事件显式失败。未确认持久写入按同键查询或重试写入，不能重派原工具。记录横跨的 PuPu、Unchain、OpenBox 产物及实际加载 manifest 作为证据。
+
+- **AC-028（PARTIAL）**：实际 PuPu sidecar 导入选定 Unchain，保存并读取两轮完整历史、工具和审批记录。验证重复、身份错配、未知字段和写入冲突。冷重启后保持内容、顺序和绑定，独立核对可读记录与实际 manifest。开发验证已覆盖两轮与重启留存，完整原生绑定准入和正式产物验收待做。
+
+## BC-019 PuPu 宿主桥接与 OpenBox 聊天运行
+
+PuPu renderer 经 preload / main 调用 OpenBox，由 OpenBox 投影实际 CLI 事件。协议 `VERSIONED`，以 `chatId` 绑定 Host/引擎 bundle、原生会话和工作区状态，以 operation、interaction 和工具调用 ID 关联响应，必要能力或身份不匹配时拒绝。批准只结算当前等待项。重开 UI 从已确认历史读起，待决状态向原 Host 查询，冷恢复只用原生支持的会话能力，未知效果不重派。首个离线入口明确限定在隔离开发配置，错误关闭且无正式模型回退。
+
+- **AC-029（PARTIAL）**：实际 PuPu 与实际 OpenBox 对接，在原聊天 UI 验证审批、结果、拒绝、重开和第二轮续聊。用原生会话 ID 与 Host 回执证明续用，检查陈旧交互、错会话、协议不匹配及断线未决。限定桌面场景已通过，包含 AC-032 的冷恢复。完整错窗口和生产 Host 集成另验。
+- **AC-031（NOT_RUN）**：分别以第二个实际 CLI 和跨引擎切换验证历史完整、目标上下文范围和重新授权。按部署产物与提供商资格分别留证。
+
+## BC-020 外部 CLI、审批与 OpenBox 工具接口
+
+OpenBox 为已准入 CLI 会话配置明确工具集。CLI 发出闭合参数调用，Host 或受控工具服务校验调用身份、允许的工具与参数、运行和审批决定，再经实际 MCP 调用现有只读 Callable。结构化结果按原调用 ID 返回，记录授权和结果；无授权、待审批、错误版本、参数或工具不匹配不执行。仅支持经过验证的能力。首条离线验证由 Codex App Server dynamic tool 提出调用，由 OpenBox 做审批并调用 MCP；产品 ACP 能力另验。离线 fixture 只供应模型侧的确定性输入，使用无凭据环境和受限本地传输，工具执行及审批仍走实际边界。
+
+- **AC-030（PARTIAL）**：实际 CLI 及选定适配器从确定性本地输入触发真实 MCP，读回真实工具结果。允许前零调用、允许后一次、拒绝及迟到决定零调用。验证补偿查询不会重复调用，并核对模型流量目的地和实际产物。原生及固定 ACP 组合的离线交互在 AC-033 验证。完整生命周期与产品 Host 仍待验收。
+
+## BC-021 Host 冷恢复与原生会话绑定
+
+离线 Host 将 `chatId`、引擎、原生 session ID、工作区、operation 和工具回执保存到实验专用私有状态。准入 `VERSIONED`，状态写入经过独占锁、临时文件及原子替换。重启从旧绑定加载原生状态。原生 Codex 走 `thread/resume`，ACP 适配器在协商支持后走 `session/load`。恢复期间的历史重放只用于确认原生状态。PuPu 时间线来自 Unchain journal，按原事件键保留完整历史。
+
+重启重新生成 Transport 授权，确认已结算操作可回读，未结算操作记录 `Unknown`。旧审批不能跨启动结算。缺失或失效的原生状态明确失败，不能以新 session 替代。新运行使用新 attempt，审批绑定 session、run 与 tool call。原生模式以返回值和实际 CLI 记录核对，Codex 用只读及人工审批，Claude 使用 `default`。
+
+- **AC-032（离线 VERIFIED）**：实际 PuPu、sidecar、Host 和原生 CLI 全部退出，重开同一 chat 后确认旧记录一致、新 attempt 使用原 native ID。独立验证损坏 transcript、断在审批、旧授权及同运行不重复派发。
+- **AC-033（离线 VERIFIED）**：两套锁定 ACP 真实进程分别经 PuPu 允许 → 真 MCP 回执 → 全进程退出 → 恢复原会话 → 发起新审批并拒绝。核对运行身份、实际模式、单个真实回执与拒绝记录，并保留默认自动审批拒绝的区别证据。
+
+## BC-022 Rust Host 与真实 ACP 适配器
+
+PuPu 宿主桥经鉴权的 `/v1/offline/{start,poll,respond}` 连接正式 Rust Host。HTTP v1 准入 `CLOSED`，只接受声明字段、原聊天、运行和审批键。Rust Host 负责准入、持久绑定、ACP v1 stdio、监督进程、一次性审批及 MCP 回执的归属。ACP 边界 `VERSIONED`，核对实际启动资产及版本后协商能力。适配器更新映射为 Host 状态，用户决定只提交到该原始 ACP 请求与实际 `optionId`。未知必要能力、错误绑定、无会话恢复支持、未决操作均显式失败或 `Unknown`，不新建替代会话，不重做工具。模型端口只能指向本机的隔离 fixture。测试数据与 Rust Host 状态分开。
+
+- **AC-034（离线 VERIFIED）**：真实 Rust Host → 固定 Codex ACP/CLI → 真 MCP。从实际 PuPu 允许一次、核对回执、关闭全部运行进程、用同一 chat 续原语义会话、再拒绝。Sol 核对两轮的 `read-only` / `on-request` 和实际回执。
+- **AC-035（离线 VERIFIED）**：使用实际 Claude ACP/CLI 做同样的实际 PuPu 往返。Sol 核对两轮 `default` 模式、重启后的原生会话与真实回执。
+- **AC-036（离线 VERIFIED）**：实际 Rust route 负例包含非离线启动、错误授权、未知字段、重复/冲突运行、错聊天和旧审批。独立核对实际 Rust 二进制、ACP 产物与 Unchain wheel/manifest。未结算重启验证 `Unknown`、不接受旧审批及不自动派发。
+
+## BC-023 PuPu 本地安装候选与内置 OpenBox 运行时
+
+PuPu 本地打包器产出 macOS arm64 DMG。安装后的 Electron 主进程消费应用资源目录中 `CLOSED` 的离线验收清单，按固定相对路径读取 Rust Host、Node、两套 ACP 与 CLI 和只读工具试件。记录平台、清单版本、各资产 SHA-256 及 DMG 摘要。仅显式启用的离线候选可建立 Host 连接。缺清单、错版本、缺资产、摘要不同或端口无效时关闭入口。打包路径只接受包内进程及本机模型端口。主进程消费 Host 的回环 bootstrap，Sidecar 消费 frozen archive 内同一个 retained Unchain wheel 的内容。核对实际进程导出的 manifest、模块来处及 wheel 字节。MCP 使用同目录的四个工具模块和包内标准 MCP Python，文件缺失时报错。模型服务由独立的回环测试进程供应，ACP、工具、审批、历史和原生会话恢复走实际程序。
+
+- **AC-037（本地安装版 VERIFIED）**：从只读挂载的 DMG 复制应用到空目录，卸载镜像后以干净 profile 和环境启动。核对实际加载的 Host、ACP、CLI、MCP 与 frozen sidecar 的路径、摘要和 manifest。安装候选以默认配置或非法模型端口启动时，离线入口关闭。另从已安装 ASAR 提取同一准入模块，验证错误资产和清单的拒绝行为。
+- **AC-038（本地安装版 VERIFIED）**：安装版 Codex 从聊天内批准一次并产生真实 SHA-256 回执。退出 PuPu、sidecar、Host、ACP 与 CLI。重开原聊天，完整恢复首轮记录，第二轮沿原生会话新增审批并拒绝，核对无新工具回执。
+- **AC-039（本地安装版 VERIFIED）**：在单独干净 profile 对安装版 Claude 做同样的往返。两套安装版测试分别核对新旧 PID、运行和审批标识、Unchain 事件摘要及仅回环模型流量。
+
+## BC-024 PuPu CLI Provider
+
+**计划状态 `PARTIAL_VERIFIED`。** 本机打包验收版已接入固定引擎下载、独立缓存和普通聊天。完整产品能力仍按以下合同验收。OpenBox Host 从固定引擎包和实际 ACP 会话生成版本化能力描述。Electron main 向 renderer 投影内置 Provider、引擎 ID、账号与安装状态、已验证的模型和模式 ID 及动作能力。PuPu 的设置、模型下拉、状态和报错统一使用「Claude Code CLI」和「Codex」。OpenBox 是内部运行时，产品界面以用户所选引擎为准。能力读取得到显式未就绪状态时，设置和模型下拉可显示原因。Renderer 选择经 preload/main 提交封闭的聊天执行描述，字段包括执行类型、Provider ID、引擎 ID 和可选模型或模式 ID。Host 解析服务端受信的逻辑账号、引擎包摘要、工作区与权限修订。Renderer 提交的任意可执行路径、模型端点、凭据或自报能力均拒绝。生产连接和离线试件分别准入。
+
+聊天执行类型及绑定由 PuPu 持久保存。首次派发前提交用户原文并冻结 `chatId`、引擎、逻辑账号、固定引擎包和工作区。Host 以 operation ID 接纳运行，分配原生 session 后写入同一绑定。严格核对端到端协议版本、发送窗口、chat、session、operation、interaction、工具调用及权限修订。未知必要能力、失效账号、引擎包不可用或无权限在派发前拒绝，原历史仍可读。无法确认结果的操作保留 `Unknown`，查询原 operation。模型或工具的未知效果禁止重发，也禁止回退到其他引擎或计费方式。Question 和 Permission 使用不同响应合同。审批分别记录提交、Host 接纳及工具效果，Stop 关闭后续派发并按实际可观察状态结算。
+
+- **AC-040（本机普通聊天已部分验证）**：实际 PuPu 普通聊天的设置、模型下拉、选择持久化及双 ACP 离线派发。界面两项及其状态、错误文案使用「Claude Code CLI」和「Codex」。验证同窗口的常规模型聊天、错误/陈旧模型 ID、错窗口、错聊天、未就绪引擎、首轮和同聊天第二轮、两次连续交互、拒绝和停止。关闭 Provider 或一个引擎后，已保存聊天可读。
+  在 Models 分别从空缓存点击下载，验证安装中、失败重试、成功状态及关闭重开。精确安装包应落在 PuPu 私有目录，终端 CLI 与其配置独立。此入口只执行包安装，不创建原生会话、不登录、不派发模型。
+- **AC-041（正式候选 NOT_RUN）**：实际发布候选装到干净目标，无开发工具，检查正常启动、冻结 sidecar 导入及同一 retained Unchain wheel/实际 manifest、Rust Host、引擎包摘要、真实隔离和工具路径。签名、深层校验与所需公证证据单独记录。[CP2.5b QA 记录](validation.md#2026-11-29-cp25b-同一-qa-dmg-的干净-macos-复测)包含干净 macOS 安装消费、真实 ACP、按需下载和离线工具的证据。
+- **AC-042（双原生会话冷续聊已验证）**：分别复验两套引擎的完整退出/冷恢复、取消和断开、旧审批和未知效果。实际原生状态中核对同一 session、工具回执次数、已提交历史和运行终态。
+- **AC-043（NOT_RUN）**：获授权后，对每个要开放的认证范围和组合验证账号连接、通过用户选定方式计费、小额模型与真实工具往返、认证失效及回退。参照 BC-016。资格未通过的引擎保持关闭。
+- **AC-044（NOT_RUN）**：后续验证同一 PuPu 聊天的显式跨引擎转接。核对目标收到的上下文、历史保持、旧权限不继承以及失败可恢复。
 
 ## 状态序列
 
@@ -244,11 +363,95 @@ AC-023（NOT_RUN，BC-010/012/013）：同一长输出/慢 UI 情况下控制命
 - **SEQ-010 / 将来 / AC-019、023：** 协商/授权 → 开 session → 按 key 接纳 operation → snapshot/cursor +
   增量投影 → 操作指定审批或 cancel → receipt/typed outcome；断线后同 epoch 查询原操作并补状态，
   不因响应丢失重做。epoch/保留失效明确 ResumeUnavailable，外部效果未决保持 Unknown。
+  C1 已验证选择 A → 会话 A 等审批 → 按当前 revision 选择 B → 新会话用 B → 原会话完成 A。
+  A/B 事件游标和证据各自保留，过期选择和跨会话审批遭拒绝。
 - **SEQ-011 / 将来 / AC-020：** 固定 harness/adapter/协议 → 协商有效能力 → 规范输入映射原生身份 →
   原生事件/交互 → adapter 验证并关联投影 → 原生完成/错误/未决结果；无工具审批/恢复能力不伪装支持。
 - **SEQ-012 / 将来 / AC-021、022：** 固定 BoxTemplate → 校验产物/环境/权限 → 核 requested/effective 隔离 →
   装配实例并按范围注入凭据 → 启动/握手 → Ready → 操作 → 显式 stop/监督清理 → 结算或标记未决 →
   按保留策略移交证据；缺必要保证即拒绝，不偷偷 host-process 降级。
+- **SEQ-013 / BC-016 / AC-024、025（NOT_RUN）**：以 `engine + platform + channel + 资格范围` 选择组合，
+  以 `bundleId` 标识不可变实际产物。上游发布 → 候选 → 精确验证 → 签名灰度 → 稳定选择指针 → 新 session
+  冻结组合。缓存、可信元数据、选择指针和会话绑定有各自持久记录。并发或重复下载安装不改变旧选择，失败和
+  重启从最后已验证指针恢复。回退用更高元数据序号重新选择仍合格组合，已有运行查原身份。撤回阻止新启动或
+  恢复。派发后未知结果按 SEQ-002 对账。
+- **SEQ-014 / BC-017 / AC-026、027（NOT_RUN）**：以父 run/node/attempt/request ID 与 Box revision 标识。
+  根运行接纳并持久保存依赖快照 → Invoke 关联 child → typed interaction 等待或继续 → Stop/对账或结算结果。
+  journal 记录 request、绑定、interaction、游标、决定与回执。断线重连查询原操作，冷重启仅按已验恢复能力
+  继续且复验当前授权。重复/晚到应答不重复派发。新修订或显式回退只在新准入选择，当次未决效果保留原证据。
+- **SEQ-015 / BC-018、019 / AC-028、029、031（PARTIAL）**：创建 PuPu chat 并保存用户原文 → 固定新原生绑定 → 关联并逐步提交运行事件 → 读取原始时间线 → 关闭并重开 PuPu，查原操作及原生会话 → 同引擎在原绑定上发送新输入。重复写入只查回同一事件，未决操作保留状态。切换引擎将选定交接内容送入新绑定。
+- **SEQ-016 / BC-019、020 / AC-029、030（PARTIAL）**：固定会话工具集 → 实际 CLI 提出工具调用 → 展示与调用关联的审批 → 允许一次或拒绝 → 唯一工具回执或明确拒绝 → 历史提交及展示。过期、重复或错身份的决定不得新增派发。断线与重启以已提交结果查回，未决执行不自动重做。
+- **SEQ-017 / BC-021 / AC-032、033（离线 VERIFIED）**：持久保存已完成操作与原生绑定 → 所有运行进程退出 → 同一状态目录启动新 Host、adapter 与 CLI → 校验绑定和原生状态，加载会话并重新协商模式 → 新 attempt 在同一原生 ID 续聊。重启前未结算的操作进入 `Unknown`，已完成记录保持精确一致。
+- **SEQ-018 / BC-022 / AC-034–036（离线 VERIFIED）**：PuPu 持久保存原文 → Rust Host 接纳 run 并绑定实际 ACP session → 记录关联 tool call 与一次性审批 → 派发后只认对应回执 → Rust 和 Unchain 各自保存实际事实 → 冷启动校验原状态，ACP `session/load` 后新 run。相同 run 只回读，冲突拒绝。新进程的 token 与旧审批隔离，未决留账。
+- **SEQ-019 / BC-023 / AC-037–039（本地安装版 VERIFIED）**：固定 DMG 摘要 → 安装到空目录 → 新 profile 启动 → 同一 `chatId` 的首个 attempt 待审批、批准、提交单份回执及历史 → 所有运行进程退出 → 使用同一安装与 profile 恢复 journal、Host 和 native session → 新 attempt 待审批并拒绝。核对旧事件无改写、没有重复效果。缺资产或身份不符时保留原状态并停止，清洁重试使用新 profile。
+- **SEQ-020 / BC-024 / AC-040–044（本机离线切片已部分验证）**：设置获取能力 → 选择引擎 → 保存聊天执行类型、冻结初始绑定及首条输入 → Host 接纳 operation 并补齐原生会话 ID → Unchain 追加用户可见事实 → 结束或 Stop → 冷恢复原会话、新 operation 续聊。提交故障通过原键查询。重复键核对输入，冲突明确拒绝。连接失效或回退保持已有历史和绑定。后续显式转接以原聊天身份及新绑定修订创建不同原生会话，失败时保持原有效绑定。
+  Models 的下载入口复用同一受限安装 IPC。以引擎和 PuPu 资料目录为键，从未安装 → 下载并校验 → 原子发布 → 已安装。失败后可重试，同引擎重复下载归并，重开以实际校验结果显示状态。此序列在聊天派发前独立完成。
 
 M0 的磁盘重启/远程部署为 N/A（实验状态按定义只在内存）；未来生产恢复、跨语言桥接、
 原生 provider、PuPu 正常/graph/subagent 与打包产物测试全部是 NOT_RUN，不属于 N/A。
+
+### 本地官方 CLI 预览（历史阶段）
+
+本阶段的终端聊天入口已由 BC-026 的 PuPu 普通聊天入口接替。原生流程仍负责用户主动登录。
+
+- **BC-025**：本地预览由明确的启动参数和独立 PuPu 资料目录启用。Models 的下载和卸载复用受限 IPC。登录与打开 CLI 仅从固定引擎缓存启动原生程序，凭据由官方 CLI 写入私有环境，PuPu 不接收凭据。`--official-acp` 校验固定产物后只允许初始化、认证状态和已认证后的模型元数据读取。Codex 使用 `session/options`，Claude 的元数据会话禁用工具和 MCP。反向请求取消。输出的封闭字段为 `auth`、`model_options`、`current_model`、`metadata_status`。
+- **SEQ-021**：校验本机缓存 → 用户主动打开原生登录并完成 → 重新查询认证和实际模型选项 → 用户选择原生模型并打开 CLI。未登录或无法获取目录时不编造模型选项。终端持有缓存租约；关闭后可卸载对应版本，保留其他引擎、认证状态和聊天。普通聊天的离线链路与该启动方式分开。
+- **AC-045**：本地预览验实际产物、两个登录入口、独立目录、未登录模型目录门控及单引擎卸载。已登录的模型读回、官方服务首轮须由用户亲自验收。PuPu 聊天内的官方模型派发和工具权限另验。
+
+### 正式 CLI 的普通聊天预览
+
+- **BC-026**：PuPu 聊天选择已安装且已认证的引擎与实际模型选项。受限 IPC 将聊天、操作键、文本和可选模型 ID 交给官方 ACP Host。Host 使用与原生登录相同的私有凭据环境，独立保存会话与运行状态，通过 ACP 回读已接受模型。第一版限定文本交互，CLI 权限和工作区配置独立于离线试件；能力不足在派发前拒绝。原文和已结算的回复仍由 Unchain 保存。没有显式选型时沿用原生会话当前模型，新会话采用其原生默认模型。
+- **SEQ-022**：选引擎 → 读取真实认证与模型选项 → 用户选择模型并发送 → 验模型与有效权限 → 关联原生会话并只派发一次 → 记录返回文本或未决状态。未认证及陈旧模型在发送前拒绝。相同操作键验证聊天、文本、模型一致；失联保留原操作，重启从该引擎的私有会话恢复。
+- **AC-046**：测试正式入口与离线入口隔离、未登录不派发、模型回读与错误、取消反向请求、操作键、重启和实际包来源。自动化用确定性 ACP 替身验证 dispatch，实际固定二进制在新资料目录验证登录前门控。用户亲自在 PuPu 内登录并发送两套官方服务的首条消息后，记录真实往返结果。
+
+### 普通聊天的工具与 Skill
+
+- **BC-027 工具执行端批准**：先在显式启动的离线 Host 中验证一个固定版本的 SHA-256 Callable。MCP 使用独立 loopback 入口与当前会话范围的秘密，Host 控制接口保留自己的鉴权。模型只提供封闭的参数对象 `{input_base64}`。Host 校验 Base64、尺寸和静态工具 ID，并生成调用与批准身份。待决记录绑定参数、会话、运行及本次 Host 生命周期。调用者不能提供绝对路径、外部 URL、批准或回执。已批准的调用只从 Host 执行端返回有绑定的真实结果。离线实现的会话与授权不跨 Host 重启有效。恢复、外部副作用和持久结果依照实际能力另验。
+- **SEQ-023 / BC-027**：Host 发放限定会话的访问能力 → MCP 初始化和发现 → 验参数并登记 pending → 有权限的调用者提交匹配的一次性决定 → Host 消费批准后计算并保留可信结果，或拒绝并无效果。对陌生会话、取消、过期、重复以及掉线后迟到批准的处理以验收记录为准。挂接 PuPu 时，审批、决定和回执沿用其独立 Unchain journal。新会话使用新能力，旧操作不得自动重放。
+- **AC-047 工具执行端和聊天集成**：第一步以真实离线 Host 的 MCP 入口验证初始化、发现、严格参数、独立凭据、等待批准、拒绝零执行、允许一次、重复、超时和清理。第二步用对应锁定的 Codex/Claude CLI、ACP 和 PuPu 对上同一批准 ID；验两轮、同一轮的后续调用、重开、回执与包身份。既往 ACP stdio 试件与新 Host MCP 路线分别留证。正式已登录服务的两套往返由用户另验。
+- **BC-028 只读 Skill**：PuPu 的发行切片先从 Unchain 的已安装纯指令 Skill pack 按 `{source,source_id,name}` 解析一个用户明确启用的 Skill。将 inventory revision、精确身份、正文 revision 和摘要冻结到当前 operation，严格核对可调用性及大小；读取入口不接受路径、任意正文或脚本。向 ACP 投影时明确正文来源，保持用户原始消息与 Skill 版本记录可区分。Skill 所声明的工具只是能力需求，交给工具授权重新核对。工作区目录、用户目录、toolkit 内嵌脚本和任意文件访问各自需要验收。
+- **SEQ-024 / AC-048 / BC-028**：选择已装版本 → Unchain 重验并读取确切正文 → 对该 operation 固定摘要 → 提供给真实 ACP 会话 → 记录所用版本。旧版本、不可调用、错误来源、路径绕过和未经批准的工具尝试均作为负例。两套 CLI 对同一受测版本的使用用确定性的本地模型试件验证。重开对账通过已有版本引用，缺内容或身份失效时显式阻止新派发。Builder 延后复用固定能力和交互合同。
+
+- **BC-029 / SEQ-025 / AC-049 聊天工具验收**：打包 PuPu 在独立离线资料目录通过现有 preload 读取 Host 管理的唯一工具选项。第一个 operation 以可选的 `tool_id: "sha256_bytes"` 将该选项冻结到 PuPu 聊天和原生 ACP session；省略关闭能力，后续变更须新建聊天。Host 仅给已选会话注入限定的回环 MCP，按每个 operation 生成独立批准身份。PuPu 使用原确认组件回复 Allow 或 Deny。Host 执行端将真实回执与批准关联，Unchain 先写入已观察到的原文、审批和结果，聊天按这些事件展示。离线和官方启用条件互斥，权限不匹配在派发前拒绝，旧交互及回执不能替代当前决定。同一会话中两套固定 CLI 各验首次与后续消息、允许和拒绝、精确回执、切换工具被拒绝，并按实际包记录 UI、Host、回环模型和 sidecar 来源。另验新聊天不选工具时的无工具路径以及关闭状态。跨进程重启可回读已写入事实，未结算状态不得自动重跑。
+
+- **BC-030 / SEQ-026 / AC-050 普通聊天的只读 Skill**：离线资料目录显式启用后，普通聊天可选一个 Unchain 已安装并允许用户调用的纯指令 Skill。渲染端只提交身份、目录版本和正文版本。主进程在派发前向已认证的 Unchain sidecar 读取同一快照并校验 SHA-256，Rust Host 复核后将正文作为独立 ACP 文本块传给所选 CLI。用户原文单独存入 Unchain，随消息记录 Skill 身份和版本。缺失、陈旧、权限不符或超出约定大小的 Skill 在派发前失败。选 Skill 不启用任何工具，工具仍按当前聊天的独立策略和批准执行。验收用同一签名包的 PuPu、实际 sidecar 消费者、固定 CLI 和回环试件，检查选取、清除、两套 CLI 对正文的区分、版本和工具权限边界，并记录独立测试覆盖的错误路径。
+
+- **BC-031 官方聊天的工具与只读 Skill**：签名 PuPu 测试包的专用 `official-profile` 以显式启动参数启用能力。普通聊天沿用既有 IPC，经主进程向固定 Rust Host 发送聊天、运行、原文、可选原生模型 ID、固定工具 ID `sha256_bytes` 和经 Unchain 重读验证的可选 Skill 快照。渲染端只能发送 Skill 身份、目录与正文版本。Host 控制请求、工具参数、批准和回执保持 CLOSED；未知工具或字段、错位或迟到的批准拒绝。只读 Skill 单独作为当前 ACP prompt 的上下文，用户确认的发送操作会将其交给该 CLI 和官方服务。Unchain 历史记录原文、Skill 版本、批准和回执。独立 Host MCP 只暴露无副作用的 SHA-256，且任何执行都需要当前运行的一次性批准。旧的官方文本入口和离线验收启用条件保持独立。
+- **SEQ-027 / BC-031**：验证包、独立资料和固定引擎 → 用户签入 → CLI 认证和模型回读 → 绑定聊天工具范围和原生会话 → 核对本轮 Skill → 派发 → 记录原生工具申请和 Host 批准 → 允许一次返回同一调用的回执，或拒绝无执行 → 写入 Unchain。当前官方预览的工具聊天只允许一次运行，避免在原生适配器未证明能逐轮重绑 MCP 时复用旧租约。需要另一次工具测试时新建聊天。未结算运行重启后保留原身份对账，禁止自动重发。未明确启用工具的聊天不注入 Host MCP，文本和只读 Skill 可沿已有原生会话继续。
+- **AC-051 / BC-031**：对实际包验证 Unchain 消费者、固定 CLI/ACP、隔离档案和启动分支。先不登录，以真实固定 CLI 和回环试件验证工具发现、允许与拒绝、官方未登录门禁、关闭后的租约与旧响应、坏工具 ID、陈旧 Skill、无 Skill 和无工具对照、重复运行键、工具聊天第二条被拒及恢复未结算记录。已登录两套引擎的模型调度、真实工具提议、无工具聊天冷恢复及 Skill 语义由用户在 PuPu 测试档案中亲自验证。普通聊天以外的交付入口不调用此 API。
+
+- **BC-032 / SEQ-028 / AC-052 CLI 设置与既有选择器**：账号登录、状态和刷新归入现有 Model Providers。模型菜单左侧按 Codex 和 Claude Code CLI 独立分组，右侧为对应已认证 CLI 返回的模型目录。仅界面使用 `openbox-model:<engine>:<encoded-model-id>`；聊天保存既有引擎身份，本轮原生模型仍通过 `model_id` 传给 Host。Provider 的显式变更经现有 catalog refresh 通知驱动更新，并按引擎和请求次序拒绝迟到结果。模型目录失效时阻止旧模型派发。只读 Skill 作为现有工具菜单的普通选项，界面值由选择器内部与工具 ID 分流；Skill 不能授予 SHA-256 权限。输入框上方不增加 CLI 控件。未完成的旧历史读取不能覆盖已切换到普通 API 的聊天，旧发送不能清空其他聊天的草稿。以针对性回归和同一包的实际 Model Providers、模型分栏和工具菜单验证；官方登录与消息由用户执行。
+
+- **BC-033 / SEQ-029 / AC-053 PuPu 实际工具桥（QA 预览）**：沿用模型、工具、工作区选择器及聊天内审批/结果卡。renderer 只能发送 `tool_choice:{toolkit_ids,workspace_ids}`；Main 从 settings 解析并验证工作区，使用 sidecar 私有认证向 `/api/openbox/tools/v1/prepare` 请求封闭的 `{chat_id,operation_id,toolkit_ids,workspace_roots}`，获得 `{binding_id,descriptor_digest,tools,unsupported}`。Main 冻结 `openbox.tools.binding.v1` 后交给 Rust Host；CLI 的 `pupu_tools` MCP 仅持本次 chat/run 的独立 bearer，不能获得 sidecar 的控制权。当前只准入实际 Core `read/write/edit/glob/grep`；shell、LSP、web fetch、问题、Vault、MCP 和其他 toolkit 均显式不支持，不启动外部 MCP。工作区路径守卫不等同 C3 OS 隔离。
+  Host 私有 claim/update/decision 通道不向 renderer 暴露。每次调用冻结 call/claim 身份，sidecar 通过实际导入的 `ToolExecutionHarness` 执行；真实确认或 code-diff 经 Host 投影到既有卡片，决定绑定原调用和 interaction。Main 提交封闭的 `openbox.tool.receipt.v1` 十二字段回执（schema、chat_id、operation_id、call_id、binding_id、descriptor_digest、toolkit_id、tool_name、arguments_sha256、result_sha256、status、result），实际 wire 大小受限。拒绝返回真实拒绝结果，自动允许的读取不伪造用户批准。每个已结束调用进入 `tool_history` 并由 Unchain 持久保存；`approval_history` 仅记录真实交互。
+  SEQ-029：同一引擎/run 同步保留启动身份 → 异步 prepare → Host start → read → write 审批 → 允许或拒绝 → 回执及历史。相同输入并发重提共用一个准备与启动 promise，冲突拒绝；已完成启动进入有界 replay 缓存，缓存外旧键仍受 Host durable identity 拒绝新绑定。一次运行支持多个顺序工具调用，当前每个官方工具聊天仍只允许一个 operation，第二次需新建聊天。断线先同步 fence 调用与审批；关闭拒绝尚未消费的批准，已可能派发的效果记 Unknown，不自动重试。冷重启后已完成历史可回读；内存工具 binding 不恢复、未决不重做。普通 API provider、graph/subagent 的工具执行不走本次 QA 桥（N/A），无工具/只读 Skill 的原生续聊保留已有路径。
+  AC-053：精确 Main→Rust→实际 pinned ACP/CLI→本地模型→实际 frozen sidecar/retained wheel，分别验证两引擎的 read→write allow/deny、两份独立 receipt、文件效果与重复/错身份/旧审批拒绝；真实模型请求与登录由用户亲自完成。包验收需核 app/Host/sidecar/wheel 摘要、同一 sidecar 的实际 ToolExecutionHarness/module origins 和 manifest，再在既有 PuPu UI 复测。初始状态 NOT_RUN，结果记录在 validation 与 PuPu 的 `docs/implementation/openbox-tool-bridge-plan.md`；未测项不能继承上游 PASS。
+
+- **BC-034 / SEQ-030 / AC-054 CLI 原生 reasoning effort**：普通聊天复用现有 effort 控件。metadata inspect 接受引擎与可选原生模型 ID，读取真实 ACP `thought_level/select`，不固定 option ID 或档位。封闭响应在既有 auth/model_options/current_model/metadata_status 外增加 `inspected_model:string|null` 和 `reasoning_option:null|{id,current_value,options:[{value,name}]}`。指定模型时先在无工具、无 prompt 的元数据会话切换并回读；只有实际匹配的模型才能提供该模型的 effort，不以默认模型目录外推。renderer 过期响应按引擎/模型/request revision 拒绝，不清空已有模型目录。
+  普通 start 可选 `reasoning_effort` 原生值。Host 在实际运行会话先设置/回读模型，再读取当时的 effort option、核对其成员、设置并核对回读值，全部成立后才可 prompt；不支持、无效、陈旧或未回读一致时拒绝 `OPENBOX_EFFORT_UNAVAILABLE`，不能静默换档或发模型请求。start/replay 的 `effective_reasoning_effort:string|null` 是已核事实，未指定为 null，不推断原生默认值。requested effort 属于 durable operation intent，重复键不得改变，Unchain 的 user.message/host.started 记录请求及有效值。原生 CLI 与 API provider 的 UI 偏好分开，不改写其他 provider 的已有选择。
+  SEQ-030：选模型 → 当前模型元数据回读 → 选原生档位 → 冻结模型/effort/run → set model → read/set/read effort → prompt → journal/effective 回读；换模型立即使旧元数据和未决请求过期。相同 run 重提只回读，冲突拒绝；冷恢复保留已记录值，下一次运行重新验证，不能假设旧档位仍受支持。工具聊天一 operation 的 QA 限制沿 SEQ-029。无 effort 的旧历史/旧请求继续可读，不能自动声称已选择某档。
+  AC-054：两个 pinned CLI 的本地真实 ACP metadata/set_config_option、有效和无效值、缺 option、切模型后目录变化、服务端回读不一致、重复/冲突键、同会话下一运行与冷恢复；loopback 模型 wire 观察所选 effort，仅 fixture，不调用厂商模型。再对同一安装包的既有 effort 控件做 CUA 选档/切模型/恢复验证，实际付费消息由用户发。初始 NOT_RUN；实施和证据在 PuPu 工具桥 plan 与 validation 中追加，不继承通用 API effort 测试的 PASS。
+
+
+### BC-036 / SEQ-032 / AC-056 — CLI multi-turn tools
+
+PuPu hook→Main executor→Rust Host→pinned ACP/CLI→per-turn MCP broker→unchanged frozen Unchain tool harness. Existing start/tool_binding/claim/decision/result shapes remain closed. New `pupu_tools_multiturn` capability explicitly gates lifting the frontend one-turn restriction; it must match the actual selected packaged Host. The first turn freezes toolkit IDs, authorized canonical roots and descriptor revision/tool list for the chat. Each following turn uses fresh run/binding/claim/call/interaction identity, keeps the native SID and revalidates mode/model/effort. Only owned processes may be closed. Other chats must not be interrupted or silently serialized by engine.
+
+Direct adapter evidence (Sol, isolated pinned CLIs plus local model): Claude same-process session/load adopted a new URL/token; Codex returned success but used the old URL/token (old2/new0). Thus fixed session bearer or same-process successful load alone does not qualify turn fencing. Fresh adapter/CLI process + load original SID + reapply actual model used new endpoint only (old1/new1) while retaining real prompt history for both engines. Implementation uses per-chat/per-tool-turn owned ACP process, immutable run-scoped event reader, new broker endpoint/token, previous endpoint fence and confirmed owned-group cleanup before publishing terminal or admitting the next turn. The shared legacy text process stays intact. No string parsing of model output or blanket permission grants.
+
+SEQ-032: prepare scope→first native session→native tool proposal→authoritative Unchain approval/result→fence broker→stop owned process/confirm cleanup→terminal→close sidecar binding→next new run loads same SID with new MCP lease→append new history. Duplicate same-run exact input replays; conflicting intent, busy same chat, changed tools/roots/descriptors, late/wrong approval, endpoint token from previous turn are rejected. Unknown/uncertain dispatch or cleanup never retries an effect and blocks unsafe continuation. New effort/model preflight errors before prompt must permit corrected new attempt without dropping prior SID/history. Non-tool followup on a tool-bound chat still uses its frozen tool scope so hidden old grants cannot survive.
+
+Acceptance AC-056: exact final Host/Main/frozen sidecar/CLI/helper pair; two engines each 3 real native turns allow→deny→allow with independent receipts, original SID, provider-visible earlier user/tool history, current model/effort and actual sandbox file effects. Negative tests: stale approval to later run, duplicate/conflicting start, concurrent busy same chat, two chats on same engine (including reused native IDs/arguments), wrong binding, ack loss→Unknown and no duplicate effect, preflight refusal→corrected same-chat attempt, and old endpoint/token unusable after turn. Frontend: 3 turns append cards once, pending second-turn reload polls rather than resends, errors clear appropriately, tags/effort/API providers unchanged. Actual UI against isolated offline provider only, then original authenticated instance prepared without sending a model prompt. Cross-Host restart recovery is not asserted by item1; retain completed history, mark in-flight Unknown, and either independently prove safe resume or return an explicit supported-state refusal. Existing preview has no live cancel API: teardown/fencing evidence must not be described as cancel support.
+
+All final combination, installed GUI and cleanup checks remain PENDING until actually run. Original red baseline: first real Codex6.2 high+Core turn completes, second rejects OPENBOX_TOOL_SELECTION_UNAVAILABLE before provider dispatch, `.local/multi-turn-qa/baseline-codex.log`.
+
+
+BC-036 / SEQ-032 / AC-056 checkpoint result (2026-11-30): PuPu ordinary-chat multi-turn tools VERIFIED with exact Host dac23 + frozen sidecar9345 + V2 ASAR76997d2. Both real pinned ACP/CLIs used loopback model fixtures for three same-SID turns approve→deny→approve, unique turn bindings and receipts, physical write/no-write effects, full Unchain persisted event hashes and GUI cards/history. Sol independently reconciled 54 events. The same code pair was prepared in the existing authenticated PuPu instance with fresh consuming-process provenance and no agent vendor request/login; prior native state hashes unchanged. See `/Users/red/Desktop/GITRepo/PuPu-openbox-tags/docs/implementation/openbox-cli-multiturn-plan.md` and retained `.local/multi-turn-qa/` evidence. This result does not qualify vendor service behavior, live cancel, or cold Host restart continuation; those scopes remain outside item1.
+
+### BC-037 / SEQ-033 / AC-057 — scoped ACP tool-run cancellation
+
+Authenticated `POST /v1/offline/cancel` accepts only `{chat_id,run_id}`. Capability `pupu_tools_cancel:1` applies only to tool-binding runs with an owned ACP process, not legacy shared-process chats. The CLOSED response is `{schema:"openbox.offline.cancel.v1",status,cleanup,effects}`. `cancelled` means the owned process group was confirmed stopped; `unknown` means cleanup could not be confirmed, `already_terminal` preserves an existing terminal outcome, and `unavailable` leaves a shared-process run untouched. `effects:unknown` does not undo previous effects. Exact repeat returns the recorded cancellation result; foreign identity refuses.
+
+SEQ-033: Main fences dispatch, interactions and its own worker first; Host fences the broker and native interactions, sends ACP cancellation, then terminates and verifies only the owned process group. Prompt/effect outcomes remain Unknown and are not retried. A late response cannot authorize the fenced broker. Cancellation and completion races are conservative; no claim of remote effect reversal or isolation is made.
+
+AC-057: source and localhost pinned-native fixtures validate pending questions and broker approvals, stale replies, running cancellation and independent other-chat progress; exact package and actual UI/sidecar cleanup remain NOT_RUN until independently qualified.
