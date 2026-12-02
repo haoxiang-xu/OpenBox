@@ -148,11 +148,11 @@ class Harness:
     def saved(self):
         return json.loads((self.state / 'state.json').read_text())
 
-    def turn(self, chat, n, decision, b, text=None, extra=None, kill_on_approval=False):
+    def turn(self, chat, n, decision, b, text=None, extra=None, kill_on_approval=False, started=None):
         runid = f'{n:x}' * 32 if n < 16 else None
         ids = {'chat_id': chat, 'run_id': runid}
         body = {**ids, 'text': text or f'turn {n} marker', 'tool_binding': b, **(extra or {})}
-        start = self.post('/v1/offline/start', body)
+        start = started if started is not None else self.post('/v1/offline/start', body)
         claim = None
         answered = False
         deadline = time.monotonic() + 90
@@ -209,6 +209,7 @@ def run(engine):
             h.turn('legacy-chat', 8, 'allow', binding(8, scope=None, schema='openbox.tools.binding.v1'))
             start1, ids1, claim1, snap1 = h.turn(chat, 1, 'allow', binding(1))
             sid = start1['thread_id']
+            run1_on_a = h.saved()['runs'][ids1['run_id']]
             st = h.saved()
             run1 = st['runs'][ids1['run_id']]
             assert st['generations'][chat]['run_id'] == ids1['run_id'], st['generations']
@@ -287,6 +288,19 @@ def run(engine):
             assert st['generations'][chat]['run_id'] == ids2['run_id'] and st['generations'][chat]['generation'] == 2
             assert st['runs'][ids1['run_id']]['tool_history'] == snap1['tool_history']
             assert len(snap2['tool_history']) == 1 and snap2['approval_history'][0]['decision'] == 'deny'
+            # prior run record is untouched by load/replay and the new turn
+            assert st['runs'][ids1['run_id']] == run1_on_a, 'prior run record changed by recovery'
+            # late results / stale claims cannot reach either run
+            for late_ids, late_claim in ((ids1, claim1), (ids2, claim2)):
+                h.refused('/v1/offline/tools/update', {**late_ids, 'claim_id': late_claim['claim_id'], 'kind': 'result',
+                                                       'result': {'content': [{'type': 'text', 'text': 'late'}], 'isError': False}})
+                try:
+                    again_claim = h.post('/v1/offline/tools/claim', late_ids).get('claim')
+                except Refused:
+                    again_claim = None
+                assert not again_claim, again_claim
+            assert h.saved()['runs'][ids2['run_id']]['tool_history'] == snap2['tool_history']
+            results['late_results'] = 'rejected_no_effect'
             results['native_load_replay'] = run2['native_load']
             results['recovered'] = {'same_native_session': True, 'new_call': True,
                                     'history_in_model_input': True, 'prior_receipt_preserved': True}
@@ -301,8 +315,28 @@ def run(engine):
             # --- repeat restart: generation 3 on Host C -----------------------------------------
             h.stop()
             h.launch()
-            start3, ids3, _, _ = h.turn(chat, 3, 'allow', binding(3))
+            # concurrent cold recoveries of the same chat: exactly one is admitted
+            outcomes = {}
+            def racer(n):
+                body = {'chat_id': chat, 'run_id': f'{n:x}' * 32, 'text': f'turn {n} marker', 'tool_binding': binding(n)}
+                try:
+                    outcomes[n] = h.post('/v1/offline/start', body)
+                except Refused as e:
+                    outcomes[n] = e
+            wire_before = len(h.model.requests)
+            racers = [threading.Thread(target=racer, args=(n,)) for n in (3, 10)]
+            for t in racers: t.start()
+            for t in racers: t.join(timeout=120)
+            won = [n for n, o in outcomes.items() if not isinstance(o, Refused)]
+            lost = [n for n, o in outcomes.items() if isinstance(o, Refused)]
+            assert len(won) == 1 and len(lost) == 1, outcomes
+            assert 'chat busy' in outcomes[lost[0]].body or 'identity conflict' in outcomes[lost[0]].body, outcomes[lost[0]].body
+            n3 = won[0]
+            start3, ids3, _, _ = h.turn(chat, n3, 'allow', binding(n3), started=outcomes[n3])
+            assert f'{lost[0]:x}' * 32 not in h.saved()['runs'], 'refused racer left a run record'
+            assert all(f'turn {lost[0]} marker' not in wire_text(r) for r in h.model.requests[wire_before:])
             assert start3['thread_id'] == sid and h.saved()['generations'][chat]['generation'] == 3
+            results['concurrent_recovery'] = 'one_admitted_other_refused_no_dispatch'
             results['repeat_restart'] = 'recovered'
             # --- missing native transcript refuses before prompt, no session/new -------------
             h.stop()
@@ -323,6 +357,18 @@ def run(engine):
             h.stop()
             for q, p in hidden:
                 q.rename(p)
+            # --- corrupted (present but unreadable) native history: refused, no session/new ----
+            originals = [(p, p.read_bytes()) for _, p in hidden]
+            for p, data in originals:
+                p.write_bytes(os.urandom(max(len(data), 4096)))
+            h.launch()
+            h.refused('/v1/offline/start', {'chat_id': chat, 'run_id': '4' * 32, 'text': 'turn 4 marker',
+                                            'tool_binding': binding(4)})
+            assert h.saved()['threads'][chat] == sid
+            results['corrupt_transcript'] = 'refused_before_prompt'
+            h.stop()
+            for p, data in originals:
+                p.write_bytes(data)
             # --- tampered persisted identity: Host refuses to load the state ----------------
             saved = h.saved()
             tampered = json.loads(json.dumps(saved))
@@ -353,6 +399,44 @@ def run(engine):
             start7, _, _, _ = h.turn(chat, 7, 'allow', binding(7))
             assert start7['thread_id'] == sid
             results['after_negatives'] = 'recovered'
+            # --- interrupted recovery: Host killed while a cold start is in flight ---------
+            ichat = 'interrupted-chat'
+            istart, _, _, _ = h.turn(ichat, 11, 'allow', binding(11))
+            h.stop()
+            h.launch()
+            iwire = len(h.model.requests)
+            box = {}
+            def inflight():
+                try:
+                    box['r'] = h.post('/v1/offline/start', {'chat_id': ichat, 'run_id': 'c' * 32, 'text': 'turn 12 marker',
+                                                            'tool_binding': binding(12)})
+                except Exception as e:  # connection reset by the kill is expected
+                    box['r'] = e
+            t = threading.Thread(target=inflight); t.start()
+            time.sleep(0.3)
+            os.killpg(h.host.pid, signal.SIGKILL); h.host.wait(timeout=10); h.host = None
+            t.join(timeout=30)
+            for _ in range(40):
+                if not engine_processes():
+                    break
+                time.sleep(0.25)
+            assert engine_processes() == [], 'engine processes survived Host SIGKILL'
+            h.launch()
+            st = h.saved()
+            partial = st['runs'].get('c' * 32)
+            assert st['threads'][ichat] == istart['thread_id']
+            if partial is None:
+                # interrupted before the run was recorded: nothing was dispatched, recover normally
+                assert all('turn 12 marker' not in wire_text(r) for r in h.model.requests[iwire:])
+                s13, _, _, _ = h.turn(ichat, 13, 'allow', binding(13))
+                assert s13['thread_id'] == istart['thread_id']
+                results['interrupted_recovery'] = 'not_recorded_then_recovered'
+            else:
+                # recorded: outcome is uncertain, must be Unknown and block, never re-dispatched
+                assert partial['state'] == 'unknown', partial['state']
+                h.refused('/v1/offline/start', {'chat_id': ichat, 'run_id': 'd' * 32, 'text': 'retry',
+                                                'tool_binding': binding(13)}, 'chat busy')
+                results['interrupted_recovery'] = 'recorded_unknown_blocked'
         finally:
             h.close()
     return results
