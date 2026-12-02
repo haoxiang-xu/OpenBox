@@ -211,6 +211,10 @@ pub struct AcpSessions {
     state: Mutex<State>,
     admission: Mutex<()>,
     can_load: bool,
+    /// Session updates observed for a generic chat while no run of that chat was
+    /// running, i.e. native history replayed by `session/load`. They are counted
+    /// for evidence and never attributed to a run, approval or receipt.
+    load_replay: Mutex<HashMap<String, Value>>,
 }
 struct PendingQuestion {
     rpc_id: Value,
@@ -230,6 +234,11 @@ struct State {
     question_used_calls: HashSet<String>,
     question_deliveries: HashMap<String, String>,
     options: HashMap<String, Value>,
+    /// Latest settled recoverable generation per chat. Written only when a
+    /// generic run completes with confirmed process cleanup; read by cold
+    /// recovery instead of searching unordered run records.
+    generations: HashMap<String, Value>,
+    next_seq: u64,
 }
 fn fail(s: impl ToString) -> String {
     s.to_string()
@@ -496,6 +505,170 @@ fn all_allowed_receipts_present(run: &Value) -> bool {
         })
     })
 }
+const RECOVERY_CONTRACT: &str = "openbox.cold-recovery.v1";
+const RESTART_REQUIRED: &str = "OPENBOX_TOOL_SESSION_RESTART_REQUIRED";
+/// Key-sorted copy of a JSON value. Workspace feature unification can enable
+/// serde_json's `preserve_order`, so serialization order is not otherwise fixed.
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), canonical_json(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+fn value_digest(value: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&canonical_json(value)).unwrap_or_default())
+    )
+}
+fn run_seq(run: &Value) -> Option<u64> {
+    run.get("seq").and_then(Value::as_u64)
+}
+fn chat_session_meta() -> Value {
+    json!({"claudeCode":{"options":{"tools":["AskUserQuestion"],"settingSources":[],"allowDangerouslySkipPermissions":false}}})
+}
+fn generic_permission_mode(engine: &str) -> &'static str {
+    if engine == "claude" {
+        "default"
+    } else {
+        "read-only"
+    }
+}
+/// Effective native configuration as read back from the adapter's own
+/// `configOptions` after it applied the requested values.
+fn effective_config(options: &Value) -> Value {
+    let current = |matches: &dyn Fn(&Value) -> bool| {
+        let found: Vec<_> = options["configOptions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| matches(v))
+            .collect();
+        match found.as_slice() {
+            [one] => one["currentValue"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map_or(Value::Null, |v| json!(v)),
+            _ => Value::Null,
+        }
+    };
+    json!({
+        "mode": current(&|v| string(v, "id") == "mode"),
+        "model": current(&|v| v["category"] == "model" && v["type"] == "select"),
+        "reasoning_effort": crate::session_config::reasoning_option(options)
+            .map_or(Value::Null, |o| o["current_value"].clone()),
+    })
+}
+/// Immutable identity a completed generic session is recoverable under. Every
+/// field is either fixed by this Host build, re-derived from the private state
+/// root, or supplied by the closed binding and Skill snapshot of the request.
+fn recovery_identity(
+    engine: &str,
+    root: &std::path::Path,
+    binding: &crate::generic_broker::ToolBinding,
+    skill: &Value,
+) -> Result<Value, String> {
+    let closure = crate::offline_acp_process::pinned_closure(engine).ok_or(RESTART_REQUIRED)?;
+    let state_root = fs::canonicalize(root).map_err(|_| RESTART_REQUIRED)?;
+    let state_root = state_root.to_str().ok_or(RESTART_REQUIRED)?;
+    let tools = serde_json::to_value(&binding.tools).map_err(fail)?;
+    Ok(json!({
+        "schema": "openbox.cold-recovery.identity.v1",
+        "contract": RECOVERY_CONTRACT,
+        "host_mode": "pupu_chat",
+        "engine": engine,
+        "closure": closure,
+        "principal": {"uid": unsafe { libc::getuid() }, "state_root": state_root},
+        "native_config": {
+            "permission_mode": generic_permission_mode(engine),
+            "cwd": root.join("work"),
+            "session_meta": chat_session_meta(),
+            "mcp_server": "pupu_tools",
+        },
+        "skill": skill,
+        "tools": {
+            "schema": binding.schema,
+            "revision": binding.revision,
+            "scope_digest": binding.scope_digest,
+            "tools_sha256": value_digest(&tools),
+        },
+    }))
+}
+fn generation_digest(run: &Value) -> String {
+    value_digest(
+        &json!({"identity":run["recovery_identity"],"effective_config":run["effective_config"]}),
+    )
+}
+fn validate_recovery_state(s: &State) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for run in s.runs.values() {
+        if let Some(seq) = run.get("seq") {
+            let seq = seq
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= s.next_seq)
+                .ok_or("invalid run sequence")?;
+            if !seen.insert(seq) {
+                return Err("invalid run sequence".into());
+            }
+        }
+    }
+    for (chat, generation) in &s.generations {
+        let run = s
+            .runs
+            .get(string(generation, "run_id"))
+            .ok_or("invalid recovery generation")?;
+        if generation.as_object().is_none_or(|g| g.len() != 4)
+            || generation["generation"].as_u64().is_none_or(|n| n == 0)
+            || string(run, "chat_id") != chat
+            || string(run, "state") != "completed"
+            || string(run, "tool_id") != "__generic__"
+            || run_seq(run).is_none()
+            || run.get("seq") != generation.get("seq")
+            || !run["recovery_identity"].is_object()
+            || !run["effective_config"].is_object()
+            || generation["identity_digest"] != json!(generation_digest(run))
+        {
+            return Err("invalid recovery generation".into());
+        }
+    }
+    Ok(())
+}
+/// Select the run a cold recovery must match: the chat's latest settled
+/// generation, and only if no later run of that chat exists. Never searches an
+/// unordered map for "some" earlier run.
+fn cold_generation(s: &State, chat: &str) -> Result<(Value, Value), String> {
+    let generation = s.generations.get(chat).ok_or(RESTART_REQUIRED)?;
+    let run = s
+        .runs
+        .get(string(generation, "run_id"))
+        .ok_or(RESTART_REQUIRED)?;
+    let latest = s
+        .runs
+        .values()
+        .filter(|r| string(r, "chat_id") == chat)
+        .filter_map(run_seq)
+        .max();
+    if latest.is_none()
+        || latest != run_seq(run)
+        || string(run, "chat_id") != chat
+        || string(run, "state") != "completed"
+        || generation["identity_digest"] != json!(generation_digest(run))
+    {
+        return Err(RESTART_REQUIRED.into());
+    }
+    Ok((generation.clone(), run.clone()))
+}
 impl AcpSessions {
     pub async fn new(config: SessionConfig) -> Result<Arc<Self>, String> {
         let root = &config.state_dir;
@@ -581,6 +754,8 @@ impl AcpSessions {
             question_used_calls: HashSet::new(),
             question_deliveries: HashMap::new(),
             options: HashMap::new(),
+            generations: HashMap::new(),
+            next_seq: 0,
         };
         if statefile.exists() {
             if statefile
@@ -642,6 +817,12 @@ impl AcpSessions {
                     run["approval"] = Value::Null;
                 }
             }
+            state.next_seq = serde_json::from_value(v.get("next_seq").cloned().unwrap_or(json!(0)))
+                .map_err(fail)?;
+            state.generations =
+                serde_json::from_value(v.get("generations").cloned().unwrap_or(json!({})))
+                    .map_err(fail)?;
+            validate_recovery_state(&state)?;
         }
         let process_config = config.process.clone();
         let (process, rx) = Process::spawn(config.process).await.map_err(fail)?;
@@ -670,6 +851,7 @@ impl AcpSessions {
             state: Mutex::new(state),
             admission: Mutex::new(()),
             can_load,
+            load_replay: Mutex::new(HashMap::new()),
         });
         {
             let s = this.state.lock().await;
@@ -699,7 +881,7 @@ impl AcpSessions {
         Ok(())
     }
     fn save(&self, s: &State) -> Result<(), String> {
-        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs});
+        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs,"generations":s.generations,"next_seq":s.next_seq});
         let mut tmp = tempfile::Builder::new()
             .prefix(".state-")
             .tempfile_in(&self.root)
@@ -853,12 +1035,17 @@ impl AcpSessions {
                     return Err("run identity conflict".into());
                 }
                 if s.threads.contains_key(chat) {
+                    // Compare against the chat's most recent generic run. Runs
+                    // recorded before sequencing existed sort first (seq 0), with
+                    // the run id as a stable tie-break.
                     let previous = s
                         .runs
-                        .values()
-                        .find(|r| {
+                        .iter()
+                        .filter(|(_, r)| {
                             string(r, "chat_id") == chat && string(r, "tool_id") == "__generic__"
                         })
+                        .max_by_key(|(id, r)| (run_seq(r).unwrap_or(0), id.as_str()))
+                        .map(|(_, r)| r)
                         .ok_or("OPENBOX_TOOL_SELECTION_UNAVAILABLE")?;
                     let old = &previous["tool_binding"];
                     if old["revision"] != binding.revision
@@ -890,7 +1077,31 @@ impl AcpSessions {
             }
         }
         let rebind = tool_binding.is_some() && self.state.lock().await.threads.contains_key(chat);
-        let pinned_model = if rebind && model_id.is_none() {
+        // A rebind whose chat is not owned by this Host instance is a cold
+        // recovery: the native session was created by an earlier Host process.
+        let cold = if rebind && !self.generic_sessions.lock().await.contains(chat) {
+            let s = self.state.lock().await;
+            let binding = tool_binding.as_ref().ok_or(RESTART_REQUIRED)?;
+            if !self.pupu_chat
+                || binding.schema != "openbox.tools.binding.v2"
+                || binding.scope_digest.is_none()
+            {
+                return Err(RESTART_REQUIRED.into());
+            }
+            let (generation, prior) = cold_generation(&s, chat)?;
+            let requested = recovery_identity(&self.engine, &self.root, binding, &skill_metadata)?;
+            let effective = &prior["effective_config"];
+            if requested != prior["recovery_identity"]
+                || model_id.is_some_and(|m| effective["model"] != m)
+                || reasoning_effort.is_some_and(|e| effective["reasoning_effort"] != e)
+            {
+                return Err(RESTART_REQUIRED.into());
+            }
+            Some((generation, prior))
+        } else {
+            None
+        };
+        let pinned_model = if rebind && model_id.is_none() && cold.is_none() {
             Some(
                 self.state
                     .lock()
@@ -903,21 +1114,19 @@ impl AcpSessions {
         } else {
             None
         };
-        let selected_model = model_id.or(pinned_model.as_deref());
-        if rebind && !self.generic_sessions.lock().await.contains(chat) {
-            let s = self.state.lock().await;
-            let prior = s
-                .runs
-                .values()
-                .find(|r| string(r, "chat_id") == chat && string(r, "tool_id") == "__generic__");
-            if !tool_binding
-                .as_ref()
-                .is_some_and(|b| b.schema == "openbox.tools.binding.v2" && b.scope_digest.is_some())
-                || !prior.is_some_and(|r| r["recovery_contract"] == "fixed-acp-2026-12-v1")
-            {
-                return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
-            }
-        }
+        let cold_config = cold
+            .as_ref()
+            .map(|(_, prior)| prior["effective_config"].clone());
+        let cold_model = cold_config
+            .as_ref()
+            .and_then(|c| c["model"].as_str().map(str::to_owned));
+        let cold_effort = cold_config
+            .as_ref()
+            .and_then(|c| c["reasoning_effort"].as_str().map(str::to_owned));
+        let selected_model = model_id
+            .or(cold_model.as_deref())
+            .or(pinned_model.as_deref());
+        let effort_target = reasoning_effort.or(cold_effort.as_deref());
         let process = if tool_binding.is_some() {
             let mut process_config = self.process_config.clone();
             process_config.owned_broker = true;
@@ -995,11 +1204,12 @@ impl AcpSessions {
                 .map(|lab| vec![lab.declaration()])
                 .or_else(|| generic_lab.as_ref().map(|lab| vec![lab.declaration()]))
                 .unwrap_or_default();
-            json!({"cwd":self.root.join("work"),"mcpServers":servers,"_meta":{"claudeCode":{"options":{"tools":["AskUserQuestion"],"settingSources":[],"allowDangerouslySkipPermissions":false}}}})
+            json!({"cwd":self.root.join("work"),"mcpServers":servers,"_meta":chat_session_meta()})
         } else {
             json!({"cwd":self.root.join("work"),"mcpServers":[{"name":"openbox_offline","command":self.mcp,"args":[self.vfkit,self.iso],"env":[]}]})
         };
         let mut session_options = Value::Null;
+        let mut native_load: Option<Value> = None;
         let existing = {
             let s = self.state.lock().await;
             s.threads.get(chat).cloned()
@@ -1012,15 +1222,44 @@ impl AcpSessions {
                 }
                 let mut p = params.clone();
                 p["sessionId"] = json!(sid);
+                if generic_lab.is_some() {
+                    self.load_replay.lock().await.remove(chat);
+                }
                 session_options = process.request("session/load", p).await.map_err(|e| {
                     if rebind {
-                        "OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into()
+                        RESTART_REQUIRED.into()
                     } else if self.official_chat {
                         "OPENBOX_PROVIDER_ERROR".into()
                     } else {
                         fail(e)
                     }
                 })?;
+                if generic_lab.is_some() {
+                    // The reader delivers every notification sent before the load
+                    // response, through the event task, before the response
+                    // resolves; none of them could match a running run.
+                    native_load = Some(
+                        self.load_replay
+                            .lock()
+                            .await
+                            .remove(chat)
+                            .unwrap_or_else(|| json!({})),
+                    );
+                }
+                // A completed generation always has at least one user turn. An
+                // adapter that "loads" a session without replaying any of it has
+                // lost or never found the native history (observed with Codex
+                // when its history stores are missing); refuse before any prompt
+                // rather than continue an empty native thread under the old ID.
+                if cold.is_some()
+                    && native_load
+                        .as_ref()
+                        .and_then(|v| v["user_message_chunk"].as_u64())
+                        .unwrap_or(0)
+                        == 0
+                {
+                    return Err(RESTART_REQUIRED.into());
+                }
                 self.state.lock().await.resumed.insert(chat.to_owned());
             }
             sid
@@ -1066,9 +1305,27 @@ impl AcpSessions {
                 .options
                 .insert(chat.to_owned(), session_options.clone());
         }
-        let prepared: Result<Option<String>, String> = async {
+        let prepared: Result<(Option<String>, Value), String> = async {
             let mut effective_reasoning_effort: Option<String> = None;
-            let setup = if self.engine == "claude" {
+            let setup = if self.pupu_chat {
+                // Apply the fixed permission mode through configOptions so the
+                // adapter's resulting value is read back, for both engines.
+                let mode = generic_permission_mode(&self.engine);
+                process
+                    .request(
+                        "session/set_config_option",
+                        json!({"sessionId":sid,"configId":"mode","value":mode}),
+                    )
+                    .await
+                    .and_then(|v| {
+                        if effective_config(&v)["mode"] == mode {
+                            session_options = v;
+                            Ok(())
+                        } else {
+                            Err(format!("{mode} mode not accepted"))
+                        }
+                    })
+            } else if self.engine == "claude" {
                 process
                     .request(
                         "session/set_mode",
@@ -1131,7 +1388,7 @@ impl AcpSessions {
                     .insert(chat.to_owned(), value.clone());
                 session_options = value;
             }
-            if let Some(effort) = reasoning_effort {
+            if let Some(effort) = effort_target {
                 let option = crate::session_config::reasoning_option(&session_options)
                     .ok_or("OPENBOX_EFFORT_UNAVAILABLE")?;
                 if !option["options"]
@@ -1172,13 +1429,23 @@ impl AcpSessions {
                     .lock()
                     .await
                     .options
-                    .insert(chat.to_owned(), value);
+                    .insert(chat.to_owned(), value.clone());
+                if self.pupu_chat {
+                    session_options = value;
+                }
                 effective_reasoning_effort = Some(effort.to_owned());
             }
-            Ok(effective_reasoning_effort)
+            let effective = effective_config(&session_options);
+            if let Some(expected) = &cold_config
+                && effective != *expected
+            {
+                // Pinned configuration could not be re-established exactly.
+                return Err(RESTART_REQUIRED.into());
+            }
+            Ok((effective_reasoning_effort, effective))
         }
         .await;
-        let effective_reasoning_effort = match prepared {
+        let (effective_reasoning_effort, effective) = match prepared {
             Ok(value) => value,
             Err(error) => {
                 if generic_lab.is_some() {
@@ -1188,6 +1455,7 @@ impl AcpSessions {
                     let mut state = self.state.lock().await;
                     if !rebind && state.threads.get(chat).is_some_and(|id| id == &sid) {
                         state.threads.remove(chat);
+                        state.generations.remove(chat);
                         state.thread_tools.remove(chat);
                         state.thread_models.remove(chat);
                         state.resumed.remove(chat);
@@ -1215,7 +1483,22 @@ impl AcpSessions {
                     s.thread_models.insert(chat.to_owned(), current.to_owned());
                 }
             }
-            s.runs.insert(rid.to_owned(),json!({"recovery_contract":if tool_binding.as_ref().is_some_and(|b| b.schema == "openbox.tools.binding.v2") { Some("fixed-acp-2026-12-v1") } else { None },"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":"starting","text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
+            s.next_seq += 1;
+            let seq = s.next_seq;
+            let identity = match tool_binding.as_ref() {
+                Some(binding)
+                    if self.pupu_chat
+                        && binding.schema == "openbox.tools.binding.v2"
+                        && binding.scope_digest.is_some() =>
+                {
+                    recovery_identity(&self.engine, &self.root, binding, &skill_metadata)?
+                }
+                _ => Value::Null,
+            };
+            let cold_recovery = cold.as_ref().map_or(Value::Null, |(generation, _)| {
+                json!({"from_generation":generation["generation"],"from_run":generation["run_id"],"identity_digest":generation["identity_digest"]})
+            });
+            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":"starting","text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
             self.save(&s)?;
         }
         if let Some(lab) = &lab
@@ -1404,6 +1687,24 @@ impl AcpSessions {
                 }
                 r["approval"] = Value::Null;
             }
+            if let Some(r) = s.runs.get(&rid)
+                && string(r, "state") == "completed"
+                && r["recovery_identity"].is_object()
+                && r["effective_config"].is_object()
+                && let Some(seq) = run_seq(r)
+            {
+                let digest = generation_digest(r);
+                let generation = s
+                    .generations
+                    .get(&chat)
+                    .and_then(|g| g["generation"].as_u64())
+                    .unwrap_or(0)
+                    + 1;
+                s.generations.insert(
+                    chat.clone(),
+                    json!({"generation":generation,"run_id":rid,"seq":seq,"identity_digest":digest}),
+                );
+            }
             let discard_empty = generic_lab.is_some()
                 && !rebind
                 && s.runs
@@ -1412,6 +1713,7 @@ impl AcpSessions {
                 && s.threads.get(&chat).is_some_and(|id| id == &sid);
             if discard_empty {
                 s.threads.remove(&chat);
+                s.generations.remove(&chat);
                 s.thread_tools.remove(&chat);
                 s.thread_models.remove(&chat);
                 s.resumed.remove(&chat);
@@ -1790,7 +2092,21 @@ impl AcpSessions {
                                     && matches!(string(r, "state"), "running" | "approval")
                             })
                             .map(|(id, _)| id.clone());
-                    let Some(rid) = rid else { continue };
+                    let Some(rid) = rid else {
+                        drop(s);
+                        if let Some((chat, _)) = &scope {
+                            let kind = string(u, "sessionUpdate").to_owned();
+                            let mut replay = self.load_replay.lock().await;
+                            let counts = replay.entry(chat.clone()).or_insert_with(|| json!({}));
+                            if counts
+                                .as_object()
+                                .is_some_and(|m| m.len() < 64 || m.contains_key(&kind))
+                            {
+                                counts[&kind] = json!(counts[&kind].as_u64().unwrap_or(0) + 1);
+                            }
+                        }
+                        continue;
+                    };
                     let generic = s
                         .runs
                         .get(&rid)
@@ -2408,6 +2724,8 @@ mod tests {
             question_used_calls: HashSet::new(),
             question_deliveries: HashMap::new(),
             options: HashMap::new(),
+            generations: HashMap::new(),
+            next_seq: 0,
         };
         s.threads.insert("chat".into(), "session".into());
         s.thread_tools.insert("chat".into(), true);
@@ -2673,5 +2991,205 @@ mod tests {
         let mut extra = args.clone();
         extra["extra"] = json!(true);
         assert!(!valid_arguments("claude", &extra));
+    }
+}
+
+#[cfg(test)]
+mod cold_recovery_tests {
+    use super::*;
+    use crate::generic_broker::ToolBinding;
+    fn state() -> State {
+        State {
+            threads: HashMap::new(),
+            thread_tools: HashMap::new(),
+            thread_models: HashMap::new(),
+            runs: HashMap::new(),
+            resumed: HashSet::new(),
+            pending: HashMap::new(),
+            proposals: HashMap::new(),
+            questions: HashMap::new(),
+            question_calls: HashSet::new(),
+            question_used_calls: HashSet::new(),
+            question_deliveries: HashMap::new(),
+            options: HashMap::new(),
+            generations: HashMap::new(),
+            next_seq: 0,
+        }
+    }
+    fn binding(scope: &str) -> ToolBinding {
+        serde_json::from_value(json!({"schema":"openbox.tools.binding.v2","binding_id":"b","revision":"r","scope_digest":scope,"tools":[{"name":"read","description":"d","inputSchema":{"type":"object"},"toolkit_id":"k"}]})).unwrap()
+    }
+    fn completed(s: &mut State, chat: &str, rid: &str, mode: &str) {
+        s.next_seq += 1;
+        let run = json!({"seq":s.next_seq,"chat_id":chat,"tool_id":"__generic__","state":"completed","thread_id":"t","recovery_identity":{"engine":"codex","mode":mode},"effective_config":{"mode":mode,"model":"m","reasoning_effort":null}});
+        let digest = generation_digest(&run);
+        let generation = s
+            .generations
+            .get(chat)
+            .and_then(|g| g["generation"].as_u64())
+            .unwrap_or(0)
+            + 1;
+        s.generations.insert(
+            chat.into(),
+            json!({"generation":generation,"run_id":rid,"seq":s.next_seq,"identity_digest":digest}),
+        );
+        s.runs.insert(rid.into(), run);
+    }
+
+    #[test]
+    fn digest_is_independent_of_key_construction_order() {
+        let a: Value = serde_json::from_str(r#"{"b":1,"a":{"y":2,"x":3}}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"a":{"x":3,"y":2},"b":1}"#).unwrap();
+        assert_eq!(value_digest(&a), value_digest(&b));
+        assert_ne!(
+            value_digest(&a),
+            value_digest(&json!({"a":{"x":3,"y":2},"b":2}))
+        );
+    }
+
+    #[test]
+    fn cold_generation_is_the_latest_settled_run_not_an_arbitrary_one() {
+        let mut s = state();
+        // Many earlier completed runs: a map search would return any of them.
+        for i in 0..32 {
+            completed(&mut s, "chat", &format!("{i:032x}"), "read-only");
+        }
+        let latest = format!("{:032x}", 31);
+        for _ in 0..8 {
+            let (generation, run) = cold_generation(&s, "chat").unwrap();
+            assert_eq!(generation["run_id"], json!(latest));
+            assert_eq!(run["seq"], json!(32));
+            assert_eq!(generation["generation"], json!(32));
+        }
+        assert!(validate_recovery_state(&s).is_ok());
+    }
+
+    #[test]
+    fn cold_generation_refuses_later_unsettled_runs_and_missing_or_altered_records() {
+        let mut s = state();
+        completed(&mut s, "chat", &"1".repeat(32), "read-only");
+        assert!(cold_generation(&s, "chat").is_ok());
+        assert_eq!(cold_generation(&s, "other").unwrap_err(), RESTART_REQUIRED);
+        // A later failed run (e.g. pre-prompt failure) leaves no settled successor.
+        let mut later = s.runs[&"1".repeat(32)].clone();
+        s.next_seq += 1;
+        later["seq"] = json!(s.next_seq);
+        later["state"] = json!("failed");
+        s.runs.insert("2".repeat(32), later);
+        assert_eq!(cold_generation(&s, "chat").unwrap_err(), RESTART_REQUIRED);
+        s.runs.remove(&"2".repeat(32));
+        // The record must still describe the exact identity and effective config.
+        s.runs.get_mut(&"1".repeat(32)).unwrap()["effective_config"]["mode"] = json!("full-access");
+        assert_eq!(cold_generation(&s, "chat").unwrap_err(), RESTART_REQUIRED);
+        assert!(validate_recovery_state(&s).is_err());
+    }
+
+    #[test]
+    fn persisted_generation_records_are_closed_and_consistent() {
+        let mut s = state();
+        completed(&mut s, "chat", &"1".repeat(32), "read-only");
+        assert!(validate_recovery_state(&s).is_ok());
+        let good = s.generations["chat"].clone();
+        for (key, value) in [
+            ("generation", json!(0)),
+            ("seq", json!(9)),
+            ("run_id", json!("2".repeat(32))),
+            ("identity_digest", json!("0".repeat(64))),
+            ("extra", json!(true)),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            s.generations.insert("chat".into(), bad);
+            assert!(validate_recovery_state(&s).is_err(), "{key}");
+        }
+        s.generations.insert("chat".into(), good.clone());
+        s.generations.insert("elsewhere".into(), good);
+        assert!(validate_recovery_state(&s).is_err());
+        s.generations.remove("elsewhere");
+        s.next_seq = 0;
+        assert!(validate_recovery_state(&s).is_err());
+    }
+
+    #[test]
+    fn identity_binds_engine_closure_scope_tools_and_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = recovery_identity("codex", dir.path(), &binding(&"a".repeat(64)), &Value::Null)
+            .unwrap();
+        assert_eq!(
+            base,
+            recovery_identity("codex", dir.path(), &binding(&"a".repeat(64)), &Value::Null)
+                .unwrap()
+        );
+        assert_eq!(
+            base["closure"],
+            crate::offline_acp_process::pinned_closure("codex").unwrap()
+        );
+        assert_eq!(base["native_config"]["permission_mode"], "read-only");
+        let differs = [
+            recovery_identity(
+                "claude",
+                dir.path(),
+                &binding(&"a".repeat(64)),
+                &Value::Null,
+            )
+            .unwrap(),
+            recovery_identity("codex", dir.path(), &binding(&"b".repeat(64)), &Value::Null)
+                .unwrap(),
+            recovery_identity(
+                "codex",
+                dir.path(),
+                &binding(&"a".repeat(64)),
+                &json!({"skill_revision":"x"}),
+            )
+            .unwrap(),
+            recovery_identity(
+                "codex",
+                tempfile::tempdir().unwrap().path(),
+                &binding(&"a".repeat(64)),
+                &Value::Null,
+            )
+            .unwrap(),
+        ];
+        for other in differs {
+            assert_ne!(base, other);
+        }
+        let mut changed = binding(&"a".repeat(64));
+        changed.tools[0].description = "other".into();
+        assert_ne!(
+            base,
+            recovery_identity("codex", dir.path(), &changed, &Value::Null).unwrap()
+        );
+        assert!(
+            recovery_identity(
+                "unknown",
+                dir.path(),
+                &binding(&"a".repeat(64)),
+                &Value::Null
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn effective_config_reads_unique_current_values_only() {
+        let options = json!({"configOptions":[
+            {"id":"mode","category":"mode","type":"select","currentValue":"read-only","options":[]},
+            {"id":"model","category":"model","type":"select","currentValue":"m1","options":[]},
+            {"id":"effort","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"high","name":"High"}]}
+        ]});
+        assert_eq!(
+            effective_config(&options),
+            json!({"mode":"read-only","model":"m1","reasoning_effort":"high"})
+        );
+        let mut ambiguous = options.clone();
+        ambiguous["configOptions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"mode","currentValue":"default"}));
+        assert_eq!(effective_config(&ambiguous)["mode"], Value::Null);
+        assert_eq!(
+            effective_config(&json!({})),
+            json!({"mode":null,"model":null,"reasoning_effort":null})
+        );
     }
 }

@@ -93,6 +93,9 @@ def create(root: Path, asset_dir: Path, rpc_tool_name: str, *, tool_contract: st
                 if length < 1 or length > 4_000_000:
                     raise ValueError('invalid length')
                 request = json.loads(self.rfile.read(length))
+                # Optional wire log for tests that must inspect the exact model input.
+                if isinstance(getattr(self.server, 'requests', None), list):
+                    self.server.requests.append(request)
                 messages = request['messages']
                 latest = messages[-1]
                 content = latest.get('content', [])
