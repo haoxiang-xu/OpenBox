@@ -56,7 +56,7 @@ bun.lock 为 `ce49bd1b57a6abc5b26d6693928abe9d7dac04ea720a820fc9bee8c8b256a87e`�
 
 [M1–M3 独立验收](m1-m3-acceptance.md)补充了长审批参数的分页滚动，以及首轮/第二轮超限
 回复的负例。回复在 genai 解码后按 256 KiB 校验，超限时终端显示 Failed 并保留已执行
-Tool 的回执。HTTP 读取阶段的峰值内存尚无硬限制。
+Tool 的回执。HTTP 读取阶段的峰值内存后由 H02 加了线上硬限额，见 [native-h02](native-h02.md)。
 
 ## 复跑
 

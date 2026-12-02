@@ -11,7 +11,7 @@ openbox-execution = { path = "../openbox-execution" }
 reqwest = { version = "0.13", default-features = false }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 tokio-util = "0.7"
 
 [dev-dependencies]

@@ -53,6 +53,13 @@ AC-015（部分验收）：首个原生工具的两次模型请求和 UTF-8 参�
 AC-005（部分验收）：严格 Ollama HTTP fixture 核对工具提案、参数冻结、审批、取消和请求失败。一个真实 Ollama 模型完成两次请求的工具往返。
 待验范围包括流式中断、工具并行/顺序和发送后未知结果的对账。
 
+AC-102（VERIFIED，离线，H02）：模型 HTTP 交换在读取阶段受线上字节硬限额约束。genai 0.7.6 的非流式
+路径用 `Response::text()` 整体读取，reqwest 也没有可挂的读取钩子，因此每次请求经过一个私有回环中继：
+单连接、请求 64 KiB、响应 256 KiB + 16 KiB 头部/分块余量；即将越限时不转发该块并关闭两端，
+报告与解码后检查相同的 `Ollama response exceeds the byte limit`。连接池关闭，每次交换独立连接；
+中继随请求 future 释放，取消可达；不重试。无尽分块响应在首轮不进入审批、在续轮保留已有 Tool 回执，
+见 [H02 记录](evidence/native-h02.md)。时间上限仍是 reqwest 整体 90 s；慢速滴流在此之前不会被提前切断。
+
 rmcp client 在初始化/能力协商成功后才接入可调用态。支持 stdio、Streamable HTTP（含 SSE 帧）；
 旧版独立 HTTP+SSE 需代理或另作兼容决定。保留 server/协议/工具/schema 快照与 scoped wire ID，
 关联内部 Invocation/Effect，不让外部 ID 直接提交 receipt。发现不授予执行权，工具含义变化不沿用旧审批。
