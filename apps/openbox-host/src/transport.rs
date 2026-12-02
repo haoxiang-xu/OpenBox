@@ -869,8 +869,19 @@ async fn offline_capabilities(State(state): State<AppState>, request: Request) -
         Ok(value) => value,
         Err(error) => return *error,
     };
-    Json(json!({"schema":"openbox.offline.capabilities.v1","pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":1}))
-        .into_response()
+    // Instance capability: what this running Host mode actually admits. The
+    // one-shot `--offline-capabilities` probe reports what the binary supports
+    // in `--offline-pupu-chat-acp` mode on this platform; Main admits cold
+    // recovery from this instance answer, never from the binary probe alone.
+    let cold_resume = state
+        .offline_acp
+        .as_ref()
+        .is_some_and(|acp| acp.cold_resume_supported());
+    Json(offline_capabilities_body(cold_resume)).into_response()
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn offline_capabilities_body(cold_resume: bool) -> serde_json::Value {
+    json!({"schema":"openbox.offline.capabilities.v1","pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":if cold_resume { 1 } else { 0 }})
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[derive(Deserialize)]

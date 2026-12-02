@@ -215,6 +215,25 @@ pub struct AcpSessions {
     /// running, i.e. native history replayed by `session/load`. They are counted
     /// for evidence and never attributed to a run, approval or receipt.
     load_replay: Mutex<HashMap<String, Value>>,
+    /// Starts that have not yet reached the dispatch fence, by chat. Stop of
+    /// such a start never waits for the admission lock or a native RPC.
+    pending_starts: Mutex<HashMap<String, PendingStart>>,
+    /// Stop results for starts cancelled before dispatch, by run ID.
+    cancelled_starts: Mutex<HashMap<String, Value>>,
+    /// Serializes Stop requests without depending on admission.
+    cancel_lock: Mutex<()>,
+}
+struct PendingStart {
+    rid: String,
+    cancel: tokio::sync::watch::Sender<bool>,
+    cancelled: bool,
+    /// Set at the dispatch fence or when the start finished: from then on Stop
+    /// uses the recorded run, never the pre-dispatch path.
+    closed: bool,
+}
+const CANCELLED_BEFORE_DISPATCH: &str = "OPENBOX_CANCELLED_BEFORE_DISPATCH";
+fn cancel_response(status: &str, cleanup: &str, effects: &str) -> Value {
+    json!({"schema":"openbox.offline.cancel.v1","status":status,"cleanup":cleanup,"effects":effects})
 }
 struct PendingQuestion {
     rpc_id: Value,
@@ -864,6 +883,9 @@ impl AcpSessions {
             admission: Mutex::new(()),
             can_load,
             load_replay: Mutex::new(HashMap::new()),
+            pending_starts: Mutex::new(HashMap::new()),
+            cancelled_starts: Mutex::new(HashMap::new()),
+            cancel_lock: Mutex::new(()),
         });
         {
             let s = this.state.lock().await;
@@ -923,9 +945,26 @@ impl AcpSessions {
         prompt_parts: Vec<crate::prompt_parts::PromptPart>,
     ) -> Result<Value, String> {
         let _guard = self.admission.lock().await;
+        if self.cancelled_starts.lock().await.contains_key(rid) {
+            return Err(CANCELLED_BEFORE_DISPATCH.into());
+        }
         let existed = self.generic_processes.lock().await.contains_key(chat);
-        let result = self
-            .start_inner(
+        let had_thread = self.state.lock().await.threads.contains_key(chat);
+        let (cancel, mut cancelled_rx) = tokio::sync::watch::channel(false);
+        self.pending_starts.lock().await.insert(
+            chat.to_owned(),
+            PendingStart {
+                rid: rid.to_owned(),
+                cancel,
+                cancelled: false,
+                closed: false,
+            },
+        );
+        // Stop before the dispatch fence drops the start at its current await
+        // (process spawn, session/load or a config RPC). Dropping kills a
+        // half-spawned child (kill_on_drop); owned processes are cleaned below.
+        let result = tokio::select! {
+            result = self.start_inner(
                 chat,
                 text,
                 rid,
@@ -935,14 +974,52 @@ impl AcpSessions {
                 tool_binding,
                 reasoning_effort,
                 prompt_parts,
-            )
-            .await;
+            ) => result,
+            _ = cancelled_rx.wait_for(|cancelled| *cancelled) => Err(CANCELLED_BEFORE_DISPATCH.into()),
+        };
+        let cancelled = {
+            let mut pending = self.pending_starts.lock().await;
+            match pending.get_mut(chat) {
+                Some(entry) if entry.rid == rid => {
+                    entry.closed = true;
+                    entry.cancelled && result.is_err()
+                }
+                _ => false,
+            }
+        };
+        let mut cleanup = Ok(());
         if result.is_err() && !existed {
             if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
                 lab.finish().await;
             }
-            self.cleanup_generic_process(chat, rid).await?;
+            cleanup = self.cleanup_generic_process(chat, rid).await;
         }
+        if cancelled {
+            let mut state = self.state.lock().await;
+            if !had_thread && state.threads.remove(chat).is_some() {
+                state.generations.remove(chat);
+                state.thread_tools.remove(chat);
+                state.thread_models.remove(chat);
+                state.resumed.remove(chat);
+                state.options.remove(chat);
+                self.save(&state)?;
+            }
+            drop(state);
+            self.cancelled_starts.lock().await.insert(
+                rid.to_owned(),
+                if cleanup.is_ok() {
+                    cancel_response("cancelled", "confirmed", "unchanged")
+                } else {
+                    cancel_response("unknown", "unconfirmed", "unchanged")
+                },
+            );
+        }
+        let mut pending = self.pending_starts.lock().await;
+        if pending.get(chat).is_some_and(|entry| entry.rid == rid) {
+            pending.remove(chat);
+        }
+        drop(pending);
+        cleanup?;
         result
     }
     #[allow(clippy::too_many_arguments)]
@@ -1481,6 +1558,20 @@ impl AcpSessions {
         };
         {
             let mut s = self.state.lock().await;
+            // Dispatch fence: with the state lock held, either close the start
+            // for pre-dispatch Stop and record the run, or honor a Stop that
+            // already arrived. Nothing is sent to the model before this point.
+            {
+                let mut pending = self.pending_starts.lock().await;
+                if let Some(entry) = pending.get_mut(chat)
+                    && entry.rid == rid
+                {
+                    if entry.cancelled {
+                        return Err(CANCELLED_BEFORE_DISPATCH.into());
+                    }
+                    entry.closed = true;
+                }
+            }
             if tool_binding.is_some() {
                 let options: Vec<_> = session_options["configOptions"]
                     .as_array()
@@ -1526,7 +1617,18 @@ impl AcpSessions {
         }
         {
             let mut s = self.state.lock().await;
-            s.runs.get_mut(rid).unwrap()["state"] = json!("running");
+            let run = s.runs.get_mut(rid).expect("run saved");
+            if string(run, "state") != "starting" {
+                // Stopped after the fence but before the prompt: never dispatch.
+                drop(s);
+                if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
+                    lab.finish().await;
+                }
+                return Ok(
+                    json!({"run_id":rid,"thread_id":sid,"effective_reasoning_effort":effective_reasoning_effort}),
+                );
+            }
+            run["state"] = json!("running");
             self.save(&s)?;
         }
         let has_images = attachment_prompt.iter().any(|part| part["type"] == "image");
@@ -1747,6 +1849,11 @@ impl AcpSessions {
             enabled && self.engine == "claude" && caps["embeddedContext"].as_bool() == Some(true);
         json!({"schema":"openbox.offline.media-capabilities.v1","image":image,"native_pdf":native_pdf,"model_image_guard":if self.engine == "codex" {"adapter"} else {"unknown"},"max_part_bytes":4194304,"max_total_bytes":8388608,"max_parts":16})
     }
+    /// Cold recovery of completed generic tool sessions (BC-044) is admitted
+    /// only in PuPu chat mode; every other mode refuses it before dispatch.
+    pub fn cold_resume_supported(&self) -> bool {
+        self.pupu_chat
+    }
     pub fn supports_questions(&self) -> bool {
         self.official_chat || self.pupu_chat
     }
@@ -1786,8 +1893,49 @@ impl AcpSessions {
     pub async fn cancel(&self, chat: &str, rid: &str) -> Result<Value, String> {
         // Serialize against admission and other cancels. A start must have recorded
         // its ownership before Stop can choose which process it may terminate.
-        let _admission = self.admission.lock().await;
-        let response = |status, cleanup, effects| json!({"schema":"openbox.offline.cancel.v1","status":status,"cleanup":cleanup,"effects":effects});
+        // Stop must not wait for a start that holds admission across native
+        // RPCs (process spawn, session/load, configuration). Stops serialize
+        // among themselves only. A start that has not reached the dispatch
+        // fence is cancelled through its pending entry; a recorded run is
+        // stopped through its owned process below.
+        let _cancel = self.cancel_lock.lock().await;
+        let response = cancel_response;
+        if let Some(previous) = self.cancelled_starts.lock().await.get(rid) {
+            return Ok(previous.clone());
+        }
+        let pre_dispatch = {
+            let mut pending = self.pending_starts.lock().await;
+            match pending.get_mut(chat) {
+                Some(entry) if entry.rid == rid && !entry.closed => {
+                    entry.cancelled = true;
+                    let _ = entry.cancel.send(true);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if pre_dispatch {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                if let Some(result) = self.cancelled_starts.lock().await.get(rid) {
+                    return Ok(result.clone());
+                }
+                let still_pending = self
+                    .pending_starts
+                    .lock()
+                    .await
+                    .get(chat)
+                    .is_some_and(|entry| entry.rid == rid);
+                if !still_pending {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    // Fenced: nothing can be dispatched, but cleanup is not yet seen.
+                    return Ok(response("unknown", "unconfirmed", "unchanged"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
         // No broker operation takes the run-state lock while holding its own
         // lock. Clone the broker before taking state, then fence it while state
         // is held so approval and the durable stop have one ordering.

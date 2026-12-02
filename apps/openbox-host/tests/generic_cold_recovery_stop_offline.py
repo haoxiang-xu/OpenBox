@@ -1,0 +1,211 @@
+"""Stop during a stalled cold recovery, and per-mode cold-resume capability.
+
+Pinned real Codex / Claude ACP+CLI, local fixture model, stub executor, private
+state. No vendor service, account or credential; official mode is started under
+a Seatbelt profile that denies all non-loopback network.
+
+The stall is a real native barrier, not a Host hook. Claude: before the
+restart the chat's session transcript is replaced by a FIFO, so session/load
+blocks reading it (load stage exactly). Codex: the new tool-session Codex CLI
+processes are SIGSTOPped as soon as they appear after the cold start begins,
+so the adapter's native call blocks (initialize or thread/resume; the exact
+ACP request in flight is not observable from outside and is not claimed).
+Official mode is checked with Claude only: the official Codex child already
+runs under its own Seatbelt profile, which cannot be nested.
+
+Usage: generic_cold_recovery_stop_offline.py <openbox-host> [codex|claude ...]
+"""
+import json, os, signal, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import generic_cold_recovery_matrix_offline as m
+
+m.HOST = Path(sys.argv[1]).resolve()
+ENGINES = sys.argv[2:] or ['codex', 'claude']
+STOP_DEADLINE = 10.0  # a single stalled native RPC may otherwise hold for 120 s
+
+
+def codex_cli_pids():
+    out = subprocess.run(['/bin/ps', '-axo', 'pid=,command='], capture_output=True, text=True).stdout
+    return {int(l.split(None, 1)[0]) for l in out.splitlines()
+            if str(m.ASSETS / 'codex-v0.172.0') in l and 'sandbox-exec' not in l}
+
+
+def stall_codex_until(baseline, done, stopped):
+    while not done.is_set():
+        for pid in codex_cli_pids() - baseline - stopped:
+            try:
+                os.kill(pid, signal.SIGSTOP)
+                stopped.add(pid)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.005)
+
+
+def stall_history(h, sid):
+    if h.engine != 'claude':
+        return []
+    targets = [p for p in h.state.rglob('*.jsonl') if sid in p.name]
+    assert targets, 'native history store not found'
+    saved = []
+    for p in targets:
+        data = p.read_bytes()
+        p.rename(p.with_name(p.name + '.orig'))
+        os.mkfifo(p, 0o600)
+        saved.append((p, data))
+    return saved
+
+
+def unstall(h, saved):
+    for p, _ in saved:
+        try:  # wake any still-blocked reader so nothing hangs; never feeds data
+            fd = os.open(p, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError:
+            pass
+        p.unlink()
+        p.with_name(p.name + '.orig').rename(p)
+
+
+def timed_stop(h, ids):
+    t0 = time.monotonic()
+    try:
+        result = h.post('/v1/offline/cancel', ids)
+    except m.Refused as e:
+        result = {'refused': e.body}
+    return result, time.monotonic() - t0
+
+
+def stop_matrix(engine):
+    out = {}
+    with tempfile.TemporaryDirectory(prefix='pupu-cold-stop-') as tmp:
+        h = m.Harness(engine, tmp)
+        try:
+            h.launch()
+            start1, _, _, _ = h.turn('stall-chat', 1, 'allow', m.binding(1))
+            sid = start1['thread_id']
+            h.stop()
+            saved = stall_history(h, sid)
+            h.launch()
+            # chat B: an ordinary run waiting for approval on the same Host
+            _, ids_b, _, _ = h.turn('other-chat', 2, 'allow', m.binding(2), kill_on_approval=True)
+            # chat A: cold recovery that blocks on the native history barrier
+            ids_a = {'chat_id': 'stall-chat', 'run_id': '3' * 32}
+            box = {}
+            def start_a():
+                try:
+                    box['r'] = h.post('/v1/offline/start', {**ids_a, 'text': 'turn 3 marker', 'tool_binding': m.binding(3)})
+                except m.Refused as e:
+                    box['r'] = e
+            wire_before = len(h.model.requests)
+            done, stopped = threading.Event(), set()
+            if engine == 'codex':
+                staller = threading.Thread(target=stall_codex_until, args=(codex_cli_pids(), done, stopped), daemon=True)
+                staller.start()
+            t = threading.Thread(target=start_a)
+            t.start()
+            time.sleep(3)
+            assert t.is_alive(), f'cold start was not stalled by the native barrier: {box}'
+            # 1. Stop of another chat is not blocked by A's stalled recovery
+            result_b, took_b = timed_stop(h, ids_b)
+            assert took_b < STOP_DEADLINE, f'Stop of other chat blocked {took_b:.1f}s: {result_b}'
+            assert result_b.get('status') == 'cancelled', result_b
+            out['stop_other_chat'] = {'seconds': round(took_b, 2), **result_b}
+            assert t.is_alive(), 'stopping chat B disturbed chat A'
+            # 2. Stop of the stalled recovery itself returns promptly and fences dispatch
+            result_a, took_a = timed_stop(h, ids_a)
+            assert took_a < STOP_DEADLINE, f'Stop of stalled recovery blocked {took_a:.1f}s: {result_a}'
+            assert result_a == {'schema': 'openbox.offline.cancel.v1', 'status': 'cancelled',
+                                'cleanup': 'confirmed', 'effects': 'unchanged'}, result_a
+            t.join(timeout=STOP_DEADLINE)
+            assert not t.is_alive() and isinstance(box.get('r'), m.Refused), box
+            assert 'OPENBOX_CANCELLED_BEFORE_DISPATCH' in box['r'].body, box['r'].body
+            out['stop_stalled_recovery'] = {'seconds': round(took_a, 2), **result_a}
+            done.set()
+            for pid in stopped:  # Stop must already have killed them; resume any survivor
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                    out.setdefault('survivors', []).append(pid)
+                except ProcessLookupError:
+                    pass
+            assert 'survivors' not in out, f'stalled native processes survived Stop: {out["survivors"]}'
+            if engine == 'codex':
+                assert stopped, 'no Codex CLI process was stalled'
+                out['stalled_codex_processes'] = len(stopped)
+            unstall(h, saved)
+            time.sleep(2)
+            assert all('turn 3 marker' not in m.wire_text(r) for r in h.model.requests[wire_before:]), 'cancelled recovery reached the model'
+            st = h.saved()
+            assert ids_a['run_id'] not in st['runs'], 'cancelled pre-dispatch start left a run record'
+            assert st['threads']['stall-chat'] == sid
+            # repeated Stop is idempotent; the cancelled run ID cannot be started again
+            again, _ = timed_stop(h, ids_a)
+            assert again == result_a, again
+            h.refused('/v1/offline/start', {**ids_a, 'text': 'turn 3 marker', 'tool_binding': m.binding(3)},
+                      'OPENBOX_CANCELLED_BEFORE_DISPATCH')
+            # B stays stopped with an uncertain outcome; nothing re-dispatches
+            assert h.post('/v1/offline/poll', ids_b)['state'] == 'unknown'
+            # 3. the chat still recovers afterwards with a new run, same native session
+            start4, _, _, _ = h.turn('stall-chat', 4, 'allow', m.binding(4))
+            assert start4['thread_id'] == sid
+            out['recovers_after_stop'] = True
+        finally:
+            h.close()
+    return out
+
+
+def capability(engine):
+    """Instance capability matches what each Host mode admits."""
+    results = {}
+    with tempfile.TemporaryDirectory(prefix='pupu-cold-cap-') as tmp:
+        h = m.Harness(engine, tmp)
+        try:
+            h.launch()
+            caps = h.post('/v1/offline/capabilities', {})
+            assert caps['pupu_tools_cold_resume'] == 1, caps
+            results['pupu_chat'] = caps['pupu_tools_cold_resume']
+        finally:
+            h.close()
+    if engine != 'claude':
+        results['official_chat'] = 'NOT_RUN (nested Seatbelt; mode covered with Claude)'
+        one_shot = json.loads(subprocess.run([str(m.HOST), '--offline-capabilities'], capture_output=True, text=True, check=True).stdout)
+        results['one_shot_binary'] = one_shot['pupu_tools_cold_resume']
+        return results
+    with tempfile.TemporaryDirectory(prefix='pupu-cold-official-') as tmp:
+        root = Path(tmp) / 'official'
+        root.mkdir(mode=0o700)
+        profile = '(version 1)(allow default)(deny network*)(allow network-outbound (remote ip "localhost:*"))(allow network-inbound (local ip "localhost:*"))'
+        argv = ['/usr/bin/sandbox-exec', '-p', profile, str(m.HOST), '--official-chat-acp', engine, str(root),
+                str(m.ASSETS), str(m.NODE) if engine == 'codex' else '-', '--chat-capabilities']
+        host = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            line = host.stdout.readline()
+            if not line:
+                raise RuntimeError('official host startup failed: ' + host.stderr.read()[:1000])
+            boot = json.loads(line)
+            h = m.Harness.__new__(m.Harness)
+            h.boot, h.model = boot, type('NoModel', (), {'requests': []})()
+            caps = h.post('/v1/offline/capabilities', {})
+            assert caps['pupu_tools_cold_resume'] == 0, caps
+            results['official_chat'] = caps['pupu_tools_cold_resume']
+        finally:
+            os.killpg(host.pid, signal.SIGTERM)
+            try:
+                host.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(host.pid, signal.SIGKILL)
+                host.wait(timeout=5)
+    one_shot = json.loads(subprocess.run([str(m.HOST), '--offline-capabilities'], capture_output=True, text=True, check=True).stdout)
+    results['one_shot_binary'] = one_shot['pupu_tools_cold_resume']
+    return results
+
+
+failed = False
+for engine in ENGINES:
+    for name, fn in (('capability', capability), ('stop', stop_matrix)):
+        try:
+            print(json.dumps({'engine': engine, 'case': name, 'result': 'PASS', **fn(engine)}), flush=True)
+        except Exception as e:
+            failed = True
+            print(json.dumps({'engine': engine, 'case': name, 'result': 'FAIL', 'error': f'{type(e).__name__}: {e}'[:2000]}), flush=True)
+sys.exit(1 if failed else 0)
