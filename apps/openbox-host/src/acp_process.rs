@@ -155,6 +155,15 @@ fn configure_owned_broker_timeout(
 }
 impl Process {
     pub async fn spawn(config: ProcessConfig) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
+        Self::spawn_observed(config, None).await
+    }
+    /// Like `spawn`, and publishes the new process group ID to `group` as soon
+    /// as the child exists, so a caller that drops this future mid-initialize
+    /// can still verify that the (killed) group is gone.
+    pub async fn spawn_observed(
+        config: ProcessConfig,
+        group: Option<&std::sync::Mutex<Option<u32>>>,
+    ) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err("offline ACP requires macOS arm64".into());
         }
@@ -341,6 +350,9 @@ impl Process {
         );
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         let pid = child.id().ok_or("missing PID")?;
+        if let Some(group) = group {
+            *group.lock().expect("process group sink") = Some(pid);
+        }
         let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("missing stdin")?));
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));

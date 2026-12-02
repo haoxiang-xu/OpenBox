@@ -215,16 +215,21 @@ pub struct AcpSessions {
     /// running, i.e. native history replayed by `session/load`. They are counted
     /// for evidence and never attributed to a run, approval or receipt.
     load_replay: Mutex<HashMap<String, Value>>,
-    /// Starts that have not yet reached the dispatch fence, by chat. Stop of
-    /// such a start never waits for the admission lock or a native RPC.
+    /// Starts that have not yet reached the dispatch fence, by run ID,
+    /// registered before waiting for admission. Stop of such a start never
+    /// waits for the admission lock or a native RPC.
     pending_starts: Mutex<HashMap<String, PendingStart>>,
+    /// Process group of the owned ACP process a pending start spawned, by run
+    /// ID, recorded synchronously when spawn returns so a dropped start can
+    /// still verify that its group exited.
+    spawned_groups: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<Option<u32>>>>>,
     /// Stop results for starts cancelled before dispatch, by run ID.
     cancelled_starts: Mutex<HashMap<String, Value>>,
     /// Serializes Stop requests without depending on admission.
     cancel_lock: Mutex<()>,
 }
 struct PendingStart {
-    rid: String,
+    chat: String,
     cancel: tokio::sync::watch::Sender<bool>,
     cancelled: bool,
     /// Set at the dispatch fence or when the start finished: from then on Stop
@@ -232,6 +237,19 @@ struct PendingStart {
     closed: bool,
 }
 const CANCELLED_BEFORE_DISPATCH: &str = "OPENBOX_CANCELLED_BEFORE_DISPATCH";
+/// Wait until a process group no longer exists (ESRCH), for at most 5 s.
+async fn process_group_gone(pgid: u32) -> bool {
+    for _ in 0..100 {
+        let alive = unsafe { libc::kill(-(pgid as i32), 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+        if !alive {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+const MAX_STOP_TOMBSTONES: usize = 4096;
 fn cancel_response(status: &str, cleanup: &str, effects: &str) -> Value {
     json!({"schema":"openbox.offline.cancel.v1","status":status,"cleanup":cleanup,"effects":effects})
 }
@@ -884,6 +902,7 @@ impl AcpSessions {
             can_load,
             load_replay: Mutex::new(HashMap::new()),
             pending_starts: Mutex::new(HashMap::new()),
+            spawned_groups: std::sync::Mutex::new(HashMap::new()),
             cancelled_starts: Mutex::new(HashMap::new()),
             cancel_lock: Mutex::new(()),
         });
@@ -944,25 +963,86 @@ impl AcpSessions {
         reasoning_effort: Option<&str>,
         prompt_parts: Vec<crate::prompt_parts::PromptPart>,
     ) -> Result<Value, String> {
-        let _guard = self.admission.lock().await;
+        // Register before waiting for admission: a start queued behind another
+        // chat's long recovery must still be stoppable.
+        let (cancel, mut cancelled_rx) = tokio::sync::watch::channel(false);
+        let registered = {
+            let mut pending = self.pending_starts.lock().await;
+            if pending.contains_key(rid) {
+                false
+            } else {
+                pending.insert(
+                    rid.to_owned(),
+                    PendingStart {
+                        chat: chat.to_owned(),
+                        cancel,
+                        cancelled: false,
+                        closed: false,
+                    },
+                );
+                true
+            }
+        };
+        let guard = tokio::select! {
+            guard = self.admission.lock() => Some(guard),
+            _ = cancelled_rx.wait_for(|cancelled| *cancelled), if registered => None,
+        };
+        let Some(_guard) = guard else {
+            // Stopped while queued: nothing was started.
+            self.cancelled_starts.lock().await.insert(
+                rid.to_owned(),
+                cancel_response("cancelled", "not_applicable", "unchanged"),
+            );
+            self.pending_starts.lock().await.remove(rid);
+            return Err(CANCELLED_BEFORE_DISPATCH.into());
+        };
+        let result = self
+            .start_admitted(
+                registered,
+                cancelled_rx,
+                chat,
+                text,
+                rid,
+                model_id,
+                tool_id,
+                skill,
+                tool_binding,
+                reasoning_effort,
+                prompt_parts,
+            )
+            .await;
+        if registered {
+            self.pending_starts.lock().await.remove(rid);
+        }
+        self.spawned_groups
+            .lock()
+            .expect("spawned groups")
+            .remove(rid);
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn start_admitted(
+        self: &Arc<Self>,
+        registered: bool,
+        mut cancelled_rx: tokio::sync::watch::Receiver<bool>,
+        chat: &str,
+        text: &str,
+        rid: &str,
+        model_id: Option<&str>,
+        tool_id: Option<&str>,
+        skill: Option<SkillSnapshot>,
+        tool_binding: Option<crate::generic_broker::ToolBinding>,
+        reasoning_effort: Option<&str>,
+        prompt_parts: Vec<crate::prompt_parts::PromptPart>,
+    ) -> Result<Value, String> {
         if self.cancelled_starts.lock().await.contains_key(rid) {
             return Err(CANCELLED_BEFORE_DISPATCH.into());
         }
         let existed = self.generic_processes.lock().await.contains_key(chat);
         let had_thread = self.state.lock().await.threads.contains_key(chat);
-        let (cancel, mut cancelled_rx) = tokio::sync::watch::channel(false);
-        self.pending_starts.lock().await.insert(
-            chat.to_owned(),
-            PendingStart {
-                rid: rid.to_owned(),
-                cancel,
-                cancelled: false,
-                closed: false,
-            },
-        );
         // Stop before the dispatch fence drops the start at its current await
-        // (process spawn, session/load or a config RPC). Dropping kills a
-        // half-spawned child (kill_on_drop); owned processes are cleaned below.
+        // (process spawn, session/load or a config RPC). A dropped owned
+        // process kills its process group; it is verified below.
         let result = tokio::select! {
             result = self.start_inner(
                 chat,
@@ -975,18 +1055,24 @@ impl AcpSessions {
                 reasoning_effort,
                 prompt_parts,
             ) => result,
-            _ = cancelled_rx.wait_for(|cancelled| *cancelled) => Err(CANCELLED_BEFORE_DISPATCH.into()),
+            _ = cancelled_rx.wait_for(|cancelled| *cancelled), if registered => Err(CANCELLED_BEFORE_DISPATCH.into()),
         };
         let cancelled = {
             let mut pending = self.pending_starts.lock().await;
-            match pending.get_mut(chat) {
-                Some(entry) if entry.rid == rid => {
+            match pending.get_mut(rid) {
+                Some(entry) if registered => {
                     entry.closed = true;
                     entry.cancelled && result.is_err()
                 }
                 _ => false,
             }
         };
+        let had_slot = self
+            .generic_processes
+            .lock()
+            .await
+            .get(chat)
+            .is_some_and(|(run, _, _)| run == rid);
         let mut cleanup = Ok(());
         if result.is_err() && !existed {
             if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
@@ -1005,20 +1091,34 @@ impl AcpSessions {
                 self.save(&state)?;
             }
             drop(state);
-            self.cancelled_starts.lock().await.insert(
-                rid.to_owned(),
+            let spawned = self
+                .spawned_groups
+                .lock()
+                .expect("spawned groups")
+                .get(rid)
+                .and_then(|group| *group.lock().expect("process group sink"));
+            let outcome = if had_slot {
                 if cleanup.is_ok() {
                     cancel_response("cancelled", "confirmed", "unchanged")
                 } else {
                     cancel_response("unknown", "unconfirmed", "unchanged")
-                },
-            );
+                }
+            } else if let Some(pgid) = spawned {
+                // Dropped between spawn and ownership registration: the
+                // process Drop killed the group; confirm it is gone.
+                if process_group_gone(pgid).await {
+                    cancel_response("cancelled", "confirmed", "unchanged")
+                } else {
+                    cancel_response("unknown", "unconfirmed", "unchanged")
+                }
+            } else {
+                cancel_response("cancelled", "not_applicable", "unchanged")
+            };
+            self.cancelled_starts
+                .lock()
+                .await
+                .insert(rid.to_owned(), outcome);
         }
-        let mut pending = self.pending_starts.lock().await;
-        if pending.get(chat).is_some_and(|entry| entry.rid == rid) {
-            pending.remove(chat);
-        }
-        drop(pending);
         cleanup?;
         result
     }
@@ -1219,7 +1319,12 @@ impl AcpSessions {
         let process = if tool_binding.is_some() {
             let mut process_config = self.process_config.clone();
             process_config.owned_broker = true;
-            let (child, rx) = Process::spawn(process_config)
+            let group = Arc::new(std::sync::Mutex::new(None));
+            self.spawned_groups
+                .lock()
+                .expect("spawned groups")
+                .insert(rid.to_owned(), group.clone());
+            let (child, rx) = Process::spawn_observed(process_config, Some(&group))
                 .await
                 .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED")?;
             if rebind
@@ -1563,8 +1668,8 @@ impl AcpSessions {
             // already arrived. Nothing is sent to the model before this point.
             {
                 let mut pending = self.pending_starts.lock().await;
-                if let Some(entry) = pending.get_mut(chat)
-                    && entry.rid == rid
+                if let Some(entry) = pending.get_mut(rid)
+                    && entry.chat == chat
                 {
                     if entry.cancelled {
                         return Err(CANCELLED_BEFORE_DISPATCH.into());
@@ -1891,22 +1996,19 @@ impl AcpSessions {
         Ok(out)
     }
     pub async fn cancel(&self, chat: &str, rid: &str) -> Result<Value, String> {
-        // Serialize against admission and other cancels. A start must have recorded
-        // its ownership before Stop can choose which process it may terminate.
         // Stop must not wait for a start that holds admission across native
         // RPCs (process spawn, session/load, configuration). Stops serialize
         // among themselves only. A start that has not reached the dispatch
         // fence is cancelled through its pending entry; a recorded run is
         // stopped through its owned process below.
-        let _cancel = self.cancel_lock.lock().await;
         let response = cancel_response;
         if let Some(previous) = self.cancelled_starts.lock().await.get(rid) {
             return Ok(previous.clone());
         }
         let pre_dispatch = {
             let mut pending = self.pending_starts.lock().await;
-            match pending.get_mut(chat) {
-                Some(entry) if entry.rid == rid && !entry.closed => {
+            match pending.get_mut(rid) {
+                Some(entry) if entry.chat == chat && !entry.closed => {
                     entry.cancelled = true;
                     let _ = entry.cancel.send(true);
                     true
@@ -1915,18 +2017,13 @@ impl AcpSessions {
             }
         };
         if pre_dispatch {
+            // Not under cancel_lock: waiting here must not delay other Stops.
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
             loop {
                 if let Some(result) = self.cancelled_starts.lock().await.get(rid) {
                     return Ok(result.clone());
                 }
-                let still_pending = self
-                    .pending_starts
-                    .lock()
-                    .await
-                    .get(chat)
-                    .is_some_and(|entry| entry.rid == rid);
-                if !still_pending {
+                if !self.pending_starts.lock().await.contains_key(rid) {
                     break;
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -1934,6 +2031,25 @@ impl AcpSessions {
                     return Ok(response("unknown", "unconfirmed", "unchanged"));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            if let Some(result) = self.cancelled_starts.lock().await.get(rid) {
+                return Ok(result.clone());
+            }
+        }
+        let _cancel = self.cancel_lock.lock().await;
+        {
+            // Stop for a run this Host has never seen (its start may still be
+            // in flight to the Host): remember it so that start is refused.
+            let state = self.state.lock().await;
+            if !state.runs.contains_key(rid) && !self.pending_starts.lock().await.contains_key(rid)
+            {
+                let mut tombstones = self.cancelled_starts.lock().await;
+                if tombstones.len() >= MAX_STOP_TOMBSTONES {
+                    return Err("unknown run".into());
+                }
+                let result = response("cancelled", "not_applicable", "unchanged");
+                tombstones.insert(rid.to_owned(), result.clone());
+                return Ok(result);
             }
         }
         // No broker operation takes the run-state lock while holding its own
@@ -1957,6 +2073,55 @@ impl AcpSessions {
                 return Ok(response("already_terminal", "not_applicable", "unknown"));
             }
             let sid = string(run, "thread_id").to_owned();
+            if string(run, "state") == "starting" {
+                // Past the dispatch fence but before the prompt: the start sees
+                // the state change and never prompts, so nothing was sent.
+                if let Some(lab) = &lab {
+                    lab.finish().await;
+                }
+                let run = state.runs.get_mut(rid).expect("checked");
+                run["state"] = json!("failed");
+                run["error"] = json!(CANCELLED_BEFORE_DISPATCH);
+                run["no_request_sent"] = json!(true);
+                run["approval"] = Value::Null;
+                self.save(&state)?;
+                drop(state);
+                let slot = {
+                    let mut processes = self.generic_processes.lock().await;
+                    if processes.get(chat).is_some_and(|(run, _, _)| run == rid) {
+                        processes.remove(chat)
+                    } else {
+                        None
+                    }
+                };
+                let cleanup = match slot {
+                    Some((_, process, task)) => {
+                        task.abort();
+                        let _ = task.await;
+                        if process.shutdown().await.is_ok() {
+                            "confirmed"
+                        } else {
+                            "unconfirmed"
+                        }
+                    }
+                    None => "unconfirmed",
+                };
+                let result = response(
+                    if cleanup == "confirmed" {
+                        "cancelled"
+                    } else {
+                        "unknown"
+                    },
+                    cleanup,
+                    "unchanged",
+                );
+                let mut state = self.state.lock().await;
+                if let Some(run) = state.runs.get_mut(rid) {
+                    run["cancel_result"] = result.clone();
+                }
+                self.save(&state)?;
+                return Ok(result);
+            }
             let snapshot = if let Some(lab) = &lab {
                 lab.finish().await;
                 lab.poll(chat, rid).await.ok()

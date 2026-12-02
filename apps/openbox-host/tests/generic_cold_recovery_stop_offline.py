@@ -27,8 +27,11 @@ STOP_DEADLINE = 10.0  # a single stalled native RPC may otherwise hold for 120 s
 
 def codex_cli_pids():
     out = subprocess.run(['/bin/ps', '-axo', 'pid=,command='], capture_output=True, text=True).stdout
+    # Only processes executing the pinned Codex binary itself (not e.g. the
+    # Host's shasum digest check, whose argv merely names the binary).
+    prefix = str(m.ASSETS / 'codex-v0.172.0' / 'codex-aarch64-apple-darwin')
     return {int(l.split(None, 1)[0]) for l in out.splitlines()
-            if str(m.ASSETS / 'codex-v0.172.0') in l and 'sandbox-exec' not in l}
+            if len(l.split(None, 1)) == 2 and l.split(None, 1)[1].startswith(prefix)}
 
 
 def stall_codex_until(baseline, done, stopped):
@@ -106,6 +109,24 @@ def stop_matrix(engine):
             t.start()
             time.sleep(3)
             assert t.is_alive(), f'cold start was not stalled by the native barrier: {box}'
+            # 0. a start of a third chat queued behind A's stalled recovery is stoppable
+            ids_c = {'chat_id': 'queued-chat', 'run_id': '5' * 32}
+            def start_c():
+                try:
+                    box['c'] = h.post('/v1/offline/start', {**ids_c, 'text': 'turn 5 marker', 'tool_binding': m.binding(5)})
+                except m.Refused as e:
+                    box['c'] = e
+            tc = threading.Thread(target=start_c)
+            tc.start()
+            time.sleep(1)
+            assert tc.is_alive(), f'queued start did not queue: {box.get("c")}'
+            result_c, took_c = timed_stop(h, ids_c)
+            assert took_c < STOP_DEADLINE, f'Stop of queued start blocked {took_c:.1f}s: {result_c}'
+            assert result_c == {'schema': 'openbox.offline.cancel.v1', 'status': 'cancelled',
+                                'cleanup': 'not_applicable', 'effects': 'unchanged'}, result_c
+            tc.join(timeout=STOP_DEADLINE)
+            assert not tc.is_alive() and isinstance(box.get('c'), m.Refused) and 'OPENBOX_CANCELLED_BEFORE_DISPATCH' in box['c'].body, box.get('c')
+            out['stop_queued_start'] = {'seconds': round(took_c, 2), **result_c}
             # 1. Stop of another chat is not blocked by A's stalled recovery
             result_b, took_b = timed_stop(h, ids_b)
             assert took_b < STOP_DEADLINE, f'Stop of other chat blocked {took_b:.1f}s: {result_b}'
@@ -137,6 +158,10 @@ def stop_matrix(engine):
             assert all('turn 3 marker' not in m.wire_text(r) for r in h.model.requests[wire_before:]), 'cancelled recovery reached the model'
             st = h.saved()
             assert ids_a['run_id'] not in st['runs'], 'cancelled pre-dispatch start left a run record'
+            assert ids_c['run_id'] not in st['runs'] and 'queued-chat' not in st['threads'], 'stopped queued start ran'
+            assert all('turn 5 marker' not in m.wire_text(r) for r in h.model.requests), 'stopped queued start reached the model'
+            h.refused('/v1/offline/start', {**ids_c, 'text': 'turn 5 marker', 'tool_binding': m.binding(5)},
+                      'OPENBOX_CANCELLED_BEFORE_DISPATCH')
             assert st['threads']['stall-chat'] == sid
             # repeated Stop is idempotent; the cancelled run ID cannot be started again
             again, _ = timed_stop(h, ids_a)
