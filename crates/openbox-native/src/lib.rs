@@ -383,6 +383,14 @@ impl NativeModel {
             &call.call_id,
             &"0".repeat(DIGEST_HEX_LEN),
         ));
+        // The returned transcript must stay admissible for the next `run_turn`, so the
+        // new exchange is checked against the whole history now, not after execution.
+        // A provider call ID that repeats an earlier one is refused rather than renamed.
+        if !context::settled(&transcript) {
+            return Err(RunError::ModelOutput(
+                "tool call identity repeats an earlier call",
+            ));
+        }
         self.plan(&transcript, 0)?;
         transcript.pop();
 
@@ -602,15 +610,22 @@ fn check_window(show: &Value, window: u32) -> Result<(), RunError> {
             "the model num_ctx differs from the declared window",
         ));
     }
-    let trained = show
+    // The trained length must be readable: unknown is not proof the window is supported.
+    let lengths = show
         .get("model_info")
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
         .filter(|(key, _)| key.ends_with(".context_length"))
-        .filter_map(|(_, value)| value.as_u64())
-        .min();
-    if trained.is_some_and(|trained| u64::from(window) > trained) {
+        .map(|(_, value)| value.as_u64().filter(|length| *length > 0))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(RunError::ContextWindow(
+            "the model context length is not a positive integer",
+        ))?;
+    let trained = lengths.into_iter().min().ok_or(RunError::ContextWindow(
+        "the model context length is missing",
+    ))?;
+    if u64::from(window) > trained {
         return Err(RunError::ContextWindow(
             "the declared window exceeds the model context length",
         ));

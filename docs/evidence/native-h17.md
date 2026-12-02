@@ -40,8 +40,21 @@ M3 的 `openbox-context`（预算、估算、Trim、原文回查）已有固定 
 | `/api/show` 六种情形 | 只有唯一且相等、未超过模型长度的 `num_ctx` 通过 |
 | 首字节后停顿 | 约 10 s 后报 stalled，上游连接被关闭，未进入审批 |
 
+### 独立验收（a19be1f）两项 P2 的修正
+
+| 发现 | 修正 | 回归（在 a19be1f 源码上失败） |
+| --- | --- | --- |
+| F1 新调用复用历史 ID，本轮成功但返回的转写下轮被拒 | 审批前用完整转写检查 `settled`，重复 ID 报 `ModelOutput` | c1 完成后下一轮再给 c1：审批不可达、工具未执行、转写不变；另有不同 ID 的三轮控制，每次返回的转写都被重新接纳 |
+| F2 模型上限缺失或非法时窗口核对放行 | `*.context_length` 必须存在且全为正整数，否则 `ContextWindow` | 缺 `model_info`、非对象、空对象、无该键、字符串、负数、小数、0、混入 null 共 9 例拒绝；上限恰等于窗口的控制通过 |
+
+Host 手工核对：`/api/show` 只有 `num_ctx 8192` 而无 `model_info` 时以
+`ContextWindow("the model context length is missing")` 退出，不输出 bootstrap。
+
+已知取舍：重复 ID 选择拒绝而不是改写为内部 ID。若某 provider 每轮都返回固定 ID，
+多轮会在第二次工具调用时失败；届时再设计带 turn 域的内部身份并保留原生 ID 映射。
+
 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、
-`cargo test --workspace --locked` 全部通过，工作区 55 项测试。
+`cargo test --workspace --locked` 全部通过，工作区 57 项测试。
 
 OpenTUI 离线 PTY 全部七条路径（allow、deny、pending、inflight、wire、long approval、oversized）
 在容器内以真实 Bun 1.3 + OpenTUI 前端与 Rust Host 复跑通过；fixture 新增 `/api/show`。

@@ -323,6 +323,44 @@ async fn the_server_window_must_be_an_explicit_matching_num_ctx() {
             json!({"parameters": "num_ctx 8192", "model_info": {"qwen3.context_length": 4_096}}),
             false,
         ),
+        // F2: an unreadable trained length is not proof that the window is supported.
+        (json!({"parameters": "num_ctx 8192"}), false),
+        (
+            json!({"parameters": "num_ctx 8192", "model_info": []}),
+            false,
+        ),
+        (
+            json!({"parameters": "num_ctx 8192", "model_info": {}}),
+            false,
+        ),
+        (
+            json!({"parameters": "num_ctx 8192", "model_info": {"general.architecture": "qwen3"}}),
+            false,
+        ),
+        (
+            json!({"parameters": "num_ctx 8192", "model_info": {"qwen3.context_length": "40960"}}),
+            false,
+        ),
+        (
+            json!({"parameters": "num_ctx 8192", "model_info": {"qwen3.context_length": -1}}),
+            false,
+        ),
+        (
+            json!({"parameters": "num_ctx 8192", "model_info": {"qwen3.context_length": 40960.5}}),
+            false,
+        ),
+        (
+            json!({"parameters": "num_ctx 8192", "model_info": {"qwen3.context_length": 0}}),
+            false,
+        ),
+        (
+            json!({"parameters": "num_ctx 8192", "model_info": {"a.context_length": 40960, "b.context_length": null}}),
+            false,
+        ),
+        (
+            json!({"parameters": "num_ctx 8192", "model_info": {"qwen3.context_length": 8192}}),
+            true,
+        ),
     ];
     for (show, ok) in cases {
         let fixture = Fixture::start([], show.clone()).await;
@@ -332,4 +370,57 @@ async fn the_server_window_must_be_an_explicit_matching_num_ctx() {
             assert!(matches!(result, Err(RunError::ContextWindow(_))));
         }
     }
+}
+
+// F1: a provider call ID that repeats one in the history is refused before approval,
+// so every returned transcript stays admissible for the next `run_turn`.
+#[tokio::test]
+async fn a_new_call_reusing_a_history_id_is_refused_before_approval() {
+    let mut fixture = Fixture::start(
+        [
+            proposal("c1", "first"),
+            answer("one"),
+            proposal("c1", "second"),
+        ],
+        json!({}),
+    )
+    .await;
+    let model = fixture.model(32_768);
+    let token = CancellationToken::new();
+    let first = model.run("Hash first", &token, allow).await;
+    assert_eq!(first.result.unwrap(), "one");
+    let second = model
+        .run_turn(&first.transcript, "Hash second", &token, never)
+        .await;
+    assert!(
+        matches!(second.result, Err(RunError::ModelOutput(_))),
+        "{:?}",
+        second.result
+    );
+    assert!(second.tool.is_none());
+    assert_eq!(second.transcript, first.transcript);
+    assert_eq!(fixture.chats().len(), 3);
+}
+
+// Control for F1: distinct IDs over three runs, each returned transcript re-admitted.
+#[tokio::test]
+async fn three_runs_with_distinct_ids_each_re_admit_the_returned_transcript() {
+    let mut replies = Vec::new();
+    for turn in 0..3 {
+        replies.push(proposal(&format!("c{turn}"), &format!("t{turn}")));
+        replies.push(answer(&format!("a{turn}")));
+    }
+    let mut fixture = Fixture::start(replies, json!({})).await;
+    let model = fixture.model(32_768);
+    let token = CancellationToken::new();
+    let mut history = Vec::new();
+    for turn in 0..3 {
+        let report = model
+            .run_turn(&history, &format!("Hash t{turn}"), &token, allow)
+            .await;
+        assert_eq!(report.result.unwrap(), format!("a{turn}"));
+        history = report.transcript;
+        assert_eq!(history.len(), 4 * (turn + 1));
+    }
+    assert_eq!(fixture.chats().len(), 6);
 }
