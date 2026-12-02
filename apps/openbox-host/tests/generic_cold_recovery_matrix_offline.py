@@ -249,9 +249,9 @@ def run(engine):
                 'skill_added': ({'tool_binding': binding(2), 'skill_snapshot': skill_snapshot()}, RESTART),
                 'model_changed': ({'tool_binding': binding(2), 'model_id': 'other-model'}, RESTART),
             }
-            if run1['effective_config']['model']:
-                neg['effort_changed'] = ({'tool_binding': binding(2), 'model_id': run1['effective_config']['model'],
-                                          'reasoning_effort': 'not-the-pinned-effort'}, RESTART)
+            assert run1['effective_config']['model'], 'recoverable run must have a read-back model'
+            neg['effort_changed'] = ({'tool_binding': binding(2), 'model_id': run1['effective_config']['model'],
+                                      'reasoning_effort': 'not-the-pinned-effort'}, RESTART)
             for name, (extra, code) in neg.items():
                 try:
                     h.refused('/v1/offline/start', {**ids2, 'text': 'turn 2 marker', **extra}, code)

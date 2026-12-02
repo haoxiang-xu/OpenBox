@@ -605,6 +605,17 @@ fn recovery_identity(
         },
     }))
 }
+/// A completed run becomes a recovery generation only with a full identity and
+/// a read-back mode and model. A missing read-back would make the later
+/// equality check vacuous (null == null). Reasoning effort may be null: the
+/// adapter then exposes no effort option, which is itself what is compared.
+fn recoverable(run: &Value) -> bool {
+    string(run, "state") == "completed"
+        && run["recovery_identity"].is_object()
+        && run["effective_config"]["mode"].is_string()
+        && run["effective_config"]["model"].is_string()
+        && run_seq(run).is_some()
+}
 fn generation_digest(run: &Value) -> String {
     value_digest(
         &json!({"identity":run["recovery_identity"],"effective_config":run["effective_config"]}),
@@ -631,12 +642,9 @@ fn validate_recovery_state(s: &State) -> Result<(), String> {
         if generation.as_object().is_none_or(|g| g.len() != 4)
             || generation["generation"].as_u64().is_none_or(|n| n == 0)
             || string(run, "chat_id") != chat
-            || string(run, "state") != "completed"
+            || !recoverable(run)
             || string(run, "tool_id") != "__generic__"
-            || run_seq(run).is_none()
             || run.get("seq") != generation.get("seq")
-            || !run["recovery_identity"].is_object()
-            || !run["effective_config"].is_object()
             || generation["identity_digest"] != json!(generation_digest(run))
         {
             return Err("invalid recovery generation".into());
@@ -653,16 +661,20 @@ fn cold_generation(s: &State, chat: &str) -> Result<(Value, Value), String> {
         .runs
         .get(string(generation, "run_id"))
         .ok_or(RESTART_REQUIRED)?;
+    // A later run that provably sent nothing to the native session does not
+    // change it; any other later run (failed after dispatch, unknown, running)
+    // means the generation is no longer the latest settled native state.
     let latest = s
         .runs
         .values()
         .filter(|r| string(r, "chat_id") == chat)
+        .filter(|r| !(string(r, "state") == "failed" && r["no_request_sent"] == true))
         .filter_map(run_seq)
         .max();
     if latest.is_none()
         || latest != run_seq(run)
         || string(run, "chat_id") != chat
-        || string(run, "state") != "completed"
+        || !recoverable(run)
         || generation["identity_digest"] != json!(generation_digest(run))
     {
         return Err(RESTART_REQUIRED.into());
@@ -1246,12 +1258,13 @@ impl AcpSessions {
                             .unwrap_or_else(|| json!({})),
                     );
                 }
-                // A completed generation always has at least one user turn. An
-                // adapter that "loads" a session without replaying any of it has
-                // lost or never found the native history (observed with Codex
-                // when its history stores are missing); refuse before any prompt
-                // rather than continue an empty native thread under the old ID.
-                if cold.is_some()
+                // Every bound chat already has at least one user turn. An adapter
+                // that "loads" a session without replaying any of it has lost or
+                // never found the native history (observed with Codex when its
+                // history stores are missing). Refuse before any prompt on every
+                // generic rebind, warm or cold: a warm turn that continued an
+                // empty thread would otherwise become a recoverable generation.
+                if rebind
                     && native_load
                         .as_ref()
                         .and_then(|v| v["user_message_chunk"].as_u64())
@@ -1688,9 +1701,7 @@ impl AcpSessions {
                 r["approval"] = Value::Null;
             }
             if let Some(r) = s.runs.get(&rid)
-                && string(r, "state") == "completed"
-                && r["recovery_identity"].is_object()
-                && r["effective_config"].is_object()
+                && recoverable(r)
                 && let Some(seq) = run_seq(r)
             {
                 let digest = generation_digest(r);
@@ -3082,6 +3093,32 @@ mod cold_recovery_tests {
         s.runs.get_mut(&"1".repeat(32)).unwrap()["effective_config"]["mode"] = json!("full-access");
         assert_eq!(cold_generation(&s, "chat").unwrap_err(), RESTART_REQUIRED);
         assert!(validate_recovery_state(&s).is_err());
+    }
+
+    #[test]
+    fn missing_read_back_is_not_recoverable_and_preprompt_failures_do_not_block() {
+        let mut s = state();
+        completed(&mut s, "chat", &"1".repeat(32), "read-only");
+        let run = s.runs[&"1".repeat(32)].clone();
+        assert!(recoverable(&run));
+        for field in ["mode", "model"] {
+            let mut bad = run.clone();
+            bad["effective_config"][field] = Value::Null;
+            assert!(!recoverable(&bad), "{field}");
+        }
+        let mut no_effort = run.clone();
+        no_effort["effective_config"]["reasoning_effort"] = Value::Null;
+        assert!(recoverable(&no_effort));
+        // A later run that provably sent nothing leaves the generation usable.
+        let mut nothing_sent = run.clone();
+        s.next_seq += 1;
+        nothing_sent["seq"] = json!(s.next_seq);
+        nothing_sent["state"] = json!("failed");
+        nothing_sent["no_request_sent"] = json!(true);
+        s.runs.insert("3".repeat(32), nothing_sent);
+        assert!(cold_generation(&s, "chat").is_ok());
+        s.runs.get_mut(&"3".repeat(32)).unwrap()["no_request_sent"] = json!(false);
+        assert!(cold_generation(&s, "chat").is_err());
     }
 
     #[test]

@@ -29,7 +29,12 @@ CASES = {
     'skill_added': lambda h, sid: {'skill_snapshot': m.skill_snapshot()},
     'model_changed': lambda h, sid: {'model_id': 'other-model'},
     'native_history_missing': lambda h, sid: hide_history(h, sid) or {},
+    # History lost while the same Host keeps running: the next (warm) turn also
+    # spawns a new process and loads the session, and must not continue an
+    # empty native thread (which would then become a recoverable generation).
+    'native_history_missing_hot': lambda h, sid: hide_history(h, sid) or {},
 }
+HOT = {'native_history_missing_hot'}
 
 
 def case(engine, name):
@@ -38,9 +43,11 @@ def case(engine, name):
         try:
             h.launch()
             start, _, _, _ = h.turn('chat', 1, 'allow', m.binding(1))
-            h.stop()
+            if name not in HOT:
+                h.stop()
             extra = CASES[name](h, start['thread_id'])
-            h.launch()
+            if name not in HOT:
+                h.launch()
             before = len(h.model.requests)
             body = {'chat_id': 'chat', 'run_id': '2' * 32, 'text': 'turn 2 marker', 'tool_binding': m.binding(2), **extra}
             try:
