@@ -3,6 +3,11 @@
 本轮没有改动 Python/PuPu 的 producer 或 consumer。以下区分 M0 已实现接口和后续设计合同。
 Python 与 Rust 的持久化、provider wire、Protobuf 尚未做兼容性承诺。
 
+**编号规则（H01，2026-12-02）。** BC/SEQ/AC 是全项目共用账本。平台与 PuPu 线按顺序分配
+AC-001–099；原生 Rust 线新增的验收项从 AC-101 起分配，避免两条线并行时撞号。
+原生 M3 的预算/Trim 对照原记作 AC-053，与平台 PuPu Core 工具桥 AC-053 冲突，现改为 AC-101。
+平台的 AC-053 保持不变。BC/SEQ 的新增编号在两线合并前先在本节登记占用。
+
 ## BC-001：实验台 → 本地场景驱动器（M0 已实现）
 
 - Producer：终端按键或 headless 测试；consumer：同一 `App`。
@@ -128,7 +133,7 @@ source IDs/range、revision、config、generation、原文引用和 usage。保�
 配置重注入状态；原文回取权限和 retention 需真实可用。原文与完成事实不因压缩删除或改写。
 M3 的输入是单个完整原始历史快照和固定开销，由内存借用确保 view 与原文同寿命。
 输出携带保留消息、实际估算、归档标记和只读 source ID 回查；两个视图可以共用原文。
-AC-053（VERIFIED）：以固定 Unchain trim 生成的视图、估算、归档 ID 和回查页做精确对照。
+AC-101（VERIFIED，原生线原编号 AC-053）：以固定 Unchain trim 生成的视图、估算、归档 ID 和回查页做精确对照。
 另验跨轮并行调用、未结算调用、无合法切点、错误引用、派生输入和 Unicode 分页。
 见 [M3 验收](evidence/native-m3.md)。
 

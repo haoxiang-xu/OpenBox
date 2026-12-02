@@ -87,8 +87,8 @@ openbox-execution/openbox-native` 的各自已验入口。
 当前两套 TUI 为 `apps/openbox-tui` 和 `apps/openbox-native-tui`，生命周期也不同。
 前者通用 Host 支持 detach/查询，后者由 UI 拥有单次 Host。先建立能力映射再合并入口。
 
-**AC-053 重号。** 原生是预算/Trim 对照，平台是 PuPu Core 工具桥。合并前暂以
-`native/AC-053`、`platform/AC-053` 引用，再分配无冲突编号并更新所有引用。
+**AC-053 重号（H01 已处理，2026-12-02）。** 原生的预算/Trim 对照改为 `AC-101`，平台 PuPu Core
+工具桥保留 `AC-053`。原生线以后新增的 AC 从 101 起编号，规则写在 contracts.md 开头。
 插件工单编号继续带 `#426/` 或 `#429/` 前缀。
 
 未提交源码按文件清单、base SHA、哈希和 before/after 比较接收。PuPu 树含数千个未跟踪
