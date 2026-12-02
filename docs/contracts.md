@@ -142,6 +142,17 @@ source IDs/range、revision、config、generation、原文引用和 usage。保�
 M3 的输入是单个完整原始历史快照和固定开销，由内存借用确保 view 与原文同寿命。
 输出携带保留消息、实际估算、归档标记和只读 source ID 回查；两个视图可以共用原文。
 AC-101（VERIFIED，原生线原编号 AC-053）：以固定 Unchain trim 生成的视图、估算、归档 ID 和回查页做精确对照。
+
+AC-103（VERIFIED，离线，H17）：原生 Ollama run 以 canonical 转写为唯一来源，每次模型请求前用 `trim` 按
+provider 窗口（输出保留 = `num_predict` 256，余量按 Unchain 默认）规划视图，再按封闭形状集转为 genai 消息；
+工具定义作为固定开销计入首轮。放不下当前轮时请求前失败；续轮放不下时在审批前失败，工具不执行。
+run 返回完整未裁剪转写（含已结算的工具往返），`run_turn` 接续它；历史须每个调用恰有一个后续结果。
+genai 0.7.6 的 Ollama adapter 不发送 `num_ctx`，`extra_body` 亦被忽略，因此窗口只能由服务端 Modelfile
+保证：Host 启动时经 `/api/show` 要求唯一且相等的 `num_ctx`，且模型 `*.context_length` 存在、均为正整数、
+不小于声明窗口；任一项缺失或无法解析都拒绝启动。新工具调用的 ID 若与历史重复，在审批前拒绝，
+保证返回的转写总能被下一次 `run_turn` 接纳。
+估算仍是 Unchain P0 字符/字节规则，不是 tokenizer；与 provider `prompt_eval_count` 的校准留待真实模型窗口。
+见 [H17 记录](evidence/native-h17.md)。
 另验跨轮并行调用、未结算调用、无合法切点、错误引用、派生输入和 Unicode 分页。
 见 [M3 验收](evidence/native-m3.md)。
 

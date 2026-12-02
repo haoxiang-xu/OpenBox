@@ -46,9 +46,15 @@ pub(crate) struct Limits {
     pub response: usize,
 }
 
+/// Once the upstream has started answering, it must keep sending. Ollama only
+/// starts a non-streaming answer after generation finishes, so time before the
+/// first byte stays under the client's overall timeout; a gap after it is a stall.
+const RESPONSE_IDLE: Duration = Duration::from_secs(10);
+
 pub(crate) struct Relay {
     addr: SocketAddr,
     response_exceeded: Arc<AtomicBool>,
+    response_stalled: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -63,6 +69,8 @@ impl Relay {
         let addr = listener.local_addr()?;
         let response_exceeded = Arc::new(AtomicBool::new(false));
         let flag = response_exceeded.clone();
+        let response_stalled = Arc::new(AtomicBool::new(false));
+        let stalled = response_stalled.clone();
         let task = tokio::spawn(async move {
             // One connection only. A non-loopback peer cannot reach a loopback
             // listener, but check anyway rather than rely on the bind address.
@@ -78,11 +86,12 @@ impl Relay {
             else {
                 return;
             };
-            relay(client, server, limits, &flag).await;
+            relay(client, server, limits, &flag, &stalled).await;
         });
         Ok(Self {
             addr,
             response_exceeded,
+            response_stalled,
             task,
         })
     }
@@ -95,6 +104,12 @@ impl Relay {
     /// Set before the relay releases any socket (see the module notes).
     pub(crate) fn response_exceeded(&self) -> bool {
         self.response_exceeded.load(Ordering::SeqCst)
+    }
+
+    /// True once the upstream went silent for `RESPONSE_IDLE` after its first byte.
+    /// Set before the relay releases any socket, like `response_exceeded`.
+    pub(crate) fn response_stalled(&self) -> bool {
+        self.response_stalled.load(Ordering::SeqCst)
     }
 }
 
@@ -112,14 +127,31 @@ enum Pump {
 
 /// Both sockets close on return. `response_over` is set before that if the upstream
 /// crossed its limit.
-async fn relay(client: TcpStream, server: TcpStream, limits: Limits, response_over: &AtomicBool) {
+async fn relay(
+    client: TcpStream,
+    server: TcpStream,
+    limits: Limits,
+    response_over: &AtomicBool,
+    response_stalled: &AtomicBool,
+) {
     let _ = client.set_nodelay(true);
     let _ = server.set_nodelay(true);
     let (client_read, client_write) = client.into_split();
     let (server_read, server_write) = server.into_split();
     let request_over = AtomicBool::new(false);
-    let up = pump(client_read, server_write, limits.request, &request_over);
-    let down = pump(server_read, client_write, limits.response, response_over);
+    let request_stalled = AtomicBool::new(false);
+    let up = pump(
+        client_read,
+        server_write,
+        (limits.request, &request_over),
+        (None, &request_stalled),
+    );
+    let down = pump(
+        server_read,
+        client_write,
+        (limits.response, response_over),
+        (Some(RESPONSE_IDLE), response_stalled),
+    );
     tokio::pin!(up, down);
     tokio::select! {
         _ = &mut down => {}
@@ -134,8 +166,14 @@ async fn relay(client: TcpStream, server: TcpStream, limits: Limits, response_ov
 
 /// Copies bytes until EOF. It never writes a chunk that would take the running total
 /// past `limit`; such a chunk is discarded, `over` is set while `to` is still open,
-/// and the copy ends.
-async fn pump<R, W>(mut from: R, mut to: W, limit: usize, over: &AtomicBool) -> Pump
+/// and the copy ends. With `idle`, a gap longer than that after the first byte sets
+/// `stalled` (also while `to` is open) and ends the copy.
+async fn pump<R, W>(
+    mut from: R,
+    mut to: W,
+    (limit, over): (usize, &AtomicBool),
+    (idle, stalled): (Option<Duration>, &AtomicBool),
+) -> Pump
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -143,7 +181,18 @@ where
     let mut buf = vec![0; CHUNK];
     let mut total = 0usize;
     loop {
-        let n = match from.read(&mut buf).await {
+        let read = from.read(&mut buf);
+        let read = match idle.filter(|_| total > 0) {
+            Some(idle) => match timeout(idle, read).await {
+                Ok(read) => read,
+                Err(_) => {
+                    stalled.store(true, Ordering::SeqCst);
+                    return Pump::Failed;
+                }
+            },
+            None => read.await,
+        };
+        let n = match read {
             Ok(0) => {
                 let _ = to.shutdown().await;
                 return Pump::Eof;
@@ -174,7 +223,7 @@ mod tests {
         let over = AtomicBool::new(false);
         let mut sink = Vec::new();
         assert!(matches!(
-            pump(source, &mut sink, 99, &over).await,
+            pump(source, &mut sink, (99, &over), (None, &over)).await,
             Pump::OverLimit
         ));
         assert!(sink.len() <= 99);
@@ -183,7 +232,7 @@ mod tests {
         let over = AtomicBool::new(false);
         let mut sink = Vec::new();
         assert!(matches!(
-            pump(source, &mut sink, 100, &over).await,
+            pump(source, &mut sink, (100, &over), (None, &over)).await,
             Pump::Eof
         ));
         assert_eq!(sink.len(), 100);

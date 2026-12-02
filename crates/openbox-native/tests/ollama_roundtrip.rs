@@ -73,7 +73,7 @@ impl Fixture {
     }
 
     fn model(&self) -> NativeModel {
-        NativeModel::ollama(self.endpoint, MODEL).unwrap()
+        NativeModel::ollama(self.endpoint, MODEL, 32_768).unwrap()
     }
 
     fn request(&mut self) -> Value {

@@ -26,13 +26,22 @@ Python 参考版本固定为 `dev@d2aa98f54a9daa4862ba4cf529fe12406e380e34`。
 
 ## 运行原生 OpenTUI
 
-需要 Rust stable、Bun 1.3.14 和本机 Ollama 中已安装的 `qwen3:14b`。从仓库根目录执行：
+需要 Rust stable、Bun 1.3.14 和本机 Ollama 中的模型。Host 按声明的上下文窗口规划每次请求，
+而 genai 0.7.6 无法向 Ollama 发送 `num_ctx`，所以模型必须用 Modelfile 显式设置同一个窗口，
+Host 启动时经 `/api/show` 核对，不一致就拒绝启动：
+
+```sh
+printf 'FROM qwen3:14b\nPARAMETER num_ctx 8192\n' > Modelfile.openbox
+ollama create qwen3-openbox -f Modelfile.openbox
+```
+
+从仓库根目录执行（后三个参数依次为 Ollama 地址、模型、`num_ctx`）：
 
 ```sh
 cargo build --locked -p openbox-native-host
 cd apps/openbox-native-tui
 bun install --frozen-lockfile
-bun --no-env-file src/main.jsx ../../target/debug/openbox-native-host
+bun --no-env-file src/main.jsx ../../target/debug/openbox-native-host 127.0.0.1:11434 qwen3-openbox 8192
 ```
 
 输入任务后按 F2。可用 F3 允许、F4 拒绝、F5 取消和 F10 退出。每次启动提供一次工具任务，

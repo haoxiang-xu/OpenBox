@@ -1,15 +1,19 @@
 //! Native, in-process model and tool execution for a bounded Ollama run.
+//!
+//! Each run continues a canonical transcript (empty for a fresh conversation).
+//! Every model request is planned against the provider context window with
+//! `openbox_context::trim`, so the bytes sent always fit the declared window or
+//! the run fails before dispatch; see `context` and `verify_context_window`.
 
 use std::{future::Future, net::SocketAddr, time::Duration};
 
 use genai::{
     Client, ModelIden, ServiceTarget,
     adapter::AdapterKind,
-    chat::{
-        ChatOptions, ChatRequest, ChatResponse, ReasoningEffort, StopReason, Tool, ToolResponse,
-    },
+    chat::{ChatOptions, ChatRequest, ChatResponse, ReasoningEffort, StopReason, Tool},
     resolver::{AuthData, Endpoint},
 };
+use openbox_context::{ContextBudget, ContextError, resolve_context_budget};
 use openbox_execution::{
     Actor, ApprovalDecision, EffectReceipt, Execution, ExecutionError, InvocationId, Outcome,
     Permission, Policy, Source, State, sha256,
@@ -33,7 +37,17 @@ const MAX_REQUEST_WIRE_BYTES: usize = 1024 * 1024;
 const _: () =
     assert!(6 * MAX_PROMPT_BYTES + MAX_RESPONSE_WIRE_BYTES + 64 * 1024 <= MAX_REQUEST_WIRE_BYTES);
 const OVERSIZED: &str = "Ollama response exceeds the byte limit";
+const STALLED: &str = "Ollama response stalled";
+// Canonical history the caller hands in is bounded like everything else we send.
+const MAX_HISTORY_BYTES: usize = 512 * 1024;
+const _: () = assert!(
+    MAX_HISTORY_BYTES + 6 * MAX_PROMPT_BYTES + MAX_RESPONSE_WIRE_BYTES + 64 * 1024
+        <= 2 * MAX_REQUEST_WIRE_BYTES
+);
+// A SHA-256 hex digest is the only tool result this run produces.
+const DIGEST_HEX_LEN: usize = 64;
 
+mod context;
 mod transport;
 
 // Bound the response retained by our protocol after genai decodes HTTP JSON.
@@ -58,8 +72,10 @@ impl std::io::Write for ResponseBudget {
 /// One explicitly configured loopback Ollama service and model.
 pub struct NativeModel {
     client: Client,
+    http: reqwest::Client,
     endpoint: SocketAddr,
     model: String,
+    budget: ContextBudget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +98,10 @@ pub struct ModelTurn {
     pub stop_reason: Option<String>,
     pub input_tokens: Option<i32>,
     pub output_tokens: Option<i32>,
+    /// Our estimate for the planned view plus tool definitions (Unchain P0 rule).
+    pub estimated_input_tokens: u64,
+    /// Set when older history was archived to fit the window.
+    pub archive_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -90,6 +110,10 @@ pub struct RunReport {
     pub model_requests: u8,
     pub turns: Vec<ModelTurn>,
     pub tool: Option<ToolRecord>,
+    /// Canonical transcript: the input history plus every message this run
+    /// settled (prompt, tool call and result, final answer). A failed request adds
+    /// nothing for itself, so the caller can continue from what is certain.
+    pub transcript: Vec<Value>,
     pub result: Result<String, RunError>,
 }
 
@@ -98,6 +122,7 @@ struct Evidence {
     model_requests: u8,
     turns: Vec<ModelTurn>,
     tool: Option<ToolRecord>,
+    transcript: Vec<Value>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +133,12 @@ pub enum RunError {
     HttpClient(#[from] reqwest::Error),
     #[error("prompt must contain 1 to {MAX_PROMPT_BYTES} UTF-8 bytes")]
     InvalidPrompt,
+    #[error("history is not a supported canonical transcript")]
+    InvalidHistory,
+    #[error("context does not fit the model window: {0}")]
+    Context(#[from] ContextError),
+    #[error("model context window could not be verified: {0}")]
+    ContextWindow(&'static str),
     #[error("could not open the bounded model connection")]
     Transport(#[source] std::io::Error),
     #[error("model request failed")]
@@ -123,8 +154,18 @@ pub enum RunError {
 }
 
 impl NativeModel {
-    pub fn ollama(endpoint: SocketAddr, model: impl Into<String>) -> Result<Self, RunError> {
+    /// `window_tokens` is the provider context window (Ollama `num_ctx`) every
+    /// request is planned against. genai 0.7.6 cannot send `num_ctx`, so a caller
+    /// talking to a real server must confirm it with `verify_context_window`.
+    pub fn ollama(
+        endpoint: SocketAddr,
+        model: impl Into<String>,
+        window_tokens: u32,
+    ) -> Result<Self, RunError> {
         let model = model.into();
+        let budget =
+            resolve_context_budget(window_tokens, Some(i64::from(MAX_OUTPUT_TOKENS)), None)
+                .map_err(|_| RunError::ContextWindow("window too small for the output reserve"))?;
         if !endpoint.ip().is_loopback()
             || endpoint.port() == 0
             || model.is_empty()
@@ -153,7 +194,7 @@ impl NativeModel {
             .timeout(Duration::from_secs(90))
             .build()?;
         let client = Client::builder()
-            .with_reqwest(http)
+            .with_reqwest(http.clone())
             .with_adapter_kind(AdapterKind::Ollama)
             .append_provider_config(
                 AdapterKind::Ollama,
@@ -170,9 +211,53 @@ impl NativeModel {
             .map_err(|error| RunError::Provider(Box::new(error)))?;
         Ok(Self {
             client,
+            http,
             endpoint,
             model,
+            budget,
         })
+    }
+
+    pub fn context_budget(&self) -> ContextBudget {
+        self.budget
+    }
+
+    /// Confirms that the server will use exactly the declared window for this model.
+    /// Ollama silently drops the oldest tokens past `num_ctx`, and its server-wide
+    /// default is not observable, so only an explicit Modelfile `num_ctx` that equals
+    /// the declared window (and does not exceed the model's trained length) passes.
+    pub async fn verify_context_window(&self) -> Result<(), RunError> {
+        const MAX_SHOW_BYTES: usize = 1024 * 1024;
+        let relay = transport::Relay::start(
+            self.endpoint,
+            transport::Limits {
+                request: 4 * 1024,
+                response: MAX_SHOW_BYTES,
+            },
+        )
+        .await
+        .map_err(RunError::Transport)?;
+        let response = self
+            .http
+            .post(format!("http://{}/api/show", relay.addr()))
+            .json(&json!({"model": self.model}))
+            .send()
+            .await
+            .map_err(|_| RunError::ContextWindow("model metadata request failed"))?;
+        if !response.status().is_success() {
+            return Err(RunError::ContextWindow("model metadata request failed"));
+        }
+        let body = response.bytes().await;
+        if relay.response_exceeded() {
+            return Err(RunError::ContextWindow(
+                "model metadata exceeds the byte limit",
+            ));
+        }
+        let show: Value = body
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .ok_or(RunError::ContextWindow("model metadata is not JSON"))?;
+        check_window(&show, self.budget.context_window_tokens)
     }
 
     /// The trusted caller supplies an approval handler for this specific proposed invocation.
@@ -187,14 +272,52 @@ impl NativeModel {
         F: FnOnce(ApprovalRequest) -> Approval,
         Approval: Future<Output = ApprovalDecision>,
     {
-        let mut evidence = Evidence::default();
+        self.run_turn(&[], prompt, cancel, approve).await
+    }
+
+    /// Continues `history`, a transcript returned by an earlier run.
+    pub async fn run_turn<F, Approval>(
+        &self,
+        history: &[Value],
+        prompt: &str,
+        cancel: &CancellationToken,
+        approve: F,
+    ) -> RunReport
+    where
+        F: FnOnce(ApprovalRequest) -> Approval,
+        Approval: Future<Output = ApprovalDecision>,
+    {
+        let mut evidence = Evidence {
+            transcript: history.to_vec(),
+            ..Evidence::default()
+        };
         let result = self.complete(prompt, cancel, approve, &mut evidence).await;
         RunReport {
             model_requests: evidence.model_requests,
             turns: evidence.turns,
             tool: evidence.tool,
+            transcript: evidence.transcript,
             result,
         }
+    }
+
+    /// Plans one request from the transcript. Nothing is sent if it cannot fit.
+    fn plan(
+        &self,
+        transcript: &[Value],
+        tool_overhead: u64,
+    ) -> Result<(Vec<genai::chat::ChatMessage>, u64, Option<String>), RunError> {
+        let view = openbox_context::trim(
+            transcript,
+            context::input_budget(&self.budget),
+            tool_overhead,
+        )?;
+        let messages = context::to_chat(view.messages()).ok_or(RunError::InvalidHistory)?;
+        Ok((
+            messages,
+            view.estimate().total_tokens + tool_overhead,
+            view.archive().map(|archive| archive.id().to_owned()),
+        ))
     }
 
     async fn complete<F, Approval>(
@@ -211,17 +334,37 @@ impl NativeModel {
         if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             return Err(RunError::InvalidPrompt);
         }
-        let request = ChatRequest::from_user(prompt);
+        let history = &evidence.transcript;
+        if serde_json::to_vec(history).map_or(true, |bytes| bytes.len() > MAX_HISTORY_BYTES)
+            || !context::settled(history)
+        {
+            return Err(RunError::InvalidHistory);
+        }
+        let mut transcript = evidence.transcript.clone();
+        transcript.push(context::user(prompt));
+
+        const DESCRIPTION: &str = "Return the lowercase SHA-256 digest of UTF-8 text.";
+        let schema = json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"],
+            "additionalProperties": false
+        });
+        let overhead = context::tool_overhead(&[json!({
+            "type": "function",
+            "function": {"name": sha256::NAME, "description": DESCRIPTION, "parameters": schema},
+        })])?;
         let tool = Tool::new(sha256::NAME)
-            .with_description("Return the lowercase SHA-256 digest of UTF-8 text.")
-            .with_schema(json!({
-                "type": "object",
-                "properties": { "text": { "type": "string" } },
-                "required": ["text"],
-                "additionalProperties": false
-            }));
+            .with_description(DESCRIPTION)
+            .with_schema(schema);
+        let (messages, estimate, archive) = self.plan(&transcript, overhead)?;
         let proposal = self
-            .request(request.clone().with_tools([tool]), cancel, evidence)
+            .request(
+                ChatRequest::new(messages).with_tools([tool]),
+                (estimate, archive),
+                cancel,
+                evidence,
+            )
             .await?;
         let calls = proposal.tool_calls();
         let [call] = calls.as_slice() else {
@@ -230,6 +373,26 @@ impl NativeModel {
         if call.fn_name != sha256::NAME || call.call_id.is_empty() || call.call_id.len() > 256 {
             return Err(RunError::ModelOutput("unexpected tool or call identity"));
         }
+        transcript.push(context::assistant(
+            proposal.first_text().unwrap_or_default(),
+            &calls,
+        ));
+        // The continuation must fit before anyone approves an effect whose result
+        // could then not be returned to the model. The digest length is fixed.
+        transcript.push(context::tool_result(
+            &call.call_id,
+            &"0".repeat(DIGEST_HEX_LEN),
+        ));
+        // The returned transcript must stay admissible for the next `run_turn`, so the
+        // new exchange is checked against the whole history now, not after execution.
+        // A provider call ID that repeats an earlier one is refused rather than renamed.
+        if !context::settled(&transcript) {
+            return Err(RunError::ModelOutput(
+                "tool call identity repeats an earlier call",
+            ));
+        }
+        self.plan(&transcript, 0)?;
+        transcript.pop();
 
         let mut execution = Execution::new(
             Policy::default()
@@ -299,19 +462,20 @@ impl NativeModel {
         };
         let digest = std::str::from_utf8(digest)
             .map_err(|_| RunError::Tool(ExecutionError::InvalidState))?;
-        let tool_reply = ToolResponse::from_tool_call(call, digest);
         evidence.tool = Some(ToolRecord {
             approval,
             outcome: Outcome::Completed,
             digest: Some(digest.into()),
         });
+        transcript.push(context::tool_result(&call.call_id, digest));
+        // The exchange is settled: keep it even if the continuation fails.
+        evidence.transcript = transcript.clone();
 
-        let assistant = proposal
-            .into_assistant_message_for_tool_use()
-            .ok_or(RunError::ModelOutput("missing assistant tool message"))?;
+        let (messages, estimate, archive) = self.plan(&transcript, 0)?;
         let follow_up = self
             .request(
-                request.append_message(assistant).append_message(tool_reply),
+                ChatRequest::new(messages),
+                (estimate, archive),
                 cancel,
                 evidence,
             )
@@ -323,15 +487,19 @@ impl NativeModel {
                 "expected final text without more tools",
             ));
         }
-        follow_up
+        let answer = follow_up
             .into_first_text()
             .filter(|text| !text.trim().is_empty())
-            .ok_or(RunError::ModelOutput("empty final answer"))
+            .ok_or(RunError::ModelOutput("empty final answer"))?;
+        transcript.push(context::assistant(&answer, &[]));
+        evidence.transcript = transcript;
+        Ok(answer)
     }
 
     async fn request(
         &self,
         request: ChatRequest,
+        (estimated_input_tokens, archive_id): (u64, Option<String>),
         cancel: &CancellationToken,
         evidence: &mut Evidence,
     ) -> Result<ChatResponse, RunError> {
@@ -359,13 +527,13 @@ impl NativeModel {
             response = self.client.exec_chat(target, request, None) => match response {
                 // A close-delimited body cut at the limit can still parse; the relay
                 // records the cut before genai can see the connection end.
-                Ok(_) if relay.response_exceeded() => {
+                Ok(_) | Err(_) if relay.response_exceeded() => {
                     return Err(RunError::ModelOutput(OVERSIZED));
+                }
+                Ok(_) | Err(_) if relay.response_stalled() => {
+                    return Err(RunError::ModelOutput(STALLED));
                 }
                 Ok(response) => response,
-                Err(_) if relay.response_exceeded() => {
-                    return Err(RunError::ModelOutput(OVERSIZED));
-                }
                 Err(error) => return Err(RunError::Provider(Box::new(error))),
             },
         };
@@ -393,6 +561,8 @@ impl NativeModel {
                 .map(|reason| reason.raw().into()),
             input_tokens: response.usage.prompt_tokens,
             output_tokens: response.usage.completion_tokens,
+            estimated_input_tokens,
+            archive_id,
         });
 
         if raw.get("done").and_then(Value::as_bool) != Some(true)
@@ -416,4 +586,49 @@ impl NativeModel {
         }
         Ok(response)
     }
+}
+
+/// See `NativeModel::verify_context_window`.
+fn check_window(show: &Value, window: u32) -> Result<(), RunError> {
+    let declared = show
+        .get("parameters")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next() == Some("num_ctx")).then(|| fields.next()?.parse::<u64>().ok())?
+        })
+        .collect::<Vec<_>>();
+    let [num_ctx] = declared.as_slice() else {
+        return Err(RunError::ContextWindow(
+            "the model has no single explicit num_ctx parameter",
+        ));
+    };
+    if *num_ctx != u64::from(window) {
+        return Err(RunError::ContextWindow(
+            "the model num_ctx differs from the declared window",
+        ));
+    }
+    // The trained length must be readable: unknown is not proof the window is supported.
+    let lengths = show
+        .get("model_info")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| key.ends_with(".context_length"))
+        .map(|(_, value)| value.as_u64().filter(|length| *length > 0))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(RunError::ContextWindow(
+            "the model context length is not a positive integer",
+        ))?;
+    let trained = lengths.into_iter().min().ok_or(RunError::ContextWindow(
+        "the model context length is missing",
+    ))?;
+    if u64::from(window) > trained {
+        return Err(RunError::ContextWindow(
+            "the declared window exceeds the model context length",
+        ));
+    }
+    Ok(())
 }

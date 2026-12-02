@@ -58,6 +58,10 @@ class Terminal:
         os.write(self.fd, data)
 
 
+# Declared context window (Ollama num_ctx) for every Host launched here.
+WINDOW = "8192"
+
+
 @contextmanager
 def terminal(args, case, endpoint, model):
     master, slave = pty.openpty()
@@ -66,7 +70,7 @@ def terminal(args, case, endpoint, model):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
         original = termios.tcgetattr(slave)
         with subprocess.Popen(
-            [args.bun, "--no-env-file", "src/main.jsx", str(args.host), endpoint, model],
+            [args.bun, "--no-env-file", "src/main.jsx", str(args.host), endpoint, model, WINDOW],
             cwd=APP, stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
             env={**os.environ, "TERM": "xterm-256color"},
         ) as ui:
@@ -110,6 +114,18 @@ def ollama_fixture(text, case):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            if self.path == "/api/show":
+                # The Host refuses to start unless num_ctx equals the declared window.
+                content = json.dumps({
+                    "parameters": f"num_ctx                        {WINDOW}",
+                    "model_info": {"qwen3.context_length": 40960},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
             try:
                 assert self.path == "/api/chat"
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -185,7 +201,7 @@ def wire_contract(args):
     digest = hashlib.sha256(text.encode()).hexdigest()
     with ollama_fixture(text, "allow") as (provider, requests, _):
         with subprocess.Popen(
-            [args.host, provider, "fixture:local"],
+            [args.host, provider, "fixture:local", WINDOW],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         ) as host:
             try:
