@@ -618,31 +618,58 @@ async fn drive_fixture(state: AppState) {
     }
 }
 
+/// Answer a request rejected before its body was read. Closing a socket that
+/// still holds unread request bytes makes the kernel send RST, which can
+/// discard the response before the client reads it. Drain a small bounded
+/// body for a short time first; larger or slower bodies still get the early
+/// close.
+async fn reject_unread(request: Request, response: Response) -> Response {
+    const DRAIN_LIMIT: usize = 64 * 1024;
+    let _ = time::timeout(
+        std::time::Duration::from_millis(500),
+        axum::body::to_bytes(request.into_body(), DRAIN_LIMIT),
+    )
+    .await;
+    response
+}
+
 async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let host = only_header(request.headers(), header::HOST).map(HeaderValue::as_bytes);
     let authority = request.uri().authority().map(|value| value.as_str());
     let required_host = state.authority.as_ref();
     if host != Some(required_host.as_bytes()) || authority.is_some_and(|host| host != required_host)
     {
-        return transport_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "invalid loopback Host",
-        );
+        return reject_unread(
+            request,
+            transport_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "invalid loopback Host",
+            ),
+        )
+        .await;
     }
     if request.headers().contains_key(header::ORIGIN) {
-        return transport_error(
-            StatusCode::FORBIDDEN,
-            "PermissionDenied",
-            "cross-origin clients are unavailable",
-        );
+        return reject_unread(
+            request,
+            transport_error(
+                StatusCode::FORBIDDEN,
+                "PermissionDenied",
+                "cross-origin clients are unavailable",
+            ),
+        )
+        .await;
     }
     if !authorized(request.headers(), state.token.as_bytes()) {
-        return transport_error(
-            StatusCode::UNAUTHORIZED,
-            "PermissionDenied",
-            "bearer authorization required",
-        );
+        return reject_unread(
+            request,
+            transport_error(
+                StatusCode::UNAUTHORIZED,
+                "PermissionDenied",
+                "bearer authorization required",
+            ),
+        )
+        .await;
     }
 
     let mut response = next.run(request).await;
