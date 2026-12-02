@@ -1,6 +1,6 @@
 # 工程 Capstone、Checkpoint 与验收顺序
 
-日期：2026-10-30（America/Vancouver）。**状态：工程建议 / PROPOSED；没有启动实现、模型测试或调整 PuPu Release/ticket 范围。** 当前已有研究、架构与旧 Ratatui M0；新 OpenTUI、Box Host、外部 harness 配对和原生 Rust 生产核心仍 NOT_STARTED。
+2026-12-01 状态补充。原生 M1–M3 的本地切片已验证，平台和 PuPu 的实现另有未提交工作。当前状态与接手顺序见 [交接入口](handoff/README.md)。本文保留 2026-10-30 的整体阶段设计，下面的人周估算属于历史规划；实际 AI 工期按后续切片与验收重估。
 
 ## 1. 以什么作为完成单位
 
