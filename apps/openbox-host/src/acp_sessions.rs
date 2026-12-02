@@ -863,6 +863,8 @@ impl AcpSessions {
                     let old = &previous["tool_binding"];
                     if old["revision"] != binding.revision
                         || old["tools"] != serde_json::to_value(&binding.tools).map_err(fail)?
+                        || old["scope_digest"]
+                            != serde_json::to_value(&binding.scope_digest).map_err(fail)?
                     {
                         return Err("OPENBOX_TOOL_SELECTION_UNAVAILABLE".into());
                     }
@@ -903,7 +905,18 @@ impl AcpSessions {
         };
         let selected_model = model_id.or(pinned_model.as_deref());
         if rebind && !self.generic_sessions.lock().await.contains(chat) {
-            return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
+            let s = self.state.lock().await;
+            let prior = s
+                .runs
+                .values()
+                .find(|r| string(r, "chat_id") == chat && string(r, "tool_id") == "__generic__");
+            if !tool_binding
+                .as_ref()
+                .is_some_and(|b| b.schema == "openbox.tools.binding.v2" && b.scope_digest.is_some())
+                || !prior.is_some_and(|r| r["recovery_contract"] == "fixed-acp-2026-12-v1")
+            {
+                return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
+            }
         }
         let process = if tool_binding.is_some() {
             let mut process_config = self.process_config.clone();
@@ -1000,7 +1013,9 @@ impl AcpSessions {
                 let mut p = params.clone();
                 p["sessionId"] = json!(sid);
                 session_options = process.request("session/load", p).await.map_err(|e| {
-                    if self.official_chat {
+                    if rebind {
+                        "OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into()
+                    } else if self.official_chat {
                         "OPENBOX_PROVIDER_ERROR".into()
                     } else {
                         fail(e)
@@ -1200,7 +1215,7 @@ impl AcpSessions {
                     s.thread_models.insert(chat.to_owned(), current.to_owned());
                 }
             }
-            s.runs.insert(rid.to_owned(),json!({"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":"starting","text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
+            s.runs.insert(rid.to_owned(),json!({"recovery_contract":if tool_binding.as_ref().is_some_and(|b| b.schema == "openbox.tools.binding.v2") { Some("fixed-acp-2026-12-v1") } else { None },"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":"starting","text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
             self.save(&s)?;
         }
         if let Some(lab) = &lab

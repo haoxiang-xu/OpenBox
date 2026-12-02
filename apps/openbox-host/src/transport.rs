@@ -836,7 +836,7 @@ async fn offline_capabilities(State(state): State<AppState>, request: Request) -
         Ok(value) => value,
         Err(error) => return *error,
     };
-    Json(json!({"schema":"openbox.offline.capabilities.v1","pupu_tools_multiturn":true,"pupu_tools_cancel":1}))
+    Json(json!({"schema":"openbox.offline.capabilities.v1","pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":1}))
         .into_response()
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

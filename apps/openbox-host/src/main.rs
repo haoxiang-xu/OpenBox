@@ -33,8 +33,13 @@ async fn main() -> std::io::Result<()> {
             std::process::exit(1);
         }
         println!(
-            "{{\"schema\":\"openbox.offline.capabilities.v1\",\"pupu_tools_multiturn\":{},\"pupu_tools_cancel\":{}}}",
+            "{{\"schema\":\"openbox.offline.capabilities.v1\",\"pupu_tools_multiturn\":{},\"pupu_tools_cancel\":{},\"pupu_tools_cold_resume\":{}}}",
             cfg!(all(target_os = "macos", target_arch = "aarch64")),
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                1
+            } else {
+                0
+            },
             if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
                 1
             } else {
