@@ -88,11 +88,13 @@ class Harness:
         threading.Thread(target=self.model.serve_forever, daemon=True).start()
         self.host = None
         self.boot = None
+        self.cold_resume = True  # Host opt-in flag for BC-044 (off by default)
 
     def launch(self):
         self.host = subprocess.Popen(
             [str(HOST), '--offline-pupu-chat-acp', self.engine, str(self.state), str(ASSETS),
-             str(NODE) if self.engine == 'codex' else '-', str(self.model.server_port)],
+             str(NODE) if self.engine == 'codex' else '-', str(self.model.server_port)]
+            + (['--pupu-tools-cold-resume'] if self.cold_resume else []),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         line = self.host.stdout.readline()
         if not line:

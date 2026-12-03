@@ -190,6 +190,8 @@ pub struct SessionConfig {
     pub official_chat: bool,
     pub pupu_chat: bool,
     pub chat_capabilities: bool,
+    /// Explicit opt-in for BC-044 cold recovery (PuPu chat mode only).
+    pub cold_resume: bool,
 }
 type GenericProcessSlot = (String, Arc<Process>, tokio::task::JoinHandle<()>);
 pub struct AcpSessions {
@@ -205,6 +207,7 @@ pub struct AcpSessions {
     official_chat: bool,
     pupu_chat: bool,
     chat_capabilities: bool,
+    cold_resume: bool,
     labs: Mutex<HashMap<String, Arc<crate::tool_lab::ChatLab>>>,
     generic_labs: Mutex<HashMap<String, Arc<crate::generic_broker::GenericToolLab>>>,
     _lock: File,
@@ -219,7 +222,9 @@ pub struct AcpSessions {
     /// every Stop that ended one, by run ID. All transitions are synchronous.
     starts: StartRegistry,
     /// Serializes Stop requests without depending on admission.
-    cancel_lock: Mutex<()>,
+    /// Per-run Stop serialization for recorded runs, so repeated Stops of one
+    /// run are idempotent while Stops of different runs never wait on each other.
+    cancel_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 /// Phase of a start before its run is recorded. The dispatch fence and Stop
 /// both transition the same entry under one synchronous lock, so a Stop that
@@ -239,6 +244,8 @@ enum StartPhase {
 }
 struct StartEntry {
     chat: String,
+    /// Insertion order, for evicting the oldest final Stop record.
+    order: u64,
     phase: StartPhase,
     cancel: tokio::sync::watch::Sender<bool>,
     /// Process group of the owned ACP process, published from inside spawn.
@@ -261,8 +268,31 @@ enum StopDecision {
 #[derive(Default)]
 struct StartRegistry {
     entries: std::sync::Mutex<HashMap<String, StartEntry>>,
+    order: std::sync::atomic::AtomicU64,
 }
 impl StartRegistry {
+    fn next_order(&self) -> u64 {
+        self.order
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Make room for one more final Stop record (never removes `keep`).
+    fn evict_oldest_final(entries: &mut HashMap<String, StartEntry>, keep: &str) {
+        let is_final = |rid: &String, e: &StartEntry| {
+            rid != keep && matches!(e.phase, StartPhase::Cancelled(_))
+        };
+        let finals = entries.iter().filter(|(r, e)| is_final(r, e)).count();
+        if finals < MAX_STOP_TOMBSTONES {
+            return;
+        }
+        if let Some(oldest) = entries
+            .iter()
+            .filter(|(r, e)| is_final(r, e))
+            .min_by_key(|(_, e)| e.order)
+            .map(|(rid, _)| rid.clone())
+        {
+            entries.remove(&oldest);
+        }
+    }
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, StartEntry>> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -283,6 +313,7 @@ impl StartRegistry {
                     rid.to_owned(),
                     StartEntry {
                         chat: chat.to_owned(),
+                        order: self.next_order(),
                         phase: StartPhase::Queued,
                         cancel,
                         group: Arc::new(std::sync::Mutex::new(None)),
@@ -326,10 +357,15 @@ impl StartRegistry {
     }
     /// Cancelling -> Cancelled(result).
     fn complete_cancel(&self, rid: &str, result: Value) {
-        if let Some(entry) = self.lock().get_mut(rid)
-            && entry.phase == StartPhase::Cancelling
+        let mut entries = self.lock();
+        if entries
+            .get(rid)
+            .is_some_and(|entry| entry.phase == StartPhase::Cancelling)
         {
-            entry.phase = StartPhase::Cancelled(result);
+            Self::evict_oldest_final(&mut entries, rid);
+            if let Some(entry) = entries.get_mut(rid) {
+                entry.phase = StartPhase::Cancelled(result);
+            }
         }
     }
     /// Atomically end a registered start. If a Stop took it at any point
@@ -337,11 +373,17 @@ impl StartRegistry {
     /// Stop result and report `true`; otherwise remove the entry.
     fn settle(&self, rid: &str, cancel_outcome: Value) -> bool {
         let mut entries = self.lock();
-        match entries.get_mut(rid) {
-            Some(entry) if entry.phase == StartPhase::Cancelling => {
+        if entries
+            .get(rid)
+            .is_some_and(|entry| entry.phase == StartPhase::Cancelling)
+        {
+            Self::evict_oldest_final(&mut entries, rid);
+            if let Some(entry) = entries.get_mut(rid) {
                 entry.phase = StartPhase::Cancelled(cancel_outcome);
-                true
             }
+            return true;
+        }
+        match entries.get_mut(rid) {
             Some(entry) if matches!(entry.phase, StartPhase::Cancelled(_)) => true,
             Some(_) => {
                 entries.remove(rid);
@@ -377,7 +419,6 @@ impl StartRegistry {
     /// fence can record it concurrently).
     fn stop(&self, rid: &str, chat: &str, recorded: bool) -> StopDecision {
         let mut entries = self.lock();
-        let full = entries.len() >= MAX_STOP_TOMBSTONES;
         match entries.get_mut(rid) {
             Some(entry) if entry.chat != chat => StopDecision::Refused("run identity conflict"),
             Some(entry) => match &entry.phase {
@@ -391,16 +432,18 @@ impl StartRegistry {
                 }
             },
             None if recorded => StopDecision::UseRun,
-            None if full => StopDecision::Refused("unknown run"),
             None => {
                 // Stop for a run never seen: remember it so a late start of
-                // this run ID is refused.
+                // this run ID is refused. Memory stays bounded by evicting the
+                // oldest final Stop record; live starts are never evicted.
+                Self::evict_oldest_final(&mut entries, rid);
                 let result = cancel_response("cancelled", "not_applicable", "unchanged");
                 let (cancel, _) = tokio::sync::watch::channel(true);
                 entries.insert(
                     rid.to_owned(),
                     StartEntry {
                         chat: chat.to_owned(),
+                        order: self.next_order(),
                         phase: StartPhase::Cancelled(result.clone()),
                         cancel,
                         group: Arc::new(std::sync::Mutex::new(None)),
@@ -1069,6 +1112,7 @@ impl AcpSessions {
             official_chat: config.official_chat,
             pupu_chat: config.pupu_chat,
             chat_capabilities: config.chat_capabilities,
+            cold_resume: config.pupu_chat && config.cold_resume,
             labs: Mutex::new(HashMap::new()),
             generic_labs: Mutex::new(HashMap::new()),
             _lock: lock,
@@ -1077,7 +1121,7 @@ impl AcpSessions {
             can_load,
             load_replay: Mutex::new(HashMap::new()),
             starts: StartRegistry::default(),
-            cancel_lock: Mutex::new(()),
+            cancel_locks: std::sync::Mutex::new(HashMap::new()),
         });
         {
             let s = this.state.lock().await;
@@ -1161,6 +1205,26 @@ impl AcpSessions {
                 cancel_response("cancelled", "not_applicable", "unchanged"),
             );
             return Err(CANCELLED_BEFORE_DISPATCH.into());
+        };
+        // A duplicate that queued behind its original: once admitted, if the
+        // original is gone without recording a run, this start is the only
+        // one for the run ID and registers itself so Stop reaches it.
+        let (cancelled_rx, registered) = if registered {
+            (cancelled_rx, true)
+        } else {
+            let again = {
+                let state = self.state.lock().await;
+                self.starts
+                    .register(rid, chat, state.runs.contains_key(rid))
+            };
+            match again {
+                Registered::Fresh(receiver) => {
+                    self.starts.admit(rid);
+                    (Some(receiver), true)
+                }
+                Registered::Duplicate => (None, false),
+                Registered::Refused(error) => return Err(error.into()),
+            }
         };
         let result = self
             .start_admitted(
@@ -1426,7 +1490,7 @@ impl AcpSessions {
         let cold = if rebind && !self.generic_sessions.lock().await.contains(chat) {
             let s = self.state.lock().await;
             let binding = tool_binding.as_ref().ok_or(RESTART_REQUIRED)?;
-            if !self.pupu_chat
+            if !self.cold_resume_supported()
                 || binding.schema != "openbox.tools.binding.v2"
                 || binding.scope_digest.is_none()
             {
@@ -1863,6 +1927,10 @@ impl AcpSessions {
         {
             let mut s = self.state.lock().await;
             let r = s.runs.get_mut(rid).expect("run saved");
+            if string(r, "state") != "starting" {
+                // A Stop already settled this run; keep its recorded outcome.
+                return Err(error);
+            }
             r["state"] = json!("failed");
             r["error"] = json!("OPENBOX_TOOL_UNAVAILABLE");
             self.save(&s)?;
@@ -2107,7 +2175,7 @@ impl AcpSessions {
     /// Cold recovery of completed generic tool sessions (BC-044) is admitted
     /// only in PuPu chat mode; every other mode refuses it before dispatch.
     pub fn cold_resume_supported(&self) -> bool {
-        self.pupu_chat
+        self.pupu_chat && self.cold_resume
     }
     pub fn supports_questions(&self) -> bool {
         self.official_chat || self.pupu_chat
@@ -2162,7 +2230,7 @@ impl AcpSessions {
             StopDecision::Result(result) => return Ok(result),
             StopDecision::Refused(error) => return Err(error.into()),
             StopDecision::Wait => {
-                // Not under cancel_lock: waiting here must not delay other Stops.
+                // Not under any Stop lock: waiting here must not delay other Stops.
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
                 loop {
                     if let Some(result) = self.starts.result(rid, chat) {
@@ -2177,7 +2245,14 @@ impl AcpSessions {
             }
             StopDecision::UseRun => {}
         }
-        let _cancel = self.cancel_lock.lock().await;
+        let run_lock = self
+            .cancel_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(rid.to_owned())
+            .or_default()
+            .clone();
+        let _cancel = run_lock.lock().await;
         // No broker operation takes the run-state lock while holding its own
         // lock. Clone the broker before taking state, then fence it while state
         // is held so approval and the durable stop have one ordering.
@@ -3742,6 +3817,35 @@ mod start_registry_tests {
         r.complete_cancel("z", cancelled());
         assert!(r.settle("z", cancel_response("unknown", "unconfirmed", "unchanged")));
         assert_eq!(r.result("z", "a"), Some(cancelled()));
+    }
+
+    #[test]
+    fn final_stop_records_are_bounded_by_evicting_the_oldest() {
+        let r = StartRegistry::default();
+        let _live = fresh(&r, "live", "a");
+        for i in 0..MAX_STOP_TOMBSTONES + 3 {
+            assert_eq!(
+                r.stop(&format!("t{i}"), "a", false),
+                StopDecision::Result(cancelled())
+            );
+        }
+        let entries = r.lock();
+        let finals = entries
+            .values()
+            .filter(|e| matches!(e.phase, StartPhase::Cancelled(_)))
+            .count();
+        assert_eq!(finals, MAX_STOP_TOMBSTONES);
+        assert!(!entries.contains_key("t0") && !entries.contains_key("t2"));
+        assert!(entries.contains_key(&format!("t{}", MAX_STOP_TOMBSTONES + 2)));
+        assert!(
+            entries.contains_key("live"),
+            "live starts are never evicted"
+        );
+        drop(entries);
+        // A Stop always gets an answer; the queued start stays stoppable.
+        assert_eq!(r.stop("live", "a", false), StopDecision::Wait);
+        r.complete_cancel("live", cancelled());
+        assert_eq!(r.result("live", "a"), Some(cancelled()));
     }
 
     #[test]

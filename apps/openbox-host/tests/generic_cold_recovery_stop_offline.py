@@ -6,10 +6,12 @@ a Seatbelt profile that denies all non-loopback network.
 
 The stall is a real native barrier, not a Host hook. Claude: before the
 restart the chat's session transcript is replaced by a FIFO, so session/load
-blocks reading it (load stage exactly). Codex: the new tool-session Codex CLI
-processes are SIGSTOPped as soon as they appear after the cold start begins,
-so the adapter's native call blocks (initialize or thread/resume; the exact
-ACP request in flight is not observable from outside and is not claimed).
+blocks reading it; that file is read only by session/load, but the exact
+ACP request in flight is not observed from outside. Codex: the new tool-session Codex engine
+processes (Node-hosted ACP adapter and Codex CLI) are SIGSTOPped as soon as
+they appear after the cold start begins, so the start blocks inside native
+work (initialize or thread/resume; the exact ACP request in flight is not
+observable from outside and is not claimed).
 Official mode is checked with Claude only: the official Codex child already
 runs under its own Seatbelt profile, which cannot be nested.
 
@@ -26,12 +28,21 @@ STOP_DEADLINE = 10.0  # a single stalled native RPC may otherwise hold for 120 s
 
 
 def codex_cli_pids():
+    """Pinned Codex engine processes actually executing: the Node-hosted ACP
+    adapter and the Codex CLI (not e.g. the Host's shasum digest check, whose
+    argv merely names those files)."""
     out = subprocess.run(['/bin/ps', '-axo', 'pid=,command='], capture_output=True, text=True).stdout
-    # Only processes executing the pinned Codex binary itself (not e.g. the
-    # Host's shasum digest check, whose argv merely names the binary).
-    prefix = str(m.ASSETS / 'codex-v0.172.0' / 'codex-aarch64-apple-darwin')
-    return {int(l.split(None, 1)[0]) for l in out.splitlines()
-            if len(l.split(None, 1)) == 2 and l.split(None, 1)[1].startswith(prefix)}
+    cli = str(m.ASSETS / 'codex-v0.172.0' / 'codex-aarch64-apple-darwin')
+    adapter = str(m.ASSETS / 'codex-acp-v2.12.1' / 'dist' / 'index.js')
+    pids = set()
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        command = parts[1]
+        if command.startswith(cli) or (command.startswith(str(m.NODE)) and adapter in command):
+            pids.add(int(parts[0]))
+    return pids
 
 
 def stall_codex_until(baseline, done, stopped):
@@ -144,11 +155,14 @@ def stop_matrix(engine):
             out['stop_stalled_recovery'] = {'seconds': round(took_a, 2), **result_a}
             done.set()
             for pid in stopped:  # Stop must already have killed them; resume any survivor
-                try:
+                for _ in range(40):  # give the kernel/parent a moment to reap
+                    stat = subprocess.run(['/bin/ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+                    if not stat or stat.startswith('Z'):
+                        break
+                    time.sleep(0.1)
+                if stat and not stat.startswith('Z'):
                     os.kill(pid, signal.SIGCONT)
-                    out.setdefault('survivors', []).append(pid)
-                except ProcessLookupError:
-                    pass
+                    out.setdefault('survivors', []).append(f'{pid}:{stat}')
             assert 'survivors' not in out, f'stalled native processes survived Stop: {out["survivors"]}'
             if engine == 'codex':
                 assert stopped, 'no Codex CLI process was stalled'
@@ -200,10 +214,28 @@ def capability(engine):
     with tempfile.TemporaryDirectory(prefix='pupu-cold-cap-') as tmp:
         h = m.Harness(engine, tmp)
         try:
+            # Default-off switch: without the opt-in flag the instance does not
+            # advertise cold recovery and refuses it before any prompt.
+            h.cold_resume = False
+            h.launch()
+            caps = h.post('/v1/offline/capabilities', {})
+            assert caps['pupu_tools_cold_resume'] == 0, caps
+            results['pupu_chat_default'] = 0
+            start1, _, _, _ = h.turn('switch-chat', 1, 'allow', m.binding(1))
+            h.stop()
+            h.launch()
+            h.refused('/v1/offline/start', {'chat_id': 'switch-chat', 'run_id': '2' * 32, 'text': 'turn 2 marker',
+                                            'tool_binding': m.binding(2)}, 'OPENBOX_TOOL_SESSION_RESTART_REQUIRED')
+            results['cold_refused_when_off'] = True
+            h.stop()
+            h.cold_resume = True
             h.launch()
             caps = h.post('/v1/offline/capabilities', {})
             assert caps['pupu_tools_cold_resume'] == 1, caps
-            results['pupu_chat'] = caps['pupu_tools_cold_resume']
+            results['pupu_chat_opt_in'] = 1
+            start3, _, _, _ = h.turn('switch-chat', 3, 'allow', m.binding(3))
+            assert start3['thread_id'] == start1['thread_id']
+            results['cold_recovers_when_on'] = True
         finally:
             h.close()
     if engine != 'claude':

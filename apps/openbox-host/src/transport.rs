@@ -398,6 +398,7 @@ fn offline_acp_config() -> io::Result<Option<offline_acp_session::SessionConfig>
         official_chat: false,
         pupu_chat: false,
         chat_capabilities: false,
+        cold_resume: false,
     }))
 }
 
@@ -456,6 +457,7 @@ fn official_chat_config() -> io::Result<Option<offline_acp_session::SessionConfi
         official_chat: true,
         pupu_chat: false,
         chat_capabilities: args.len() == 6,
+        cold_resume: false,
     }))
 }
 
@@ -475,7 +477,10 @@ fn pupu_chat_config() -> io::Result<Option<offline_acp_session::SessionConfig>> 
             "invalid offline PuPu chat configuration",
         )
     };
-    if args.len() != 6
+    // Cold recovery of completed tool sessions (BC-044) is off unless Main
+    // passes the explicit trailing opt-in flag.
+    let cold_resume = args.len() == 7 && args[6] == "--pupu-tools-cold-resume";
+    if !(args.len() == 6 || cold_resume)
         || !matches!(args[1].to_str(), Some("codex" | "claude"))
         || !Path::new(&args[2]).is_absolute()
         || !Path::new(&args[3]).is_absolute()
@@ -519,6 +524,7 @@ fn pupu_chat_config() -> io::Result<Option<offline_acp_session::SessionConfig>> 
         official_chat: false,
         pupu_chat: true,
         chat_capabilities: false,
+        cold_resume,
     }))
 }
 
