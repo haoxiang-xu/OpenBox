@@ -12,9 +12,12 @@ on:
 permissions:
   contents: read
 
-# A label other than ci:stress gets its own group so it cannot cancel a real run.
+# Label events never share a group with push runs: a ci:stress run and the
+# run for a push that lands at the same moment must not cancel each other
+# (they did, depending on which event GitHub created first). Other labels get
+# a group of their own so they cannot cancel anything.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:stress' && format('-{0}', github.run_id) || '' }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && (github.event.label.name == 'ci:stress' && '-stress' || format('-{0}', github.run_id)) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
