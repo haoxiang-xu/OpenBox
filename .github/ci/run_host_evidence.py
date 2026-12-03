@@ -77,6 +77,11 @@ def run(name, cmd, logs, timeout=None, env=None):
         leaked = False
     seconds = round(time.monotonic() - start, 1)
     print(f'{status:8} {seconds:7.1f}s  {name}', flush=True)
+    if status != 'PASS':
+        # Put the tail in the job log too, so a failure is readable without
+        # downloading the artifact.
+        tail = log.read_text(errors='replace').splitlines()[-60:]
+        print(f'::group::{name} (last {len(tail)} lines)', *tail, '::endgroup::', sep='\n', flush=True)
     result = {'name': name, 'status': status, 'exit': code, 'seconds': seconds,
               'log': f'logs/{log.name}', 'command': [str(c) for c in cmd]}
     if leaked:
