@@ -7,10 +7,14 @@ Usage: run_host_evidence.py <out-dir>
 Environment:
   OPENBOX_TEST_ASSETS   staged pinned native closure (stage_host_assets.py)
   OPENBOX_TEST_NODE     pinned Node used by the Codex adapter
-  OPENBOX_REPEAT        run each offline test and the Host unit tests N times (default 1)
+  OPENBOX_REPEAT        stress mode: repeat the Host unit tests and matching offline tests N times (default 1)
+  OPENBOX_REPEAT_MATCH  regex; only offline tests whose name matches are repeated (default: all)
+  OPENBOX_ARTIFACT      artifact name, recorded in the manifest
   OPENBOX_HEAD_SHA      commit the evidence is for; must equal HEAD
 
-Every step runs even if an earlier one failed (offline tests need the release
+MANIFEST.json is written with status "incomplete" before anything runs and
+rewritten at the end, so a cancelled or timed-out run never leaves a bundle
+that looks complete. Every step runs even if an earlier one failed (offline tests need the release
 binary, so they are recorded as NOT_RUN if the build failed). The exit code is
 non-zero if any step failed. The bundle is <out-dir>/MANIFEST.json, the
 release binary, and one raw log per step.
@@ -20,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -29,6 +34,9 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / 'apps/openbox-host/tests'
 OFFLINE_TIMEOUT = 900
+# Fewer discovered offline tests than this means discovery broke, not that
+# there is nothing to test.
+MIN_OFFLINE_TESTS = 10
 # *_offline.py files that cannot run on a hosted runner, with the reason.
 # Every other *_offline.py under apps/openbox-host/tests runs automatically,
 # so a new offline test is covered without editing CI.
@@ -96,6 +104,7 @@ def main():
     logs = dest / 'logs'
     logs.mkdir(parents=True, exist_ok=False)
     repeat = max(1, int(os.environ.get('OPENBOX_REPEAT', '1')))
+    repeat_match = re.compile(os.environ.get('OPENBOX_REPEAT_MATCH') or '.')
     assets = Path(os.environ['OPENBOX_TEST_ASSETS']).resolve()
     node = Path(os.environ['OPENBOX_TEST_NODE']).resolve()
 
@@ -104,6 +113,11 @@ def main():
     if expected and expected != head:
         raise SystemExit(f'checked-out HEAD {head} is not the commit under test {expected}')
     dirty = out(['git', 'status', '--porcelain', '--untracked-files=no'])
+    (dest / 'MANIFEST.json').write_text(json.dumps({
+        'schema': 'openbox.host-evidence.v1', 'status': 'incomplete',
+        'source': {'commit': head}, 'artifact': os.environ.get('OPENBOX_ARTIFACT'),
+        'note': 'run did not finish (cancelled, timed out or crashed); do not use as evidence',
+    }, indent=1) + '\n')
 
     results = []
     cargo = [
@@ -128,9 +142,13 @@ def main():
                PYTHONDONTWRITEBYTECODE='1')
     offline = sorted(p for p in TESTS.glob('*_offline.py') if p.name not in EXCLUDED)
     not_run = [{'name': n, 'reason': r} for n, r in EXCLUDED.items() if (TESTS / n).exists()]
+    if len(offline) < MIN_OFFLINE_TESTS:
+        results.append({'name': 'offline-discovery', 'status': 'FAIL',
+                        'reason': f'found {len(offline)} *_offline.py, expected at least {MIN_OFFLINE_TESTS}'})
     for test in offline:
-        for i in range(1, repeat + 1):
-            name = test.stem + (f'.repeat{i}' if repeat > 1 else '')
+        runs = repeat if repeat_match.search(test.stem) else 1
+        for i in range(1, runs + 1):
+            name = test.stem + (f'.repeat{i}' if runs > 1 else '')
             if binary is None:
                 results.append({'name': name, 'status': 'NOT_RUN', 'reason': 'release build failed'})
                 continue
@@ -150,8 +168,18 @@ def main():
     server = os.environ.get('GITHUB_SERVER_URL', 'https://github.com')
     repo = os.environ.get('GITHUB_REPOSITORY', '')
     run_id = os.environ.get('GITHUB_RUN_ID')
+    failed = [r for r in results if r['status'] != 'PASS']
+    # Cases a test itself reports as NOT_RUN while still exiting 0.
+    inner_not_run = []
+    for r in results:
+        if r['status'] == 'PASS' and r.get('log', '').startswith('logs/') and '_offline' in r['name']:
+            for line in (dest / r['log']).read_text(errors='replace').splitlines():
+                if 'NOT_RUN' in line and not line.startswith('$ '):
+                    inner_not_run.append({'name': r['name'], 'line': line.strip()[:300]})
     manifest = {
         'schema': 'openbox.host-evidence.v1',
+        'status': 'failed' if failed else 'passed',
+        'artifact': os.environ.get('OPENBOX_ARTIFACT'),
         'source': {
             'repository': repo,
             'commit': head,
@@ -168,6 +196,7 @@ def main():
             'runner_image': os.environ.get('ImageOS'),
             'runner_image_version': os.environ.get('ImageVersion'),
             'repeat': repeat,
+            'repeat_match': repeat_match.pattern,
         },
         'binary': {
             'path': 'openbox-host' if binary else None,
@@ -184,13 +213,13 @@ def main():
         },
         'pinned_native': {'sha256': pinned, 'node': str(node.relative_to(assets)) if node.is_relative_to(assets) else str(node)},
         'results': results,
+        'not_run_inside_tests': inner_not_run,
         'not_run': not_run + [
             {'name': 'vendor model/auth', 'reason': 'CI has no credentials; tests use the loopback fixture model'},
         ],
     }
     (dest / 'MANIFEST.json').write_text(json.dumps(manifest, indent=1) + '\n')
 
-    failed = [r for r in results if r['status'] not in ('PASS',)]
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
     if summary:
         with open(summary, 'a') as s:
@@ -198,12 +227,15 @@ def main():
             s.write(f'- tree clean: {dirty == ""}\n')
             s.write(f'- binary SHA-256: `{manifest["binary"]["sha256"]}`\n')
             s.write(f'- {manifest["binary"]["rustc"]}; macOS {manifest["platform"]["os"]} {manifest["platform"]["arch"]}\n')
-            s.write(f'- artifact: `openbox-host-evidence-{head}`\n\n')
+            s.write(f'- artifact: `{manifest["artifact"]}`\n\n')
             s.write('| step | status | seconds |\n|---|---|---|\n')
             for r in results:
-                s.write(f'| {r["name"]} | {r["status"]} | {r.get("seconds", "")} |\n')
+                flag = ' (left processes behind)' if r.get('leaked_process_group') else ''
+                s.write(f'| {r["name"]} | {r["status"]}{flag} | {r.get("seconds", "")} |\n')
             for n in not_run:
                 s.write(f'| {n["name"]} | NOT_RUN ({n["reason"]}) | |\n')
+            for n in inner_not_run:
+                s.write(f'| {n["name"]} (inside test) | NOT_RUN: {n["line"][:120]} | |\n')
     print(f'\n{len(results) - len(failed)}/{len(results)} steps passed; manifest {dest / "MANIFEST.json"}')
     sys.exit(1 if failed else 0)
 
