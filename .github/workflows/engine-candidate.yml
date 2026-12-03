@@ -17,10 +17,11 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install && rustc -V
       - run: cargo test -p openbox-engine-probe --locked
       - run: cargo build -p openbox-engine-probe --locked
       - run: python3 -B -m unittest discover -s apps/openbox-engine-probe -p 'test_*.py'
