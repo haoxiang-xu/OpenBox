@@ -55,11 +55,11 @@ def case(engine, name):
             except m.Refused as e:
                 time.sleep(0.5)
                 return {'case': name, 'outcome': 'refused',
-                        'model_requests': sum(m.attributed(r, 'turn 2 marker') for r in h.model.requests[before:]),
+                        'model_requests': sum('turn 2 marker' in m.wire_text(r) for r in h.model.requests[before:]),
                         'error': e.body[:200]}
             time.sleep(3)
             return {'case': name, 'outcome': 'ACCEPTED',
-                    'model_requests': sum(m.attributed(r, 'turn 2 marker') for r in h.model.requests[before:])}
+                    'model_requests': sum('turn 2 marker' in m.wire_text(r) for r in h.model.requests[before:])}
         finally:
             h.close()
 

@@ -188,6 +188,7 @@ def stop_matrix(engine):
             post_and_disconnect(h, '/v1/offline/start', {**ids_f, 'text': 'turn 10 marker', 'tool_binding': m.binding(10)})
             # 1. Stop of another chat is not blocked by A's stalled recovery
             result_b, took_b = timed_stop(h, ids_b)
+            h.no_more_requests_for('turn 2 marker')  # B was dispatched and is now stopped
             assert took_b < STOP_DEADLINE, f'Stop of other chat blocked {took_b:.1f}s: {result_b}'
             assert result_b.get('status') == 'cancelled', result_b
             out['stop_other_chat'] = {'seconds': round(took_b, 2), **result_b}
@@ -197,6 +198,22 @@ def stop_matrix(engine):
             # spawns its own engine once admitted and must not be stalled.
             done.set()
             result_a, took_a = timed_stop(h, ids_a)
+            if os.environ.get('OPENBOX_TEST_FORCE_OVERLAP') == '1':
+                # Characterization mode for the CI failure "model request after
+                # refusal": keep refusing while the disconnected start F (gone2-chat)
+                # is admitted and dispatches, then record which turn every request
+                # that arrived meanwhile belongs to. Requires: all are F's turn 10.
+                overlap_from = len(h.model.requests)
+                t_end = time.monotonic() + 15
+                refusals = 0
+                while time.monotonic() < t_end:
+                    h.refused('/v1/offline/start', {**ids_e, 'text': 'turn 9 marker', 'tool_binding': m.binding(9)},
+                              'OPENBOX_CANCELLED_BEFORE_DISPATCH')
+                    refusals += 1
+                during = m.describe(h.model.requests, overlap_from)
+                assert during, 'overlap mode: F did not dispatch during the refusals'
+                assert all(d['turn'] == 'turn 10 marker' for d in during), during
+                out['overlap_attribution'] = {'refusals': refusals, 'requests_during': during}
             assert took_a < STOP_DEADLINE, f'Stop of stalled recovery blocked {took_a:.1f}s: {result_a}'
             assert result_a == {'schema': 'openbox.offline.cancel.v1', 'status': 'cancelled',
                                 'cleanup': 'confirmed', 'effects': 'unchanged'}, result_a
@@ -242,7 +259,7 @@ def stop_matrix(engine):
             for rid in (ids_c['run_id'], ids_a['run_id'], ghost['run_id']):
                 foreign, _ = timed_stop(h, {'chat_id': 'intruder-chat', 'run_id': rid})
                 assert 'refused' in foreign and 'run identity conflict' in foreign['refused'], (rid, foreign)
-                h.refused('/v1/offline/start', {'chat_id': 'intruder-chat', 'run_id': rid, 'text': 'intruder start text',
+                h.refused('/v1/offline/start', {'chat_id': 'intruder-chat', 'run_id': rid, 'text': 'turn 42 marker',
                                                 'tool_binding': m.binding(7)}, 'run identity conflict')
             same, _ = timed_stop(h, ghost)
             assert same == tomb, same
@@ -270,8 +287,12 @@ def stop_matrix(engine):
             assert replay['run_id'] == ids_f['run_id'] and replay['thread_id'] == run_f['thread_id'], replay
             assert any('turn 10 marker' in m.wire_text(r) for r in h.model.requests), 'disconnected start did not dispatch'
             stop_f, took_f = timed_stop(h, ids_f)
+            if stop_f.get('status') == 'cancelled':
+                h.no_more_requests_for('turn 10 marker')
             assert took_f < STOP_DEADLINE and stop_f.get('status') in ('cancelled', 'already_terminal'), stop_f
             out['disconnected_runs_to_completion'] = {'replayed': True, 'stop': stop_f}
+            for text in ('turn 3 marker', 'turn 5 marker', 'turn 8 marker', 'turn 9 marker'):
+                h.forbid(text)  # stopped before dispatch (A, C, D, E)
             out['refused_texts_never_sent'] = h.assert_refusals_never_reached_model()
         finally:
             h.close()
@@ -306,6 +327,7 @@ def capability(engine):
             start3, _, _, _ = h.turn('switch-chat', 3, 'allow', m.binding(3))
             assert start3['thread_id'] == start1['thread_id']
             results['cold_recovers_when_on'] = True
+            results['refused_texts_never_sent'] = h.assert_refusals_never_reached_model()
         finally:
             h.close()
     if engine != 'claude':

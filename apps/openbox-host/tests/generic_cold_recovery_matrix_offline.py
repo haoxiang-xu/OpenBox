@@ -88,7 +88,8 @@ class Harness:
         threading.Thread(target=self.model.serve_forever, daemon=True).start()
         self.host = None
         self.boot = None
-        self.forbidden = set()  # texts of refused starts
+        self.forbidden = set()  # texts refused or stopped before dispatch
+        self.stopped_turns = []  # (text, request index at Stop) of dispatched runs
         # Host opt-in flag for BC-044 (off by default). OPENBOX_COLD_RESUME_FLAG=0
         # omits it, for running these scripts against builds older than the flag.
         self.cold_resume = os.environ.get('OPENBOX_COLD_RESUME_FLAG', '1') != '0'
@@ -147,9 +148,11 @@ class Harness:
             time.sleep(0.5)
             text = data.get('text')
             if text:
-                leaked = [r for r in self.model.requests[before:] if attributed(r, text)]
-                assert not leaked, f'model request for refused {path} {data.get("chat_id")}/{rid}: {text!r}'
-                self.forbidden.add(text)
+                assert MARKER.fullmatch(text), f'refused start texts must be unique turn markers: {text!r}'
+                leaked = [r for r in self.model.requests[before:] if text in wire_text(r)]
+                assert not leaked, (f'model request carrying refused {path} {data.get("chat_id")}/{rid} {text!r}: '
+                                    f'{describe(self.model.requests, before)}')
+                self.forbid(text)
             if rid:
                 assert self.saved()['runs'].get(rid) == run_before, f'refused {path} changed run {rid}'
             return e.body
@@ -158,14 +161,29 @@ class Harness:
         raise AssertionError(f'unexpected acceptance {path}: {out} native_load={run.get("native_load")} '
                              f'model_requests={len(self.model.requests) - before}')
 
+    def forbid(self, text):
+        """A turn that was refused or stopped before dispatch: its text must
+        never reach the model in any form, including as history of a later turn."""
+        self.forbidden.add(text)
+
+    def no_more_requests_for(self, text):
+        """A dispatched run that was stopped (or settled Unknown): from now on
+        no request may belong to it (its text may still appear as history)."""
+        self.stopped_turns.append((text, len(self.model.requests)))
+
     def assert_refusals_never_reached_model(self):
-        """Timing-free sweep over every model request of the test: no refused
-        start's text was ever sent, unless a later accepted run used it."""
+        """Timing-free sweep over every model request of the test."""
         accepted = {r.get('input_text') for r in self.saved()['runs'].values()}
-        for text in self.forbidden - accepted:
-            leaked = [r for r in self.model.requests if attributed(r, text)]
-            assert not leaked, f'refused start text reached the model: {text!r}'
-        return len(self.forbidden - accepted)
+        for text in sorted(self.forbidden):
+            assert text not in accepted, f'forbidden text was later accepted as a run: {text!r}'
+            leaked = [i for i, r in enumerate(self.model.requests) if text in wire_text(r)]
+            assert not leaked, (f'refused/pre-dispatch-stopped text reached the model: {text!r} in requests {leaked}: '
+                                f'{[d for d in describe(self.model.requests) if d["index"] in leaked]}')
+        for text, since in self.stopped_turns:
+            late = [i for i, r in enumerate(self.model.requests) if i >= since and attributed(r, text)]
+            assert not late, (f'stopped run {text!r} sent requests after its Stop: {late}: '
+                              f'{[d for d in describe(self.model.requests) if d["index"] in late]}')
+        return {'forbidden_texts': len(self.forbidden), 'stopped_runs': len(self.stopped_turns)}
 
     def saved(self):
         return json.loads((self.state / 'state.json').read_text())
@@ -234,6 +252,15 @@ def wire_text(request):
 
 
 MARKER = re.compile(r'turn \d+ marker')
+
+
+def describe(requests, start=0):
+    """Attribution summary for failure messages: index, owning turn, all turns."""
+    out = []
+    for i, r in enumerate(requests[start:], start):
+        found = MARKER.findall(wire_text(r))
+        out.append({'index': i, 'turn': found[-1] if found else None, 'carries': sorted(set(found))})
+    return out
 
 
 def attributed(request, text):
@@ -312,12 +339,14 @@ def run(engine):
                                       'reasoning_effort': 'not-the-pinned-effort'}, RESTART)
             for name, (extra, code) in neg.items():
                 try:
-                    h.refused('/v1/offline/start', {**ids2, 'text': 'turn 2 marker', **extra}, code)
+                    # each refused attempt gets its own turn marker, so a late leak
+                    # can never hide behind the later accepted turn 2
+                    h.refused('/v1/offline/start', {**ids2, 'text': f'turn {31 + list(neg).index(name)} marker', **extra}, code)
                 except AssertionError as e:
                     raise AssertionError(f'{name}: {e}') from None
                 results[name] = 'refused_before_prompt'
             # a chat established with a v1 binding has no recoverable identity
-            h.refused('/v1/offline/start', {'chat_id': 'legacy-chat', 'run_id': '9' * 32, 'text': 'legacy turn 2',
+            h.refused('/v1/offline/start', {'chat_id': 'legacy-chat', 'run_id': '9' * 32, 'text': 'turn 38 marker',
                                             'tool_binding': binding(9, scope=None, schema='openbox.tools.binding.v1')}, RESTART)
             results['legacy_v1_chat'] = 'refused_before_prompt'
             assert h.saved()['threads'][chat] == sid
@@ -374,7 +403,7 @@ def run(engine):
             time.sleep(0.5)
             assert not [r for r in h.model.requests[before:] if attributed(r, 'turn 2 marker')], 'replay re-dispatched'
             assert h.saved()['runs'][ids2['run_id']]['state'] == 'completed'
-            h.refused('/v1/offline/start', {**ids2, 'text': 'changed intent', 'tool_binding': binding(2)}, 'run identity conflict')
+            h.refused('/v1/offline/start', {**ids2, 'text': 'turn 39 marker', 'tool_binding': binding(2)}, 'run identity conflict')
             results['same_run_replay'] = 'recorded_result_no_dispatch'
             # --- repeat restart: generation 3 on Host C -----------------------------------------
             h.stop()
@@ -453,9 +482,10 @@ def run(engine):
             ustart, uids, uclaim, usnap = h.turn(uchat, 5, 'allow', binding(5), kill_on_approval=True)
             h.stop()
             h.launch()
+            h.no_more_requests_for('turn 5 marker')  # Unknown after restart: never redone
             assert h.post('/v1/offline/poll', uids)['state'] == 'unknown'
             h.refused('/v1/offline/respond', {**uids, 'approval_id': 'approval5', 'decision': 'allow'})
-            h.refused('/v1/offline/start', {'chat_id': uchat, 'run_id': '6' * 32, 'text': 'retry',
+            h.refused('/v1/offline/start', {'chat_id': uchat, 'run_id': '6' * 32, 'text': 'turn 40 marker',
                                             'tool_binding': binding(6)}, 'chat busy')
             assert not h.saved()['generations'].get(uchat)
             results['unknown_at_restart'] = 'blocked_no_retry'
@@ -500,6 +530,7 @@ def run(engine):
                 'interrupted-early', 11, lambda idle, w, m_: bool(set(engine_processes()) - idle))
             assert partial is None, partial
             assert all('turn 12 marker' not in wire_text(r) for r in h.model.requests[iwire:])
+            h.forbid('turn 12 marker')
             s13, _, _, _ = h.turn('interrupted-early', 13, 'allow', binding(13))
             assert s13['thread_id'] == istart['thread_id']
             results['interrupted_before_record'] = 'no_run_no_dispatch_then_recovered'
@@ -508,8 +539,9 @@ def run(engine):
             istart, rid, partial, iwire = interrupted(
                 'interrupted-late', 14, lambda idle, w, m_: any(f'turn {m_} marker' in wire_text(r) for r in h.model.requests[w:]))
             assert partial is not None and partial['state'] == 'unknown', partial
+            h.no_more_requests_for('turn 15 marker')
             before = len(h.model.requests)
-            h.refused('/v1/offline/start', {'chat_id': 'interrupted-late', 'run_id': '0' * 32, 'text': 'retry after unknown',
+            h.refused('/v1/offline/start', {'chat_id': 'interrupted-late', 'run_id': '0' * 32, 'text': 'turn 41 marker',
                                             'tool_binding': binding(16)}, 'chat busy')
             time.sleep(1)
             assert not [r for r in h.model.requests[before:] if attributed(r, 'turn 15 marker')], 'unknown run was re-dispatched'
