@@ -1,19 +1,89 @@
-name: OpenBox workbench
-on: [push, pull_request]
+name: OpenBox CI
+
+# Pull requests (any base branch) and pushes to main. Feature-branch pushes are
+# covered by their pull request, so they are not built twice.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  push:
+    branches: [main]
+
 permissions:
   contents: read
+
+# A label other than ci:stress gets its own group so it cannot cancel a real run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:stress' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
+  # Portable checks. macOS arm64 is covered (with the Host offline suite) by
+  # host-macos below, so it is not repeated here.
   check:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:stress'
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - run: cargo fmt --all --check
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        shell: bash
+        run: rustup toolchain install && rustc -V
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p openbox-lab -- --active --headless --deny
+
+  # macOS arm64: the Host's real target. Builds the exact PR head commit, runs
+  # fmt/clippy/tests and every Host *_offline.py against pinned native engines,
+  # and uploads binary + MANIFEST.json + raw logs named by that commit.
+  host-macos:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:stress'
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install && rustc -V
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/host-asset-archives
+          key: host-assets-${{ hashFiles('.github/ci/host-assets.json') }}
+      - name: Stage pinned native closure
+        run: |
+          python3 -B .github/ci/stage_host_assets.py .github/ci/host-assets.json \
+            "$RUNNER_TEMP/host-asset-archives" "$RUNNER_TEMP/host-assets"
+      - name: Build, test and record evidence
+        env:
+          OPENBOX_TEST_ASSETS: ${{ runner.temp }}/host-assets
+          OPENBOX_TEST_NODE: ${{ runner.temp }}/host-assets/node-v24.18.0-darwin-arm64/bin/node
+          OPENBOX_HEAD_SHA: ${{ env.HEAD_SHA }}
+          OPENBOX_HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          OPENBOX_PR_NUMBER: ${{ github.event.pull_request.number }}
+          OPENBOX_REPEAT: ${{ contains(github.event.pull_request.labels.*.name, 'ci:stress') && '5' || '1' }}
+        run: python3 -B .github/ci/run_host_evidence.py "$RUNNER_TEMP/evidence"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openbox-host-evidence-${{ env.HEAD_SHA }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 30
