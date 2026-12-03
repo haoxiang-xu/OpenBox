@@ -276,10 +276,12 @@ struct StartRegistry {
     /// its Stop idempotently. Locked only while `entries` is held.
     archive: std::sync::Mutex<HashMap<u128, (u128, u8)>>,
 }
-const STOP_OUTCOMES: [(&str, &str, &str); 3] = [
+const STOP_OUTCOMES: [(&str, &str, &str); 4] = [
     ("cancelled", "confirmed", "unchanged"),
     ("cancelled", "not_applicable", "unchanged"),
     ("unknown", "unconfirmed", "unchanged"),
+    // Also the fallback for any result not listed: never decode to "unchanged".
+    ("unknown", "unconfirmed", "unknown"),
 ];
 fn short_digest(text: &str) -> u128 {
     use sha2::{Digest, Sha256};
@@ -290,10 +292,10 @@ fn encode_outcome(result: &Value) -> u8 {
     STOP_OUTCOMES
         .iter()
         .position(|(status, cleanup, effects)| *result == cancel_response(status, cleanup, effects))
-        .map_or(2, |index| index as u8)
+        .map_or(3, |index| index as u8)
 }
 fn decode_outcome(code: u8) -> Value {
-    let (status, cleanup, effects) = STOP_OUTCOMES[usize::from(code).min(2)];
+    let (status, cleanup, effects) = STOP_OUTCOMES[usize::from(code).min(3)];
     cancel_response(status, cleanup, effects)
 }
 impl StartRegistry {
@@ -327,6 +329,16 @@ impl StartRegistry {
                     (short_digest(&entry.chat), encode_outcome(result)),
                 );
         }
+    }
+    /// Whether a registered start for `rid` is still pending (not yet sealed
+    /// or dispatched).
+    fn pending(&self, rid: &str) -> bool {
+        self.lock().get(rid).is_some_and(|entry| {
+            matches!(
+                entry.phase,
+                StartPhase::Queued | StartPhase::Admitted | StartPhase::Cancelling
+            )
+        })
     }
     /// Archived final Stop record for `rid`: Ok(result) for its chat,
     /// Err(conflict) for another chat, None if never archived.
@@ -1273,14 +1285,24 @@ impl AcpSessions {
         let registered = cancelled_rx.is_some();
         if let Some(original) = follows.as_mut() {
             // A queued duplicate ends with its original's Stop instead of
-            // waiting for admission; its run ID is then refused anyway.
-            let guard = tokio::select! {
-                guard = self.admission.lock() => Some(guard),
-                _ = original.wait_for(|c| *c) => None,
-            };
-            drop(guard);
-            if *original.borrow() {
-                return Err(CANCELLED_BEFORE_DISPATCH.into());
+            // waiting for admission. It keeps following until the original has
+            // left the pending phases: if it wins admission while the original
+            // is still queued it yields admission back (the mutex is FIFO, so
+            // the waiting original goes next) and follows again.
+            loop {
+                let guard = tokio::select! {
+                    guard = self.admission.lock() => Some(guard),
+                    _ = original.wait_for(|c| *c) => None,
+                };
+                if *original.borrow() {
+                    return Err(CANCELLED_BEFORE_DISPATCH.into());
+                }
+                let still_pending = self.starts.pending(rid);
+                drop(guard);
+                if !still_pending {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
         }
         let mut cancel_wait = cancelled_rx.clone();
@@ -2365,6 +2387,10 @@ impl AcpSessions {
             .clone();
         let _cancel = run_lock.lock().await;
         // Drop this run's Stop lock from the map once no other Stop holds it.
+        // Locals drop in reverse order, so `_cleanup` runs just before the
+        // `_cancel` guard is released. That is safe: this Stop has no work left
+        // then, and a Stop arriving in between creates a fresh lock for the run
+        // and is serialized against later Stops through it.
         let _cleanup = CancelLockCleanup {
             locks: &self.cancel_locks,
             rid,
@@ -3986,6 +4012,42 @@ mod start_registry_tests {
         assert_eq!(r.stop("live", "a", false), StopDecision::Wait);
         r.complete_cancel("live", cancelled());
         assert_eq!(r.result("live", "a"), Some(cancelled()));
+    }
+
+    #[test]
+    fn duplicates_follow_while_the_original_is_pending() {
+        let r = StartRegistry::default();
+        let _rx = fresh(&r, "x", "a");
+        assert!(r.pending("x"), "queued");
+        assert!(r.admit("x"));
+        assert!(r.pending("x"), "admitted");
+        assert!(r.fence("x"));
+        assert!(!r.pending("x"), "dispatched: duplicate replays the run");
+        let _rx = fresh(&r, "y", "a");
+        assert_eq!(r.stop("y", "a", false), StopDecision::Wait);
+        assert!(r.pending("y"), "cancelling: duplicate keeps following");
+        r.complete_cancel("y", cancelled());
+        assert!(!r.pending("y"));
+        let _rx = fresh(&r, "z", "a");
+        assert!(!r.seal("z"));
+        assert!(
+            !r.pending("z"),
+            "sealed: duplicate proceeds and re-registers"
+        );
+    }
+
+    #[test]
+    fn archived_outcomes_never_decode_an_unknown_effect_as_unchanged() {
+        for (status, cleanup, effects) in STOP_OUTCOMES {
+            let result = cancel_response(status, cleanup, effects);
+            assert_eq!(decode_outcome(encode_outcome(&result)), result);
+        }
+        let odd = cancel_response("cancelled", "confirmed", "unknown");
+        assert_eq!(
+            decode_outcome(encode_outcome(&odd)),
+            cancel_response("unknown", "unconfirmed", "unknown")
+        );
+        assert_eq!(decode_outcome(200)["effects"], "unknown");
     }
 
     #[test]
