@@ -241,7 +241,8 @@ def attributed(request, text):
 
     Turn texts are "turn N marker"; a request carries earlier turns as history
     and its own turn last, so it belongs to the last marker it contains. Any
-    other text is unique to one refused attempt and must never appear at all.
+    other text belongs to one refused attempt and must never appear as a JSON
+    string value (exact match, so words inside a CLI system prompt do not count).
     Attribution by content, never by a global request count, keeps assertions
     exact while other runs (e.g. a disconnected start) legitimately talk to the
     model at the same time.
@@ -250,7 +251,7 @@ def attributed(request, text):
     if MARKER.fullmatch(text):
         found = MARKER.findall(wire)
         return bool(found) and found[-1] == text
-    return text in wire
+    return json.dumps(text) in wire
 
 
 def run(engine):
