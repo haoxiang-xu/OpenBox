@@ -318,6 +318,7 @@ impl StartRegistry {
     fn group(&self, rid: &str) -> Option<Arc<std::sync::Mutex<Option<u32>>>> {
         self.lock().get(rid).map(|entry| entry.group.clone())
     }
+    #[cfg(test)]
     fn cancelling(&self, rid: &str) -> bool {
         self.lock()
             .get(rid)
@@ -331,7 +332,26 @@ impl StartRegistry {
             entry.phase = StartPhase::Cancelled(result);
         }
     }
+    /// Atomically end a registered start. If a Stop took it at any point
+    /// (including while the start was already failing on its own), record the
+    /// Stop result and report `true`; otherwise remove the entry.
+    fn settle(&self, rid: &str, cancel_outcome: Value) -> bool {
+        let mut entries = self.lock();
+        match entries.get_mut(rid) {
+            Some(entry) if entry.phase == StartPhase::Cancelling => {
+                entry.phase = StartPhase::Cancelled(cancel_outcome);
+                true
+            }
+            Some(entry) if matches!(entry.phase, StartPhase::Cancelled(_)) => true,
+            Some(_) => {
+                entries.remove(rid);
+                false
+            }
+            None => false,
+        }
+    }
     /// A start that was not cancelled leaves the registry.
+    #[cfg(test)]
     fn finish(&self, rid: &str) {
         let mut entries = self.lock();
         if entries.get(rid).is_some_and(|entry| {
@@ -1156,10 +1176,29 @@ impl AcpSessions {
                 prompt_parts,
             )
             .await;
-        if registered && !self.starts.cancelling(rid) {
-            self.starts.finish(rid);
+        let (result, cancel_outcome, had_thread) = result;
+        if !registered {
+            return result;
         }
-        result
+        // One atomic transition: a Stop that arrived at any point before this,
+        // even while a failing start was still cleaning up, gets a result.
+        if !self.starts.settle(rid, cancel_outcome) {
+            return result;
+        }
+        if result.is_ok() {
+            // Unreachable: Stop can only take a start before the fence.
+            return result;
+        }
+        let mut state = self.state.lock().await;
+        if !had_thread && state.threads.remove(chat).is_some() {
+            state.generations.remove(chat);
+            state.thread_tools.remove(chat);
+            state.thread_models.remove(chat);
+            state.resumed.remove(chat);
+            state.options.remove(chat);
+            self.save(&state)?;
+        }
+        Err(CANCELLED_BEFORE_DISPATCH.into())
     }
     #[allow(clippy::too_many_arguments)]
     async fn start_admitted(
@@ -1174,7 +1213,7 @@ impl AcpSessions {
         tool_binding: Option<crate::generic_broker::ToolBinding>,
         reasoning_effort: Option<&str>,
         prompt_parts: Vec<crate::prompt_parts::PromptPart>,
-    ) -> Result<Value, String> {
+    ) -> (Result<Value, String>, Value, bool) {
         let registered = cancelled_rx.is_some();
         let mut cancel_wait = cancelled_rx;
         let existed = self.generic_processes.lock().await.contains_key(chat);
@@ -1196,9 +1235,6 @@ impl AcpSessions {
             ) => result,
             _ = async { cancel_wait.as_mut().expect("registered").wait_for(|c| *c).await }, if registered => Err(CANCELLED_BEFORE_DISPATCH.into()),
         };
-        // Cancelling is only reachable before the fence, so a cancelled start
-        // never returns a dispatched run.
-        let cancelled = registered && self.starts.cancelling(rid);
         let had_slot = self
             .generic_processes
             .lock()
@@ -1212,43 +1248,34 @@ impl AcpSessions {
             }
             cleanup = self.cleanup_generic_process(chat, rid).await;
         }
-        if cancelled {
-            let mut state = self.state.lock().await;
-            if !had_thread && state.threads.remove(chat).is_some() {
-                state.generations.remove(chat);
-                state.thread_tools.remove(chat);
-                state.thread_models.remove(chat);
-                state.resumed.remove(chat);
-                state.options.remove(chat);
-                self.save(&state)?;
-            }
-            drop(state);
-            let spawned = self
-                .starts
-                .group(rid)
-                .and_then(|group| *group.lock().unwrap_or_else(|e| e.into_inner()));
-            let outcome = if had_slot {
-                if cleanup.is_ok() {
-                    cancel_response("cancelled", "confirmed", "unchanged")
-                } else {
-                    cancel_response("unknown", "unconfirmed", "unchanged")
-                }
-            } else if let Some(pgid) = spawned {
-                // Dropped between spawn and ownership registration: the
-                // process Drop killed the group; confirm it is gone.
-                if process_group_gone(pgid).await {
-                    cancel_response("cancelled", "confirmed", "unchanged")
-                } else {
-                    cancel_response("unknown", "unconfirmed", "unchanged")
-                }
+        // The Stop result this start would report if a Stop took it; used
+        // only if the registry says so when the start settles.
+        let spawned = self
+            .starts
+            .group(rid)
+            .and_then(|group| *group.lock().unwrap_or_else(|e| e.into_inner()));
+        let outcome = if had_slot {
+            if cleanup.is_ok() {
+                cancel_response("cancelled", "confirmed", "unchanged")
             } else {
-                cancel_response("cancelled", "not_applicable", "unchanged")
-            };
-            self.starts.complete_cancel(rid, outcome);
-            return Err(CANCELLED_BEFORE_DISPATCH.into());
-        }
-        cleanup?;
-        result
+                cancel_response("unknown", "unconfirmed", "unchanged")
+            }
+        } else if let Some(pgid) = spawned {
+            // Dropped or failed between spawn and ownership registration: the
+            // process Drop killed the group; confirm it is gone.
+            if process_group_gone(pgid).await {
+                cancel_response("cancelled", "confirmed", "unchanged")
+            } else {
+                cancel_response("unknown", "unconfirmed", "unchanged")
+            }
+        } else {
+            cancel_response("cancelled", "not_applicable", "unchanged")
+        };
+        let result = match cleanup {
+            Err(error) if result.is_err() => Err(error),
+            _ => result,
+        };
+        (result, outcome, had_thread)
     }
     #[allow(clippy::too_many_arguments)]
     async fn start_inner(
@@ -3690,6 +3717,31 @@ mod start_registry_tests {
             r.stop("done", "a", false),
             StopDecision::Result(cancelled())
         );
+    }
+
+    #[test]
+    fn stop_during_a_failing_starts_cleanup_still_gets_a_result() {
+        // N1: the start already failed on its own and is cleaning up when Stop
+        // arrives; settling must complete the Stop, not leave Cancelling.
+        let r = StartRegistry::default();
+        let _rx = fresh(&r, "x", "a");
+        assert!(r.admit("x"));
+        assert_eq!(r.stop("x", "a", false), StopDecision::Wait);
+        let outcome = cancel_response("cancelled", "confirmed", "unchanged");
+        assert!(r.settle("x", outcome.clone()));
+        assert_eq!(r.result("x", "a"), Some(outcome.clone()));
+        assert_eq!(r.stop("x", "a", false), StopDecision::Result(outcome));
+        // Without a Stop, settling removes the entry and nothing is cancelled.
+        let _rx = fresh(&r, "y", "a");
+        assert!(r.admit("y"));
+        assert!(!r.settle("y", cancelled()));
+        assert!(matches!(r.register("y", "a", false), Registered::Fresh(_)));
+        // A start stopped while queued keeps its recorded result.
+        let _rx = fresh(&r, "z", "a");
+        assert_eq!(r.stop("z", "a", false), StopDecision::Wait);
+        r.complete_cancel("z", cancelled());
+        assert!(r.settle("z", cancel_response("unknown", "unconfirmed", "unchanged")));
+        assert_eq!(r.result("z", "a"), Some(cancelled()));
     }
 
     #[test]
