@@ -1286,7 +1286,13 @@ impl AcpSessions {
         // signal is gone) the duplicate re-evaluates its own registration from
         // scratch, so it never follows a stale signal or a later registration
         // by accident, and it never loops without making progress.
+        let mut left: Option<u64> = None;
         let (cancelled_rx, registered) = loop {
+            if left.is_some() {
+                // Re-evaluating after the followed registration left: yield so
+                // this loop always makes progress against other tasks.
+                tokio::task::yield_now().await;
+            }
             let registration = {
                 let state = self.state.lock().await;
                 self.starts
@@ -1296,6 +1302,12 @@ impl AcpSessions {
                 Registered::Fresh(receiver) => break (Some(receiver), true),
                 Registered::Duplicate(None) => break (None, false),
                 Registered::Refused(error) => return Err(error.into()),
+                // The same registration we just saw leave pending is still
+                // there (it can only be a recorded, dispatched run): stop
+                // following and continue unregistered (run-identity replay).
+                Registered::Duplicate(Some((_, order))) if left == Some(order) => {
+                    break (None, false);
+                }
                 Registered::Duplicate(Some((mut original, order))) => loop {
                     let guard = tokio::select! {
                         guard = self.admission.lock() => Some(guard),
@@ -1315,6 +1327,7 @@ impl AcpSessions {
                     let keep_following = guard.is_some() && self.starts.pending(rid, order);
                     drop(guard);
                     if !keep_following {
+                        left = Some(order);
                         break;
                     }
                     tokio::task::yield_now().await;

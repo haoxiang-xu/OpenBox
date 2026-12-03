@@ -81,6 +81,19 @@ def unstall(h, saved):
         p.with_name(p.name + '.orig').rename(p)
 
 
+def post_and_disconnect(h, path, body, linger=0.5):
+    """Send a request, then close the socket before any response (client gone)."""
+    import socket
+    from urllib.parse import urlsplit
+    url = urlsplit(h.boot['endpoint'])
+    data = json.dumps(body).encode()
+    head = (f'POST {path} HTTP/1.1\r\nHost: {url.netloc}\r\nAuthorization: Bearer {h.boot["token"]}\r\n'
+            f'Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n').encode()
+    with socket.create_connection((url.hostname, url.port), timeout=5) as sock:
+        sock.sendall(head + data)
+        time.sleep(linger)
+
+
 def timed_stop(h, ids):
     t0 = time.monotonic()
     try:
@@ -156,6 +169,23 @@ def stop_matrix(engine):
             assert all(isinstance(dup.get(k), m.Refused) and 'OPENBOX_CANCELLED_BEFORE_DISPATCH' in dup[k].body
                        for k in ('first', 'duplicate')), dup
             out['stop_queued_duplicate'] = {'seconds': round(took_d, 2), **result_d}
+            # 0c. client disconnects while its start is queued: the start keeps its
+            #     registration, so Stop still answers "cancelled" promptly
+            ids_e = {'chat_id': 'gone-chat', 'run_id': '9' * 32}
+            post_and_disconnect(h, '/v1/offline/start', {**ids_e, 'text': 'turn 9 marker', 'tool_binding': m.binding(9)})
+            result_e, took_e = timed_stop(h, ids_e)
+            assert took_e < STOP_DEADLINE, f'Stop after client disconnect blocked {took_e:.1f}s: {result_e}'
+            assert result_e == {'schema': 'openbox.offline.cancel.v1', 'status': 'cancelled',
+                                'cleanup': 'not_applicable', 'effects': 'unchanged'}, result_e
+            t0 = time.monotonic()
+            h.refused('/v1/offline/start', {**ids_e, 'text': 'turn 9 marker', 'tool_binding': m.binding(9)},
+                      'OPENBOX_CANCELLED_BEFORE_DISPATCH')
+            assert time.monotonic() - t0 < STOP_DEADLINE
+            out['disconnected_then_stopped'] = {'seconds': round(took_e, 2), **result_e}
+            # 0d. client disconnects and never stops: the start runs to completion
+            #     on its own task once admitted; its outcome is retrievable later
+            ids_f = {'chat_id': 'gone2-chat', 'run_id': 'a' * 32}
+            post_and_disconnect(h, '/v1/offline/start', {**ids_f, 'text': 'turn 10 marker', 'tool_binding': m.binding(10)})
             # 1. Stop of another chat is not blocked by A's stalled recovery
             result_b, took_b = timed_stop(h, ids_b)
             assert took_b < STOP_DEADLINE, f'Stop of other chat blocked {took_b:.1f}s: {result_b}'
@@ -223,6 +253,22 @@ def stop_matrix(engine):
             start4, _, _, _ = h.turn('stall-chat', 4, 'allow', m.binding(4))
             assert start4['thread_id'] == sid
             out['recovers_after_stop'] = True
+            # 0d (cont.): A's Stop released admission; the disconnected start F ran
+            # on its own task. Same-run replay returns it; Stop reaches it.
+            deadline = time.monotonic() + 60
+            run_f = None
+            while time.monotonic() < deadline:
+                run_f = h.saved()['runs'].get(ids_f['run_id'])
+                if run_f and run_f['state'] in ('running', 'approval', 'completed'):
+                    break
+                time.sleep(0.2)
+            assert run_f, 'disconnected start never ran'
+            replay = h.post('/v1/offline/start', {**ids_f, 'text': 'turn 10 marker', 'tool_binding': m.binding(10)})
+            assert replay['run_id'] == ids_f['run_id'] and replay['thread_id'] == run_f['thread_id'], replay
+            assert any('turn 10 marker' in m.wire_text(r) for r in h.model.requests), 'disconnected start did not dispatch'
+            stop_f, took_f = timed_stop(h, ids_f)
+            assert took_f < STOP_DEADLINE and stop_f.get('status') in ('cancelled', 'already_terminal'), stop_f
+            out['disconnected_runs_to_completion'] = {'replayed': True, 'stop': stop_f}
         finally:
             h.close()
     return out

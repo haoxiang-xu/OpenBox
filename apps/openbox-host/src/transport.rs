@@ -789,7 +789,19 @@ async fn engine_control_route(State(state): State<AppState>, request: Request) -
     )
     .await
     {
-        Ok(Ok(Json(request))) => engine_control::control(state.engine_manager, request).await,
+        // Detached for the same reason as offline session operations: a client
+        // disconnect must not abandon a supervised engine operation mid-await.
+        Ok(Ok(Json(request))) => {
+            tokio::spawn(engine_control::control(state.engine_manager, request))
+                .await
+                .unwrap_or_else(|_| {
+                    transport_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Internal",
+                        "engine control task failed",
+                    )
+                })
+        }
         Ok(Err(error)) => transport_error(error.status(), "InvalidRequest", "invalid control JSON"),
         Err(_) => transport_error(
             StatusCode::REQUEST_TIMEOUT,
@@ -886,6 +898,20 @@ async fn offline_body<T: serde::de::DeserializeOwned>(
         ))),
     }
 }
+/// Run an offline session operation on its own task. axum drops a handler's
+/// future when the client disconnects; session operations hold registrations,
+/// locks, owned processes and half-written state across awaits, so they must
+/// run to completion (or to their own cancellation) regardless of the client.
+/// The outcome stays queryable through the operation's normal replay paths.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+async fn detached<F>(operation: F) -> Result<serde_json::Value, String>
+where
+    F: std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static,
+{
+    tokio::spawn(operation)
+        .await
+        .unwrap_or_else(|_| Err("OPENBOX_HOST_OPERATION_FAILED".into()))
+}
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn offline_result(result: Result<serde_json::Value, String>) -> Response {
     match result {
@@ -963,12 +989,10 @@ async fn offline_question_respond(State(state): State<AppState>, request: Reques
         Ok(value) => value,
         Err(error) => return *error,
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .question_respond(
+        detached(async move {
+            acp.question_respond(
                 &q.chat_id,
                 &q.run_id,
                 &q.question_id,
@@ -976,7 +1000,9 @@ async fn offline_question_respond(State(state): State<AppState>, request: Reques
                 &q.action,
                 q.answers,
             )
-            .await,
+            .await
+        })
+        .await,
     )
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1000,12 +1026,10 @@ async fn offline_start(State(state): State<AppState>, request: Request) -> Respo
         Ok(value) => value,
         Err(error) => return *error,
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .start(
+        detached(async move {
+            acp.start(
                 &request.chat_id,
                 &request.text,
                 &request.run_id,
@@ -1016,7 +1040,9 @@ async fn offline_start(State(state): State<AppState>, request: Request) -> Respo
                 request.reasoning_effort.as_deref(),
                 request.prompt_parts,
             )
-            .await,
+            .await
+        })
+        .await,
     )
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1025,14 +1051,8 @@ async fn offline_poll(State(state): State<AppState>, request: Request) -> Respon
         Ok(value) => value,
         Err(error) => return *error,
     };
-    offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .poll(&request.run_id, &request.chat_id)
-            .await,
-    )
+    let acp = state.offline_acp.clone().expect("checked");
+    offline_result(detached(async move { acp.poll(&request.run_id, &request.chat_id).await }).await)
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 async fn offline_cancel(State(state): State<AppState>, request: Request) -> Response {
@@ -1040,13 +1060,9 @@ async fn offline_cancel(State(state): State<AppState>, request: Request) -> Resp
         Ok(value) => value,
         Err(error) => return *error,
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .cancel(&request.chat_id, &request.run_id)
-            .await,
+        detached(async move { acp.cancel(&request.chat_id, &request.run_id).await }).await,
     )
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1055,18 +1071,18 @@ async fn offline_respond(State(state): State<AppState>, request: Request) -> Res
         Ok(value) => value,
         Err(error) => return *error,
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .respond(
+        detached(async move {
+            acp.respond(
                 &request.run_id,
                 &request.chat_id,
                 &request.approval_id,
                 &request.decision,
             )
-            .await,
+            .await
+        })
+        .await,
     )
 }
 
@@ -1343,14 +1359,8 @@ async fn offline_tools_claim(State(state): State<AppState>, request: Request) ->
         Ok(v) => v,
         Err(e) => return *e,
     };
-    offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .generic_claim(&q.chat_id, &q.run_id)
-            .await,
-    )
+    let acp = state.offline_acp.clone().expect("checked");
+    offline_result(detached(async move { acp.generic_claim(&q.chat_id, &q.run_id).await }).await)
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 async fn offline_tools_update(State(state): State<AppState>, request: Request) -> Response {
@@ -1362,13 +1372,13 @@ async fn offline_tools_update(State(state): State<AppState>, request: Request) -
         ("interaction", Some(v), None) | ("result", None, Some(v)) => v,
         _ => return transport_error(StatusCode::BAD_REQUEST, "InvalidRequest", "invalid update"),
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .generic_update(&q.chat_id, &q.run_id, &q.claim_id, &q.kind, data)
-            .await,
+        detached(async move {
+            acp.generic_update(&q.chat_id, &q.run_id, &q.claim_id, &q.kind, data)
+                .await
+        })
+        .await,
     )
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1377,12 +1387,12 @@ async fn offline_tools_decision(State(state): State<AppState>, request: Request)
         Ok(v) => v,
         Err(e) => return *e,
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .generic_decision(&q.chat_id, &q.run_id, &q.claim_id, &q.interaction_id)
-            .await,
+        detached(async move {
+            acp.generic_decision(&q.chat_id, &q.run_id, &q.claim_id, &q.interaction_id)
+                .await
+        })
+        .await,
     )
 }
