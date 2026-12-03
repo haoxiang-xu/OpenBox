@@ -1,4 +1,6 @@
 [toolchain]
-channel = "stable"
+# Pinned so local evidence and CI use the same compiler and clippy lints.
+# Bump deliberately, in its own PR.
+channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
