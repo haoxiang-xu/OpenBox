@@ -122,3 +122,27 @@ jobs:
           path: ${{ runner.temp }}/evidence
           if-no-files-found: warn
           retention-days: 30
+
+  # Re-checks the uploaded bundle on another runner after the artifact round
+  # trip, so reviewers can read the binary/manifest match in a job log
+  # instead of downloading the bundle themselves.
+  verify-evidence:
+    needs: host-macos
+    # always(): also runs when the run was cancelled, so a cancelled bundle is
+    # read back and shown as incomplete (this job then fails, by design).
+    if: always() && needs.host-macos.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: .github/ci
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: openbox-host-evidence-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || github.event.pull_request.head.sha || github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
+          path: bundle
+      - name: Check manifest, commit and binary hash
+        run: |
+          python3 -B .github/ci/verify_evidence.py bundle \
+            "${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '' || github.event.pull_request.head.sha || github.sha }}"
