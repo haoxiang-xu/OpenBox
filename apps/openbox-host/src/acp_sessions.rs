@@ -256,7 +256,9 @@ enum Registered {
     /// Same chat and run already in flight or recorded: proceed unregistered
     /// (identical retries are answered by run-identity replay). While the
     /// original is still pending, the duplicate follows its Stop signal.
-    Duplicate(Option<tokio::sync::watch::Receiver<bool>>),
+    /// Carries the original's Stop signal and its registration order, so the
+    /// duplicate follows exactly that registration and no later one.
+    Duplicate(Option<(tokio::sync::watch::Receiver<bool>, u64)>),
     Refused(&'static str),
 }
 #[derive(Debug, PartialEq)]
@@ -332,12 +334,18 @@ impl StartRegistry {
     }
     /// Whether a registered start for `rid` is still pending (not yet sealed
     /// or dispatched).
-    fn pending(&self, rid: &str) -> bool {
+    /// Test helper: whether a followed signal's sender is gone.
+    #[cfg(test)]
+    fn has_changed_or_closed(&self, signal: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+        signal.has_changed().is_err()
+    }
+    fn pending(&self, rid: &str, order: u64) -> bool {
         self.lock().get(rid).is_some_and(|entry| {
-            matches!(
-                entry.phase,
-                StartPhase::Queued | StartPhase::Admitted | StartPhase::Cancelling
-            )
+            entry.order == order
+                && matches!(
+                    entry.phase,
+                    StartPhase::Queued | StartPhase::Admitted | StartPhase::Cancelling
+                )
         })
     }
     /// Archived final Stop record for `rid`: Ok(result) for its chat,
@@ -364,7 +372,7 @@ impl StartRegistry {
                 phase: StartPhase::Cancelled(_) | StartPhase::Cancelling,
                 ..
             }) => Registered::Refused(CANCELLED_BEFORE_DISPATCH),
-            Some(entry) => Registered::Duplicate(Some(entry.cancel.subscribe())),
+            Some(entry) => Registered::Duplicate(Some((entry.cancel.subscribe(), entry.order))),
             None if recorded => Registered::Duplicate(None),
             None if self.archived(rid, chat).is_some() => match self.archived(rid, chat) {
                 Some(Err(conflict)) => Registered::Refused(conflict),
@@ -1272,39 +1280,47 @@ impl AcpSessions {
     ) -> Result<Value, String> {
         // Register before waiting for admission: a start queued behind another
         // chat's long recovery must still be stoppable.
-        let registration = {
-            let state = self.state.lock().await;
-            self.starts
-                .register(rid, chat, state.runs.contains_key(rid))
-        };
-        let (cancelled_rx, mut follows) = match registration {
-            Registered::Fresh(receiver) => (Some(receiver), None),
-            Registered::Duplicate(original) => (None, original),
-            Registered::Refused(error) => return Err(error.into()),
-        };
-        let registered = cancelled_rx.is_some();
-        if let Some(original) = follows.as_mut() {
-            // A queued duplicate ends with its original's Stop instead of
-            // waiting for admission. It keeps following until the original has
-            // left the pending phases: if it wins admission while the original
-            // is still queued it yields admission back (the mutex is FIFO, so
-            // the waiting original goes next) and follows again.
-            loop {
-                let guard = tokio::select! {
-                    guard = self.admission.lock() => Some(guard),
-                    _ = original.wait_for(|c| *c) => None,
-                };
-                if *original.borrow() {
-                    return Err(CANCELLED_BEFORE_DISPATCH.into());
-                }
-                let still_pending = self.starts.pending(rid);
-                drop(guard);
-                if !still_pending {
-                    break;
-                }
-                tokio::task::yield_now().await;
+        // A duplicate of a pending start follows that exact registration's
+        // Stop signal instead of waiting for admission. Whenever the followed
+        // registration leaves the pending phases (dispatched, sealed, or its
+        // signal is gone) the duplicate re-evaluates its own registration from
+        // scratch, so it never follows a stale signal or a later registration
+        // by accident, and it never loops without making progress.
+        let (cancelled_rx, registered) = loop {
+            let registration = {
+                let state = self.state.lock().await;
+                self.starts
+                    .register(rid, chat, state.runs.contains_key(rid))
+            };
+            match registration {
+                Registered::Fresh(receiver) => break (Some(receiver), true),
+                Registered::Duplicate(None) => break (None, false),
+                Registered::Refused(error) => return Err(error.into()),
+                Registered::Duplicate(Some((mut original, order))) => loop {
+                    let guard = tokio::select! {
+                        guard = self.admission.lock() => Some(guard),
+                        signal = original.wait_for(|c| *c) => {
+                            if signal.is_ok() {
+                                return Err(CANCELLED_BEFORE_DISPATCH.into());
+                            }
+                            // Signal gone: the original left; re-evaluate.
+                            None
+                        }
+                    };
+                    if *original.borrow() {
+                        return Err(CANCELLED_BEFORE_DISPATCH.into());
+                    }
+                    // Won admission while the original is still queued: yield
+                    // it back (FIFO, the original goes next) and keep following.
+                    let keep_following = guard.is_some() && self.starts.pending(rid, order);
+                    drop(guard);
+                    if !keep_following {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                },
             }
-        }
+        };
         let mut cancel_wait = cancelled_rx.clone();
         let guard = tokio::select! {
             guard = self.admission.lock() => Some(guard),
@@ -4014,26 +4030,56 @@ mod start_registry_tests {
         assert_eq!(r.result("live", "a"), Some(cancelled()));
     }
 
+    fn follow(r: &StartRegistry, rid: &str) -> (tokio::sync::watch::Receiver<bool>, u64) {
+        match r.register(rid, "a", false) {
+            Registered::Duplicate(Some(original)) => original,
+            _ => panic!("expected to follow a pending original"),
+        }
+    }
+
     #[test]
     fn duplicates_follow_while_the_original_is_pending() {
         let r = StartRegistry::default();
         let _rx = fresh(&r, "x", "a");
-        assert!(r.pending("x"), "queued");
+        let (_, x) = follow(&r, "x");
+        assert!(r.pending("x", x), "queued");
         assert!(r.admit("x"));
-        assert!(r.pending("x"), "admitted");
+        assert!(r.pending("x", x), "admitted");
         assert!(r.fence("x"));
-        assert!(!r.pending("x"), "dispatched: duplicate replays the run");
+        assert!(!r.pending("x", x), "dispatched: duplicate replays the run");
         let _rx = fresh(&r, "y", "a");
+        let (_, y) = follow(&r, "y");
         assert_eq!(r.stop("y", "a", false), StopDecision::Wait);
-        assert!(r.pending("y"), "cancelling: duplicate keeps following");
+        assert!(r.pending("y", y), "cancelling: duplicate keeps following");
         r.complete_cancel("y", cancelled());
-        assert!(!r.pending("y"));
+        assert!(!r.pending("y", y));
         let _rx = fresh(&r, "z", "a");
+        let (_, z) = follow(&r, "z");
         assert!(!r.seal("z"));
-        assert!(
-            !r.pending("z"),
-            "sealed: duplicate proceeds and re-registers"
-        );
+        assert!(!r.pending("z", z), "sealed: duplicate re-evaluates");
+    }
+
+    #[test]
+    fn a_duplicate_never_follows_a_stale_signal_or_a_later_registration() {
+        // C1: original O fails before the fence and is removed; duplicate D1
+        // re-registers the run ID; duplicate D2 still holds O's subscription.
+        let r = StartRegistry::default();
+        let o = fresh(&r, "x", "a");
+        let (mut d2_signal, o_order) = follow(&r, "x");
+        assert!(r.admit("x"));
+        assert!(!r.seal("x"), "O failed on its own and left");
+        drop(o);
+        let _d1 = fresh(&r, "x", "a");
+        // D2's followed registration is no longer pending although the run ID
+        // has a pending entry again: D2 must stop following O, not spin.
+        assert!(!r.pending("x", o_order));
+        assert!(r.has_changed_or_closed(&mut d2_signal));
+        // Re-evaluating, D2 follows D1 by its own order and D1's Stop signal.
+        let (d1_signal, d1_order) = follow(&r, "x");
+        assert_ne!(d1_order, o_order);
+        assert!(r.pending("x", d1_order));
+        assert_eq!(r.stop("x", "a", false), StopDecision::Wait);
+        assert!(*d1_signal.borrow(), "D2 now ends with D1's Stop");
     }
 
     #[test]
@@ -4058,9 +4104,7 @@ mod start_registry_tests {
             Registered::Duplicate(None)
         ));
         let _rx = fresh(&r, "y", "a");
-        let Registered::Duplicate(Some(follow)) = r.register("y", "a", false) else {
-            panic!("duplicate of a pending start follows its Stop signal");
-        };
+        let (follow, _) = follow(&r, "y");
         assert_eq!(r.stop("y", "a", false), StopDecision::Wait);
         assert!(*follow.borrow());
         r.complete_cancel("y", cancelled());
