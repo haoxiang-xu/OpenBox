@@ -5,7 +5,7 @@
 | Job | Runner | What it proves |
 |---|---|---|
 | `check` | ubuntu, windows | fmt (Linux), clippy `-D warnings`, workspace tests, lab smoke. `fail-fast` is off, so one OS failing never hides another. |
-| `host-macos` | macos-26 arm64 | For the PR **head commit** (not the merge commit): fmt, clippy, workspace tests, `cargo build -p openbox-host --release --locked`, then every `apps/openbox-host/tests/*_offline.py` against the pinned native engines. |
+| `host-macos` | macos-26 arm64 | Skipped while a PR is a draft (macOS minutes bill at 10x on a private repo; a run takes ~25 min). For the PR **head commit** (not the merge commit): fmt, clippy, workspace tests, `cargo build -p openbox-host --release --locked`, then every `apps/openbox-host/tests/*_offline.py` against the pinned native engines. |
 
 ## Evidence bundle
 
