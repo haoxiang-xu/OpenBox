@@ -54,10 +54,12 @@ def case(engine, name):
                 h.post('/v1/offline/start', body)
             except m.Refused as e:
                 time.sleep(0.5)
-                return {'case': name, 'outcome': 'refused', 'model_requests': len(h.model.requests) - before,
+                return {'case': name, 'outcome': 'refused',
+                        'model_requests': sum(m.attributed(r, 'turn 2 marker') for r in h.model.requests[before:]),
                         'error': e.body[:200]}
             time.sleep(3)
-            return {'case': name, 'outcome': 'ACCEPTED', 'model_requests': len(h.model.requests) - before}
+            return {'case': name, 'outcome': 'ACCEPTED',
+                    'model_requests': sum(m.attributed(r, 'turn 2 marker') for r in h.model.requests[before:])}
         finally:
             h.close()
 

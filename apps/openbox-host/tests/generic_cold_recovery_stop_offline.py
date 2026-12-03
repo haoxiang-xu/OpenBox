@@ -193,6 +193,9 @@ def stop_matrix(engine):
             out['stop_other_chat'] = {'seconds': round(took_b, 2), **result_b}
             assert t.is_alive(), 'stopping chat B disturbed chat A'
             # 2. Stop of the stalled recovery itself returns promptly and fences dispatch
+            # Stop stalling before A releases admission: the disconnected start F
+            # spawns its own engine once admitted and must not be stalled.
+            done.set()
             result_a, took_a = timed_stop(h, ids_a)
             assert took_a < STOP_DEADLINE, f'Stop of stalled recovery blocked {took_a:.1f}s: {result_a}'
             assert result_a == {'schema': 'openbox.offline.cancel.v1', 'status': 'cancelled',
@@ -239,7 +242,7 @@ def stop_matrix(engine):
             for rid in (ids_c['run_id'], ids_a['run_id'], ghost['run_id']):
                 foreign, _ = timed_stop(h, {'chat_id': 'intruder-chat', 'run_id': rid})
                 assert 'refused' in foreign and 'run identity conflict' in foreign['refused'], (rid, foreign)
-                h.refused('/v1/offline/start', {'chat_id': 'intruder-chat', 'run_id': rid, 'text': 'x',
+                h.refused('/v1/offline/start', {'chat_id': 'intruder-chat', 'run_id': rid, 'text': 'intruder start text',
                                                 'tool_binding': m.binding(7)}, 'run identity conflict')
             same, _ = timed_stop(h, ghost)
             assert same == tomb, same
@@ -269,6 +272,7 @@ def stop_matrix(engine):
             stop_f, took_f = timed_stop(h, ids_f)
             assert took_f < STOP_DEADLINE and stop_f.get('status') in ('cancelled', 'already_terminal'), stop_f
             out['disconnected_runs_to_completion'] = {'replayed': True, 'stop': stop_f}
+            out['refused_texts_never_sent'] = h.assert_refusals_never_reached_model()
         finally:
             h.close()
     return out
