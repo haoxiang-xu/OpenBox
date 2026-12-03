@@ -17,7 +17,7 @@ def run(engine):
         host=None; boot=None
         def launch():
             nonlocal host,boot
-            host=subprocess.Popen([str(HOST),'--offline-pupu-chat-acp',engine,str(state),str(ASSETS),str(NODE) if engine=='codex' else '-',str(model.server_port)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+            host=subprocess.Popen([str(HOST),'--offline-pupu-chat-acp',engine,str(state),str(ASSETS),str(NODE) if engine=='codex' else '-',str(model.server_port),'--pupu-tools-cold-resume'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
             line=host.stdout.readline()
             if not line:raise RuntimeError('host startup '+host.stderr.read()[:1000])
             boot=json.loads(line)
