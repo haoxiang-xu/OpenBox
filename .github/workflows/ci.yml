@@ -1,12 +1,13 @@
 name: OpenBox CI
 
-# Pull requests (any base branch) and pushes to main. Feature-branch pushes are
+# Pull requests (any base branch) and pushes to main and the Host integration
+# branch, so the merged result also gets evidence. Feature-branch pushes are
 # covered by their pull request, so they are not built twice.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
   push:
-    branches: [main]
+    branches: [main, claude/openbox-c1-host-baseline]
 
 permissions:
   contents: read
@@ -24,7 +25,7 @@ jobs:
   # Portable checks. macOS arm64 is covered (with the Host offline suite) by
   # host-macos below, so it is not repeated here.
   check:
-    if: github.event.action != 'labeled' || github.event.label.name == 'ci:stress'
+    if: github.event.action != 'labeled'
     strategy:
       fail-fast: false
       matrix:
@@ -32,13 +33,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Install the toolchain pinned in rust-toolchain.toml
         shell: bash
         run: rustup toolchain install && rustc -V
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -58,15 +59,19 @@ jobs:
     timeout-minutes: 90
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Stress applies only to the run started by adding the ci:stress label;
+      # later pushes go back to a single pass even if the label stays on.
+      STRESS: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:stress' }}
+      ARTIFACT: openbox-host-evidence-${{ github.event.pull_request.head.sha || github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.HEAD_SHA }}
           persist-credentials: false
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install && rustc -V
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/host-asset-archives
           key: host-assets-${{ hashFiles('.github/ci/host-assets.json') }}
@@ -81,13 +86,17 @@ jobs:
           OPENBOX_HEAD_SHA: ${{ env.HEAD_SHA }}
           OPENBOX_HEAD_REF: ${{ github.head_ref || github.ref_name }}
           OPENBOX_PR_NUMBER: ${{ github.event.pull_request.number }}
-          OPENBOX_REPEAT: ${{ contains(github.event.pull_request.labels.*.name, 'ci:stress') && '5' || '1' }}
+          # Stress: Host unit tests and the cold-recovery/Stop offline tests 3x
+          # (~45 min); the rest of the suite once.
+          OPENBOX_REPEAT: ${{ env.STRESS == 'true' && '3' || '1' }}
+          OPENBOX_REPEAT_MATCH: cold_recovery|cold_resume
+          OPENBOX_ARTIFACT: ${{ env.ARTIFACT }}
         run: python3 -B .github/ci/run_host_evidence.py "$RUNNER_TEMP/evidence"
       - name: Upload evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: openbox-host-evidence-${{ env.HEAD_SHA }}
+          name: ${{ env.ARTIFACT }}
           path: ${{ runner.temp }}/evidence
           if-no-files-found: warn
           retention-days: 30

@@ -15,6 +15,7 @@ from pathlib import Path
 import stat
 import sys
 import tarfile
+import time
 import urllib.request
 import zipfile
 
@@ -33,10 +34,19 @@ def fetch(url, digest, cache):
         print(f'cached  {url}', flush=True)
         return target
     partial = cache / (digest + '.partial')
-    print(f'fetch   {url}', flush=True)
-    with urllib.request.urlopen(url, timeout=120) as response, partial.open('wb') as out:
-        while chunk := response.read(1 << 20):
-            out.write(chunk)
+    for attempt in range(1, 4):
+        print(f'fetch   {url} (attempt {attempt})', flush=True)
+        try:
+            with urllib.request.urlopen(url, timeout=120) as response, partial.open('wb') as out:
+                while chunk := response.read(1 << 20):
+                    out.write(chunk)
+            break
+        except OSError as error:
+            # Transport errors only; a digest mismatch below is never retried.
+            if attempt == 3:
+                raise
+            print(f'        {error}; retrying in {10 * attempt}s', flush=True)
+            time.sleep(10 * attempt)
     actual = sha256(partial)
     if actual != digest:
         partial.unlink()
