@@ -17,6 +17,8 @@
 
 The run's summary page shows the same table, plus processes a step left behind and cases a test itself reports as NOT_RUN. Leftover processes are shown but do not fail the run (the offline tests assert their own cleanup).
 
+The `verify-evidence` job downloads the uploaded bundle on a separate Linux runner and checks `status`, the commit and `sha256(openbox-host)` against the manifest; its log is the reviewer-readable proof. It also runs for cancelled runs and then fails, showing `incomplete`.
+
 Accept evidence only when all of these hold: the run concluded `success`; `MANIFEST.json` has `status: passed`; its `source.commit` equals the PR's final head and the run's `head_sha` in the API; `sha256(openbox-host)` equals `binary.sha256`. `host-macos` tests the PR head itself, while `check` tests the merge commit.
 
 ## Offline suite
