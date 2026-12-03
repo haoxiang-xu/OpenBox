@@ -62,6 +62,9 @@ def create(root: Path, asset_dir: Path, rpc_tool_name: str, *, tool_contract: st
                 if n < 1 or n > 1000000:
                     raise ValueError('invalid request size')
                 request = json.loads(self.rfile.read(n))
+                # Optional wire log for tests that must inspect the exact model input.
+                if isinstance(getattr(self.server, 'requests', None), list):
+                    self.server.requests.append(request)
                 items = request.get('input', [])
                 nonce = secrets.token_hex(12)
                 last_user = max((i for i, item in enumerate(items)

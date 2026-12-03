@@ -32,11 +32,19 @@ pub struct ToolBinding {
     pub schema: String,
     pub binding_id: String,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_digest: Option<String>,
     pub tools: Vec<Tool>,
 }
 impl ToolBinding {
     pub fn valid(&self) -> bool {
-        self.schema == "openbox.tools.binding.v1"
+        (self.schema == "openbox.tools.binding.v1" && self.scope_digest.is_none()
+            || self.schema == "openbox.tools.binding.v2"
+                && self.scope_digest.as_ref().is_some_and(|v| {
+                    v.len() == 64
+                        && v.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }))
             && valid_text(&self.binding_id, 128)
             && valid_text(&self.revision, 128)
             && !self.tools.is_empty()
@@ -769,5 +777,36 @@ mod tests {
         );
         lab.finish().await;
         assert!(lab.claim("chat", "run").await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod binding_version_tests {
+    use super::*;
+    #[test]
+    fn scoped_binding_is_closed_and_requires_versioned_digest() {
+        let base = json!({"schema":"openbox.tools.binding.v2","binding_id":"bind","revision":"rev","scope_digest":"a".repeat(64),"tools":[{"name":"read","description":"read","inputSchema":{"type":"object"},"toolkit_id":"core"}]});
+        let good: ToolBinding = serde_json::from_value(base.clone()).unwrap();
+        assert!(good.valid());
+        for (field, value) in [
+            ("schema", json!("openbox.tools.binding.v3")),
+            ("scope_digest", json!("x".repeat(64))),
+            ("scope_digest", json!(null)),
+        ] {
+            let mut bad = base.clone();
+            bad[field] = value;
+            let parsed: ToolBinding = serde_json::from_value(bad).unwrap();
+            assert!(!parsed.valid());
+        }
+        let mut extra = base.clone();
+        extra["extra"] = json!(true);
+        assert!(serde_json::from_value::<ToolBinding>(extra).is_err());
+        let mut legacy = base;
+        legacy["schema"] = json!("openbox.tools.binding.v1");
+        assert!(
+            !serde_json::from_value::<ToolBinding>(legacy)
+                .unwrap()
+                .valid()
+        );
     }
 }

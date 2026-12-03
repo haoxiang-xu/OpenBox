@@ -190,6 +190,8 @@ pub struct SessionConfig {
     pub official_chat: bool,
     pub pupu_chat: bool,
     pub chat_capabilities: bool,
+    /// Explicit opt-in for BC-044 cold recovery (PuPu chat mode only).
+    pub cold_resume: bool,
 }
 type GenericProcessSlot = (String, Arc<Process>, tokio::task::JoinHandle<()>);
 pub struct AcpSessions {
@@ -205,12 +207,367 @@ pub struct AcpSessions {
     official_chat: bool,
     pupu_chat: bool,
     chat_capabilities: bool,
+    cold_resume: bool,
     labs: Mutex<HashMap<String, Arc<crate::tool_lab::ChatLab>>>,
     generic_labs: Mutex<HashMap<String, Arc<crate::generic_broker::GenericToolLab>>>,
     _lock: File,
     state: Mutex<State>,
     admission: Mutex<()>,
     can_load: bool,
+    /// Session updates observed for a generic chat while no run of that chat was
+    /// running, i.e. native history replayed by `session/load`. They are counted
+    /// for evidence and never attributed to a run, approval or receipt.
+    load_replay: Mutex<HashMap<String, Value>>,
+    /// Lifecycle of every start that has not been recorded as a run, and of
+    /// every Stop that ended one, by run ID. All transitions are synchronous.
+    starts: StartRegistry,
+    /// Serializes Stop requests without depending on admission.
+    /// Per-run Stop serialization for recorded runs, so repeated Stops of one
+    /// run are idempotent while Stops of different runs never wait on each other.
+    cancel_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+/// Phase of a start before its run is recorded. The dispatch fence and Stop
+/// both transition the same entry under one synchronous lock, so a Stop that
+/// reports success and a dispatch are mutually exclusive by construction.
+#[derive(Debug, PartialEq)]
+enum StartPhase {
+    /// Registered, waiting for admission.
+    Queued,
+    /// Holding admission, doing pre-dispatch native work.
+    Admitted,
+    /// Passed the fence: the run is recorded; Stop uses the run.
+    Dispatched,
+    /// Stop accepted; the start is unwinding and computing cleanup.
+    Cancelling,
+    /// Final Stop result (also a tombstone for a run never seen).
+    Cancelled(Value),
+}
+struct StartEntry {
+    chat: String,
+    /// Insertion order, for evicting the oldest final Stop record.
+    order: u64,
+    phase: StartPhase,
+    cancel: tokio::sync::watch::Sender<bool>,
+    /// Process group of the owned ACP process, published from inside spawn.
+    group: Arc<std::sync::Mutex<Option<u32>>>,
+}
+enum Registered {
+    Fresh(tokio::sync::watch::Receiver<bool>),
+    /// Same chat and run already in flight or recorded: proceed unregistered
+    /// (identical retries are answered by run-identity replay). While the
+    /// original is still pending, the duplicate follows its Stop signal.
+    /// Carries the original's Stop signal and its registration order, so the
+    /// duplicate follows exactly that registration and no later one.
+    Duplicate(Option<(tokio::sync::watch::Receiver<bool>, u64)>),
+    Refused(&'static str),
+}
+#[derive(Debug, PartialEq)]
+enum StopDecision {
+    Result(Value),
+    Wait,
+    UseRun,
+    Refused(&'static str),
+}
+#[derive(Default)]
+struct StartRegistry {
+    entries: std::sync::Mutex<HashMap<String, StartEntry>>,
+    order: std::sync::atomic::AtomicU64,
+    /// Final Stop records evicted from `entries`, kept for the Host's lifetime
+    /// in compact form (128-bit run ID and chat digests + outcome code, about
+    /// 40 bytes each) so an evicted run ID is still refused and still answers
+    /// its Stop idempotently. Locked only while `entries` is held.
+    archive: std::sync::Mutex<HashMap<u128, (u128, u8)>>,
+}
+const STOP_OUTCOMES: [(&str, &str, &str); 4] = [
+    ("cancelled", "confirmed", "unchanged"),
+    ("cancelled", "not_applicable", "unchanged"),
+    ("unknown", "unconfirmed", "unchanged"),
+    // Also the fallback for any result not listed: never decode to "unchanged".
+    ("unknown", "unconfirmed", "unknown"),
+];
+fn short_digest(text: &str) -> u128 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    u128::from_be_bytes(digest[..16].try_into().expect("16 bytes"))
+}
+fn encode_outcome(result: &Value) -> u8 {
+    STOP_OUTCOMES
+        .iter()
+        .position(|(status, cleanup, effects)| *result == cancel_response(status, cleanup, effects))
+        .map_or(3, |index| index as u8)
+}
+fn decode_outcome(code: u8) -> Value {
+    let (status, cleanup, effects) = STOP_OUTCOMES[usize::from(code).min(3)];
+    cancel_response(status, cleanup, effects)
+}
+impl StartRegistry {
+    fn next_order(&self) -> u64 {
+        self.order
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Make room for one more final Stop record (never removes `keep`); the
+    /// evicted record moves to the compact archive, it is never forgotten.
+    fn evict_oldest_final(&self, entries: &mut HashMap<String, StartEntry>, keep: &str) {
+        let is_final = |rid: &String, e: &StartEntry| {
+            rid != keep && matches!(e.phase, StartPhase::Cancelled(_))
+        };
+        let finals = entries.iter().filter(|(r, e)| is_final(r, e)).count();
+        if finals < MAX_STOP_TOMBSTONES {
+            return;
+        }
+        if let Some(oldest) = entries
+            .iter()
+            .filter(|(r, e)| is_final(r, e))
+            .min_by_key(|(_, e)| e.order)
+            .map(|(rid, _)| rid.clone())
+            && let Some(entry) = entries.remove(&oldest)
+            && let StartPhase::Cancelled(result) = &entry.phase
+        {
+            self.archive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    short_digest(&oldest),
+                    (short_digest(&entry.chat), encode_outcome(result)),
+                );
+        }
+    }
+    /// Whether a registered start for `rid` is still pending (not yet sealed
+    /// or dispatched).
+    /// Test helper: whether a followed signal's sender is gone.
+    #[cfg(test)]
+    fn has_changed_or_closed(&self, signal: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+        signal.has_changed().is_err()
+    }
+    fn pending(&self, rid: &str, order: u64) -> bool {
+        self.lock().get(rid).is_some_and(|entry| {
+            entry.order == order
+                && matches!(
+                    entry.phase,
+                    StartPhase::Queued | StartPhase::Admitted | StartPhase::Cancelling
+                )
+        })
+    }
+    /// Archived final Stop record for `rid`: Ok(result) for its chat,
+    /// Err(conflict) for another chat, None if never archived.
+    fn archived(&self, rid: &str, chat: &str) -> Option<Result<Value, &'static str>> {
+        let archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
+        archive.get(&short_digest(rid)).map(|(owner, code)| {
+            if *owner == short_digest(chat) {
+                Ok(decode_outcome(*code))
+            } else {
+                Err("run identity conflict")
+            }
+        })
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, StartEntry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// `recorded`: whether the run already exists (caller holds the state lock).
+    fn register(&self, rid: &str, chat: &str, recorded: bool) -> Registered {
+        let mut entries = self.lock();
+        match entries.get(rid) {
+            Some(entry) if entry.chat != chat => Registered::Refused("run identity conflict"),
+            Some(StartEntry {
+                phase: StartPhase::Cancelled(_) | StartPhase::Cancelling,
+                ..
+            }) => Registered::Refused(CANCELLED_BEFORE_DISPATCH),
+            Some(entry) => Registered::Duplicate(Some((entry.cancel.subscribe(), entry.order))),
+            None if recorded => Registered::Duplicate(None),
+            None if self.archived(rid, chat).is_some() => match self.archived(rid, chat) {
+                Some(Err(conflict)) => Registered::Refused(conflict),
+                _ => Registered::Refused(CANCELLED_BEFORE_DISPATCH),
+            },
+            None => {
+                let (cancel, receiver) = tokio::sync::watch::channel(false);
+                entries.insert(
+                    rid.to_owned(),
+                    StartEntry {
+                        chat: chat.to_owned(),
+                        order: self.next_order(),
+                        phase: StartPhase::Queued,
+                        cancel,
+                        group: Arc::new(std::sync::Mutex::new(None)),
+                    },
+                );
+                Registered::Fresh(receiver)
+            }
+        }
+    }
+    /// Queued -> Admitted; false if a Stop already took it.
+    fn admit(&self, rid: &str) -> bool {
+        match self.lock().get_mut(rid) {
+            Some(entry) if entry.phase == StartPhase::Queued => {
+                entry.phase = StartPhase::Admitted;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+    /// The dispatch fence (caller holds the state lock and records the run
+    /// before releasing it). Admitted -> Dispatched; false if stopped.
+    fn fence(&self, rid: &str) -> bool {
+        let mut entries = self.lock();
+        match entries.get_mut(rid) {
+            Some(entry) if entry.phase == StartPhase::Admitted => {
+                entry.phase = StartPhase::Dispatched;
+                true
+            }
+            Some(_) => false,
+            // An unregistered start passes only if no Stop record exists for
+            // this run ID at all, including archived ones.
+            None => !self
+                .archive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&short_digest(rid)),
+        }
+    }
+    fn group(&self, rid: &str) -> Option<Arc<std::sync::Mutex<Option<u32>>>> {
+        self.lock().get(rid).map(|entry| entry.group.clone())
+    }
+    #[cfg(test)]
+    fn cancelling(&self, rid: &str) -> bool {
+        self.lock()
+            .get(rid)
+            .is_some_and(|entry| entry.phase == StartPhase::Cancelling)
+    }
+    /// Cancelling -> Cancelled(result).
+    fn complete_cancel(&self, rid: &str, result: Value) {
+        let mut entries = self.lock();
+        if entries
+            .get(rid)
+            .is_some_and(|entry| entry.phase == StartPhase::Cancelling)
+        {
+            self.evict_oldest_final(&mut entries, rid);
+            if let Some(entry) = entries.get_mut(rid) {
+                entry.phase = StartPhase::Cancelled(result);
+            }
+        }
+    }
+    /// Atomically end a registered start. If a Stop took it at any point
+    /// (including while the start was already failing on its own), record the
+    /// Stop result and report `true`; otherwise remove the entry.
+    /// Atomically close a registered start. If a Stop took it at any point
+    /// (including while the start was already failing on its own) the entry
+    /// stays `Cancelling` and `true` is returned: the caller rolls back its
+    /// durable state first and only then publishes the Stop result with
+    /// `complete_cancel`. Otherwise the entry is removed and `false` returned;
+    /// from then on a Stop sees either the recorded run or no run at all.
+    fn seal(&self, rid: &str) -> bool {
+        let mut entries = self.lock();
+        match entries.get(rid).map(|entry| &entry.phase) {
+            Some(StartPhase::Cancelling | StartPhase::Cancelled(_)) => true,
+            Some(_) => {
+                entries.remove(rid);
+                false
+            }
+            None => false,
+        }
+    }
+    /// A start that was not cancelled leaves the registry.
+    #[cfg(test)]
+    fn finish(&self, rid: &str) {
+        let mut entries = self.lock();
+        if entries.get(rid).is_some_and(|entry| {
+            matches!(
+                entry.phase,
+                StartPhase::Queued | StartPhase::Admitted | StartPhase::Dispatched
+            )
+        }) {
+            entries.remove(rid);
+        }
+    }
+    fn result(&self, rid: &str, chat: &str) -> Option<Value> {
+        match self.lock().get(rid) {
+            Some(StartEntry {
+                chat: owner,
+                phase: StartPhase::Cancelled(result),
+                ..
+            }) if owner == chat => Some(result.clone()),
+            Some(_) => None,
+            None => self.archived(rid, chat).and_then(Result::ok),
+        }
+    }
+    /// `recorded`: whether the run exists (caller holds the state lock, so no
+    /// fence can record it concurrently).
+    fn stop(&self, rid: &str, chat: &str, recorded: bool) -> StopDecision {
+        let mut entries = self.lock();
+        match entries.get_mut(rid) {
+            Some(entry) if entry.chat != chat => StopDecision::Refused("run identity conflict"),
+            Some(entry) => match &entry.phase {
+                StartPhase::Cancelled(result) => StopDecision::Result(result.clone()),
+                StartPhase::Cancelling => StopDecision::Wait,
+                StartPhase::Dispatched => StopDecision::UseRun,
+                StartPhase::Queued | StartPhase::Admitted => {
+                    entry.phase = StartPhase::Cancelling;
+                    let _ = entry.cancel.send(true);
+                    StopDecision::Wait
+                }
+            },
+            None if recorded => StopDecision::UseRun,
+            None if self.archived(rid, chat).is_some() => match self.archived(rid, chat) {
+                Some(Ok(result)) => StopDecision::Result(result),
+                _ => StopDecision::Refused("run identity conflict"),
+            },
+            None => {
+                // Stop for a run never seen: remember it so a late start of
+                // this run ID is refused. Memory stays bounded by evicting the
+                // oldest final Stop record; live starts are never evicted.
+                self.evict_oldest_final(&mut entries, rid);
+                let result = cancel_response("cancelled", "not_applicable", "unchanged");
+                let (cancel, _) = tokio::sync::watch::channel(true);
+                entries.insert(
+                    rid.to_owned(),
+                    StartEntry {
+                        chat: chat.to_owned(),
+                        order: self.next_order(),
+                        phase: StartPhase::Cancelled(result.clone()),
+                        cancel,
+                        group: Arc::new(std::sync::Mutex::new(None)),
+                    },
+                );
+                StopDecision::Result(result)
+            }
+        }
+    }
+}
+const CANCELLED_BEFORE_DISPATCH: &str = "OPENBOX_CANCELLED_BEFORE_DISPATCH";
+/// Removes a per-run Stop lock from the map when the last Stop using it ends.
+struct CancelLockCleanup<'a> {
+    locks: &'a std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    rid: &'a str,
+    lock: &'a Arc<Mutex<()>>,
+}
+impl Drop for CancelLockCleanup<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        // The map and this Stop hold one reference each; any other holder is a
+        // Stop still waiting for the same run.
+        if locks
+            .get(self.rid)
+            .is_some_and(|held| Arc::ptr_eq(held, self.lock) && Arc::strong_count(held) <= 2)
+        {
+            locks.remove(self.rid);
+        }
+    }
+}
+/// Wait until a process group no longer exists (ESRCH), for at most 5 s.
+async fn process_group_gone(pgid: u32) -> bool {
+    for _ in 0..100 {
+        let alive = unsafe { libc::kill(-(pgid as i32), 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+        if !alive {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+const MAX_STOP_TOMBSTONES: usize = 4096;
+fn cancel_response(status: &str, cleanup: &str, effects: &str) -> Value {
+    json!({"schema":"openbox.offline.cancel.v1","status":status,"cleanup":cleanup,"effects":effects})
 }
 struct PendingQuestion {
     rpc_id: Value,
@@ -230,6 +587,11 @@ struct State {
     question_used_calls: HashSet<String>,
     question_deliveries: HashMap<String, String>,
     options: HashMap<String, Value>,
+    /// Latest settled recoverable generation per chat. Written only when a
+    /// generic run completes with confirmed process cleanup; read by cold
+    /// recovery instead of searching unordered run records.
+    generations: HashMap<String, Value>,
+    next_seq: u64,
 }
 fn fail(s: impl ToString) -> String {
     s.to_string()
@@ -496,6 +858,182 @@ fn all_allowed_receipts_present(run: &Value) -> bool {
         })
     })
 }
+const RECOVERY_CONTRACT: &str = "openbox.cold-recovery.v1";
+const RESTART_REQUIRED: &str = "OPENBOX_TOOL_SESSION_RESTART_REQUIRED";
+/// Key-sorted copy of a JSON value. Workspace feature unification can enable
+/// serde_json's `preserve_order`, so serialization order is not otherwise fixed.
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), canonical_json(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+fn value_digest(value: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&canonical_json(value)).unwrap_or_default())
+    )
+}
+fn run_seq(run: &Value) -> Option<u64> {
+    run.get("seq").and_then(Value::as_u64)
+}
+fn chat_session_meta() -> Value {
+    json!({"claudeCode":{"options":{"tools":["AskUserQuestion"],"settingSources":[],"allowDangerouslySkipPermissions":false}}})
+}
+fn generic_permission_mode(engine: &str) -> &'static str {
+    if engine == "claude" {
+        "default"
+    } else {
+        "read-only"
+    }
+}
+/// Effective native configuration as read back from the adapter's own
+/// `configOptions` after it applied the requested values.
+fn effective_config(options: &Value) -> Value {
+    let current = |matches: &dyn Fn(&Value) -> bool| {
+        let found: Vec<_> = options["configOptions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| matches(v))
+            .collect();
+        match found.as_slice() {
+            [one] => one["currentValue"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map_or(Value::Null, |v| json!(v)),
+            _ => Value::Null,
+        }
+    };
+    json!({
+        "mode": current(&|v| string(v, "id") == "mode"),
+        "model": current(&|v| v["category"] == "model" && v["type"] == "select"),
+        "reasoning_effort": crate::session_config::reasoning_option(options)
+            .map_or(Value::Null, |o| o["current_value"].clone()),
+    })
+}
+/// Immutable identity a completed generic session is recoverable under. Every
+/// field is either fixed by this Host build, re-derived from the private state
+/// root, or supplied by the closed binding and Skill snapshot of the request.
+fn recovery_identity(
+    engine: &str,
+    root: &std::path::Path,
+    binding: &crate::generic_broker::ToolBinding,
+    skill: &Value,
+) -> Result<Value, String> {
+    let closure = crate::offline_acp_process::pinned_closure(engine).ok_or(RESTART_REQUIRED)?;
+    let state_root = fs::canonicalize(root).map_err(|_| RESTART_REQUIRED)?;
+    let state_root = state_root.to_str().ok_or(RESTART_REQUIRED)?;
+    let tools = serde_json::to_value(&binding.tools).map_err(fail)?;
+    Ok(json!({
+        "schema": "openbox.cold-recovery.identity.v1",
+        "contract": RECOVERY_CONTRACT,
+        "host_mode": "pupu_chat",
+        "engine": engine,
+        "closure": closure,
+        "principal": {"uid": unsafe { libc::getuid() }, "state_root": state_root},
+        "native_config": {
+            "permission_mode": generic_permission_mode(engine),
+            "cwd": root.join("work"),
+            "session_meta": chat_session_meta(),
+            "mcp_server": "pupu_tools",
+        },
+        "skill": skill,
+        "tools": {
+            "schema": binding.schema,
+            "revision": binding.revision,
+            "scope_digest": binding.scope_digest,
+            "tools_sha256": value_digest(&tools),
+        },
+    }))
+}
+/// A completed run becomes a recovery generation only with a full identity and
+/// a read-back mode and model. A missing read-back would make the later
+/// equality check vacuous (null == null). Reasoning effort may be null: the
+/// adapter then exposes no effort option, which is itself what is compared.
+fn recoverable(run: &Value) -> bool {
+    string(run, "state") == "completed"
+        && run["recovery_identity"].is_object()
+        && run["effective_config"]["mode"].is_string()
+        && run["effective_config"]["model"].is_string()
+        && run_seq(run).is_some()
+}
+fn generation_digest(run: &Value) -> String {
+    value_digest(
+        &json!({"identity":run["recovery_identity"],"effective_config":run["effective_config"]}),
+    )
+}
+fn validate_recovery_state(s: &State) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for run in s.runs.values() {
+        if let Some(seq) = run.get("seq") {
+            let seq = seq
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= s.next_seq)
+                .ok_or("invalid run sequence")?;
+            if !seen.insert(seq) {
+                return Err("invalid run sequence".into());
+            }
+        }
+    }
+    for (chat, generation) in &s.generations {
+        let run = s
+            .runs
+            .get(string(generation, "run_id"))
+            .ok_or("invalid recovery generation")?;
+        if generation.as_object().is_none_or(|g| g.len() != 4)
+            || generation["generation"].as_u64().is_none_or(|n| n == 0)
+            || string(run, "chat_id") != chat
+            || !recoverable(run)
+            || string(run, "tool_id") != "__generic__"
+            || run.get("seq") != generation.get("seq")
+            || generation["identity_digest"] != json!(generation_digest(run))
+        {
+            return Err("invalid recovery generation".into());
+        }
+    }
+    Ok(())
+}
+/// Select the run a cold recovery must match: the chat's latest settled
+/// generation, and only if no later run of that chat exists. Never searches an
+/// unordered map for "some" earlier run.
+fn cold_generation(s: &State, chat: &str) -> Result<(Value, Value), String> {
+    let generation = s.generations.get(chat).ok_or(RESTART_REQUIRED)?;
+    let run = s
+        .runs
+        .get(string(generation, "run_id"))
+        .ok_or(RESTART_REQUIRED)?;
+    // A later run that provably sent nothing to the native session does not
+    // change it; any other later run (failed after dispatch, unknown, running)
+    // means the generation is no longer the latest settled native state.
+    let latest = s
+        .runs
+        .values()
+        .filter(|r| string(r, "chat_id") == chat)
+        .filter(|r| !(string(r, "state") == "failed" && r["no_request_sent"] == true))
+        .filter_map(run_seq)
+        .max();
+    if latest.is_none()
+        || latest != run_seq(run)
+        || string(run, "chat_id") != chat
+        || !recoverable(run)
+        || generation["identity_digest"] != json!(generation_digest(run))
+    {
+        return Err(RESTART_REQUIRED.into());
+    }
+    Ok((generation.clone(), run.clone()))
+}
 impl AcpSessions {
     pub async fn new(config: SessionConfig) -> Result<Arc<Self>, String> {
         let root = &config.state_dir;
@@ -581,6 +1119,8 @@ impl AcpSessions {
             question_used_calls: HashSet::new(),
             question_deliveries: HashMap::new(),
             options: HashMap::new(),
+            generations: HashMap::new(),
+            next_seq: 0,
         };
         if statefile.exists() {
             if statefile
@@ -642,6 +1182,12 @@ impl AcpSessions {
                     run["approval"] = Value::Null;
                 }
             }
+            state.next_seq = serde_json::from_value(v.get("next_seq").cloned().unwrap_or(json!(0)))
+                .map_err(fail)?;
+            state.generations =
+                serde_json::from_value(v.get("generations").cloned().unwrap_or(json!({})))
+                    .map_err(fail)?;
+            validate_recovery_state(&state)?;
         }
         let process_config = config.process.clone();
         let (process, rx) = Process::spawn(config.process).await.map_err(fail)?;
@@ -664,12 +1210,16 @@ impl AcpSessions {
             official_chat: config.official_chat,
             pupu_chat: config.pupu_chat,
             chat_capabilities: config.chat_capabilities,
+            cold_resume: config.pupu_chat && config.cold_resume,
             labs: Mutex::new(HashMap::new()),
             generic_labs: Mutex::new(HashMap::new()),
             _lock: lock,
             state: Mutex::new(state),
             admission: Mutex::new(()),
             can_load,
+            load_replay: Mutex::new(HashMap::new()),
+            starts: StartRegistry::default(),
+            cancel_locks: std::sync::Mutex::new(HashMap::new()),
         });
         {
             let s = this.state.lock().await;
@@ -699,7 +1249,7 @@ impl AcpSessions {
         Ok(())
     }
     fn save(&self, s: &State) -> Result<(), String> {
-        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs});
+        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs,"generations":s.generations,"next_seq":s.next_seq});
         let mut tmp = tempfile::Builder::new()
             .prefix(".state-")
             .tempfile_in(&self.root)
@@ -728,10 +1278,105 @@ impl AcpSessions {
         reasoning_effort: Option<&str>,
         prompt_parts: Vec<crate::prompt_parts::PromptPart>,
     ) -> Result<Value, String> {
-        let _guard = self.admission.lock().await;
-        let existed = self.generic_processes.lock().await.contains_key(chat);
+        // Register before waiting for admission: a start queued behind another
+        // chat's long recovery must still be stoppable.
+        // A duplicate of a pending start follows that exact registration's
+        // Stop signal instead of waiting for admission. Whenever the followed
+        // registration leaves the pending phases (dispatched, sealed, or its
+        // signal is gone) the duplicate re-evaluates its own registration from
+        // scratch, so it never follows a stale signal or a later registration
+        // by accident, and it never loops without making progress.
+        let mut left: Option<u64> = None;
+        let (cancelled_rx, registered) = loop {
+            if left.is_some() {
+                // Re-evaluating after the followed registration left: yield so
+                // this loop always makes progress against other tasks.
+                tokio::task::yield_now().await;
+            }
+            let registration = {
+                let state = self.state.lock().await;
+                self.starts
+                    .register(rid, chat, state.runs.contains_key(rid))
+            };
+            match registration {
+                Registered::Fresh(receiver) => break (Some(receiver), true),
+                Registered::Duplicate(None) => break (None, false),
+                Registered::Refused(error) => return Err(error.into()),
+                // The same registration we just saw leave pending is still
+                // there (it can only be a recorded, dispatched run): stop
+                // following and continue unregistered (run-identity replay).
+                Registered::Duplicate(Some((_, order))) if left == Some(order) => {
+                    break (None, false);
+                }
+                Registered::Duplicate(Some((mut original, order))) => loop {
+                    let guard = tokio::select! {
+                        guard = self.admission.lock() => Some(guard),
+                        signal = original.wait_for(|c| *c) => {
+                            if signal.is_ok() {
+                                return Err(CANCELLED_BEFORE_DISPATCH.into());
+                            }
+                            // Signal gone: the original left; re-evaluate.
+                            None
+                        }
+                    };
+                    if *original.borrow() {
+                        return Err(CANCELLED_BEFORE_DISPATCH.into());
+                    }
+                    // Won admission while the original is still queued: yield
+                    // it back (FIFO, the original goes next) and keep following.
+                    let keep_following = guard.is_some() && self.starts.pending(rid, order);
+                    drop(guard);
+                    if !keep_following {
+                        left = Some(order);
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                },
+            }
+        };
+        let mut cancel_wait = cancelled_rx.clone();
+        let guard = tokio::select! {
+            guard = self.admission.lock() => Some(guard),
+            _ = async { cancel_wait.as_mut().expect("registered").wait_for(|c| *c).await }, if registered => None,
+        };
+        let Some(_guard) = guard.filter(|_| !registered || self.starts.admit(rid)) else {
+            // Stopped while queued: nothing was started.
+            self.starts.complete_cancel(
+                rid,
+                cancel_response("cancelled", "not_applicable", "unchanged"),
+            );
+            return Err(CANCELLED_BEFORE_DISPATCH.into());
+        };
+        // A duplicate that queued behind its original: once admitted, if the
+        // original is gone without recording a run, this start is the only
+        // one for the run ID and registers itself so Stop reaches it.
+        let (cancelled_rx, registered) = if registered {
+            (cancelled_rx, true)
+        } else {
+            let again = {
+                let state = self.state.lock().await;
+                self.starts
+                    .register(rid, chat, state.runs.contains_key(rid))
+            };
+            match again {
+                Registered::Fresh(receiver) => {
+                    if !self.starts.admit(rid) {
+                        // Stopped between re-registration and admission.
+                        self.starts.complete_cancel(
+                            rid,
+                            cancel_response("cancelled", "not_applicable", "unchanged"),
+                        );
+                        return Err(CANCELLED_BEFORE_DISPATCH.into());
+                    }
+                    (Some(receiver), true)
+                }
+                Registered::Duplicate(_) => (None, false),
+                Registered::Refused(error) => return Err(error.into()),
+            }
+        };
         let result = self
-            .start_inner(
+            .start_admitted(
+                cancelled_rx,
                 chat,
                 text,
                 rid,
@@ -743,13 +1388,120 @@ impl AcpSessions {
                 prompt_parts,
             )
             .await;
+        let (result, cancel_outcome, had_thread) = result;
+        if !registered {
+            return result;
+        }
+        // One atomic transition: a Stop that arrived at any point before this,
+        // even while a failing start was still cleaning up, is honored.
+        if !self.starts.seal(rid) {
+            return result;
+        }
+        if result.is_ok() {
+            // Unreachable: Stop can only take a start before the fence.
+            self.starts
+                .complete_cancel(rid, cancel_response("unknown", "unconfirmed", "unknown"));
+            return result;
+        }
+        // Roll back durable state before the Stop result becomes visible.
+        let mut state = self.state.lock().await;
+        let mut rollback = Ok(());
+        if !had_thread && state.threads.remove(chat).is_some() {
+            state.generations.remove(chat);
+            state.thread_tools.remove(chat);
+            state.thread_models.remove(chat);
+            state.resumed.remove(chat);
+            state.options.remove(chat);
+            rollback = self.save(&state);
+        }
+        drop(state);
+        self.starts.complete_cancel(
+            rid,
+            if rollback.is_ok() {
+                cancel_outcome
+            } else {
+                cancel_response("unknown", "unconfirmed", "unchanged")
+            },
+        );
+        rollback?;
+        Err(CANCELLED_BEFORE_DISPATCH.into())
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn start_admitted(
+        self: &Arc<Self>,
+        cancelled_rx: Option<tokio::sync::watch::Receiver<bool>>,
+        chat: &str,
+        text: &str,
+        rid: &str,
+        model_id: Option<&str>,
+        tool_id: Option<&str>,
+        skill: Option<SkillSnapshot>,
+        tool_binding: Option<crate::generic_broker::ToolBinding>,
+        reasoning_effort: Option<&str>,
+        prompt_parts: Vec<crate::prompt_parts::PromptPart>,
+    ) -> (Result<Value, String>, Value, bool) {
+        let registered = cancelled_rx.is_some();
+        let mut cancel_wait = cancelled_rx;
+        let existed = self.generic_processes.lock().await.contains_key(chat);
+        let had_thread = self.state.lock().await.threads.contains_key(chat);
+        // Stop before the dispatch fence drops the start at its current await
+        // (process spawn, session/load or a config RPC). A dropped owned
+        // process kills its process group; it is verified below.
+        let result = tokio::select! {
+            result = self.start_inner(
+                chat,
+                text,
+                rid,
+                model_id,
+                tool_id,
+                skill,
+                tool_binding,
+                reasoning_effort,
+                prompt_parts,
+            ) => result,
+            _ = async { cancel_wait.as_mut().expect("registered").wait_for(|c| *c).await }, if registered => Err(CANCELLED_BEFORE_DISPATCH.into()),
+        };
+        let had_slot = self
+            .generic_processes
+            .lock()
+            .await
+            .get(chat)
+            .is_some_and(|(run, _, _)| run == rid);
+        let mut cleanup = Ok(());
         if result.is_err() && !existed {
             if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
                 lab.finish().await;
             }
-            self.cleanup_generic_process(chat, rid).await?;
+            cleanup = self.cleanup_generic_process(chat, rid).await;
         }
-        result
+        // The Stop result this start would report if a Stop took it; used
+        // only if the registry says so when the start settles.
+        let spawned = self
+            .starts
+            .group(rid)
+            .and_then(|group| *group.lock().unwrap_or_else(|e| e.into_inner()));
+        let outcome = if had_slot {
+            if cleanup.is_ok() {
+                cancel_response("cancelled", "confirmed", "unchanged")
+            } else {
+                cancel_response("unknown", "unconfirmed", "unchanged")
+            }
+        } else if let Some(pgid) = spawned {
+            // Dropped or failed between spawn and ownership registration: the
+            // process Drop killed the group; confirm it is gone.
+            if process_group_gone(pgid).await {
+                cancel_response("cancelled", "confirmed", "unchanged")
+            } else {
+                cancel_response("unknown", "unconfirmed", "unchanged")
+            }
+        } else {
+            cancel_response("cancelled", "not_applicable", "unchanged")
+        };
+        let result = match cleanup {
+            Err(error) if result.is_err() => Err(error),
+            _ => result,
+        };
+        (result, outcome, had_thread)
     }
     #[allow(clippy::too_many_arguments)]
     async fn start_inner(
@@ -853,16 +1605,23 @@ impl AcpSessions {
                     return Err("run identity conflict".into());
                 }
                 if s.threads.contains_key(chat) {
+                    // Compare against the chat's most recent generic run. Runs
+                    // recorded before sequencing existed sort first (seq 0), with
+                    // the run id as a stable tie-break.
                     let previous = s
                         .runs
-                        .values()
-                        .find(|r| {
+                        .iter()
+                        .filter(|(_, r)| {
                             string(r, "chat_id") == chat && string(r, "tool_id") == "__generic__"
                         })
+                        .max_by_key(|(id, r)| (run_seq(r).unwrap_or(0), id.as_str()))
+                        .map(|(_, r)| r)
                         .ok_or("OPENBOX_TOOL_SELECTION_UNAVAILABLE")?;
                     let old = &previous["tool_binding"];
                     if old["revision"] != binding.revision
                         || old["tools"] != serde_json::to_value(&binding.tools).map_err(fail)?
+                        || old["scope_digest"]
+                            != serde_json::to_value(&binding.scope_digest).map_err(fail)?
                     {
                         return Err("OPENBOX_TOOL_SELECTION_UNAVAILABLE".into());
                     }
@@ -888,7 +1647,31 @@ impl AcpSessions {
             }
         }
         let rebind = tool_binding.is_some() && self.state.lock().await.threads.contains_key(chat);
-        let pinned_model = if rebind && model_id.is_none() {
+        // A rebind whose chat is not owned by this Host instance is a cold
+        // recovery: the native session was created by an earlier Host process.
+        let cold = if rebind && !self.generic_sessions.lock().await.contains(chat) {
+            let s = self.state.lock().await;
+            let binding = tool_binding.as_ref().ok_or(RESTART_REQUIRED)?;
+            if !self.cold_resume_supported()
+                || binding.schema != "openbox.tools.binding.v2"
+                || binding.scope_digest.is_none()
+            {
+                return Err(RESTART_REQUIRED.into());
+            }
+            let (generation, prior) = cold_generation(&s, chat)?;
+            let requested = recovery_identity(&self.engine, &self.root, binding, &skill_metadata)?;
+            let effective = &prior["effective_config"];
+            if requested != prior["recovery_identity"]
+                || model_id.is_some_and(|m| effective["model"] != m)
+                || reasoning_effort.is_some_and(|e| effective["reasoning_effort"] != e)
+            {
+                return Err(RESTART_REQUIRED.into());
+            }
+            Some((generation, prior))
+        } else {
+            None
+        };
+        let pinned_model = if rebind && model_id.is_none() && cold.is_none() {
             Some(
                 self.state
                     .lock()
@@ -901,14 +1684,27 @@ impl AcpSessions {
         } else {
             None
         };
-        let selected_model = model_id.or(pinned_model.as_deref());
-        if rebind && !self.generic_sessions.lock().await.contains(chat) {
-            return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
-        }
+        let cold_config = cold
+            .as_ref()
+            .map(|(_, prior)| prior["effective_config"].clone());
+        let cold_model = cold_config
+            .as_ref()
+            .and_then(|c| c["model"].as_str().map(str::to_owned));
+        let cold_effort = cold_config
+            .as_ref()
+            .and_then(|c| c["reasoning_effort"].as_str().map(str::to_owned));
+        let selected_model = model_id
+            .or(cold_model.as_deref())
+            .or(pinned_model.as_deref());
+        let effort_target = reasoning_effort.or(cold_effort.as_deref());
         let process = if tool_binding.is_some() {
             let mut process_config = self.process_config.clone();
             process_config.owned_broker = true;
-            let (child, rx) = Process::spawn(process_config)
+            let group = self
+                .starts
+                .group(rid)
+                .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
+            let (child, rx) = Process::spawn_observed(process_config, Some(&group))
                 .await
                 .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED")?;
             if rebind
@@ -925,11 +1721,13 @@ impl AcpSessions {
             let handler = child.clone();
             let me = self.clone();
             let scope = (chat.to_owned(), rid.to_owned());
+            // Take the slot lock first: spawning the event task and recording
+            // ownership happen with no await in between, so a dropped start can
+            // never leave a detached task holding the process.
+            let mut slots = self.generic_processes.lock().await;
             let task = tokio::spawn(async move { me.events(rx, handler, Some(scope)).await });
-            self.generic_processes
-                .lock()
-                .await
-                .insert(chat.to_owned(), (rid.to_owned(), child.clone(), task));
+            slots.insert(chat.to_owned(), (rid.to_owned(), child.clone(), task));
+            drop(slots);
             child
         } else {
             self.process.read().await.clone()
@@ -982,11 +1780,12 @@ impl AcpSessions {
                 .map(|lab| vec![lab.declaration()])
                 .or_else(|| generic_lab.as_ref().map(|lab| vec![lab.declaration()]))
                 .unwrap_or_default();
-            json!({"cwd":self.root.join("work"),"mcpServers":servers,"_meta":{"claudeCode":{"options":{"tools":["AskUserQuestion"],"settingSources":[],"allowDangerouslySkipPermissions":false}}}})
+            json!({"cwd":self.root.join("work"),"mcpServers":servers,"_meta":chat_session_meta()})
         } else {
             json!({"cwd":self.root.join("work"),"mcpServers":[{"name":"openbox_offline","command":self.mcp,"args":[self.vfkit,self.iso],"env":[]}]})
         };
         let mut session_options = Value::Null;
+        let mut native_load: Option<Value> = None;
         let existing = {
             let s = self.state.lock().await;
             s.threads.get(chat).cloned()
@@ -999,13 +1798,45 @@ impl AcpSessions {
                 }
                 let mut p = params.clone();
                 p["sessionId"] = json!(sid);
+                if generic_lab.is_some() {
+                    self.load_replay.lock().await.remove(chat);
+                }
                 session_options = process.request("session/load", p).await.map_err(|e| {
-                    if self.official_chat {
+                    if rebind {
+                        RESTART_REQUIRED.into()
+                    } else if self.official_chat {
                         "OPENBOX_PROVIDER_ERROR".into()
                     } else {
                         fail(e)
                     }
                 })?;
+                if generic_lab.is_some() {
+                    // The reader delivers every notification sent before the load
+                    // response, through the event task, before the response
+                    // resolves; none of them could match a running run.
+                    native_load = Some(
+                        self.load_replay
+                            .lock()
+                            .await
+                            .remove(chat)
+                            .unwrap_or_else(|| json!({})),
+                    );
+                }
+                // Every bound chat already has at least one user turn. An adapter
+                // that "loads" a session without replaying any of it has lost or
+                // never found the native history (observed with Codex when its
+                // history stores are missing). Refuse before any prompt on every
+                // generic rebind, warm or cold: a warm turn that continued an
+                // empty thread would otherwise become a recoverable generation.
+                if rebind
+                    && native_load
+                        .as_ref()
+                        .and_then(|v| v["user_message_chunk"].as_u64())
+                        .unwrap_or(0)
+                        == 0
+                {
+                    return Err(RESTART_REQUIRED.into());
+                }
                 self.state.lock().await.resumed.insert(chat.to_owned());
             }
             sid
@@ -1051,9 +1882,27 @@ impl AcpSessions {
                 .options
                 .insert(chat.to_owned(), session_options.clone());
         }
-        let prepared: Result<Option<String>, String> = async {
+        let prepared: Result<(Option<String>, Value), String> = async {
             let mut effective_reasoning_effort: Option<String> = None;
-            let setup = if self.engine == "claude" {
+            let setup = if self.pupu_chat {
+                // Apply the fixed permission mode through configOptions so the
+                // adapter's resulting value is read back, for both engines.
+                let mode = generic_permission_mode(&self.engine);
+                process
+                    .request(
+                        "session/set_config_option",
+                        json!({"sessionId":sid,"configId":"mode","value":mode}),
+                    )
+                    .await
+                    .and_then(|v| {
+                        if effective_config(&v)["mode"] == mode {
+                            session_options = v;
+                            Ok(())
+                        } else {
+                            Err(format!("{mode} mode not accepted"))
+                        }
+                    })
+            } else if self.engine == "claude" {
                 process
                     .request(
                         "session/set_mode",
@@ -1116,7 +1965,7 @@ impl AcpSessions {
                     .insert(chat.to_owned(), value.clone());
                 session_options = value;
             }
-            if let Some(effort) = reasoning_effort {
+            if let Some(effort) = effort_target {
                 let option = crate::session_config::reasoning_option(&session_options)
                     .ok_or("OPENBOX_EFFORT_UNAVAILABLE")?;
                 if !option["options"]
@@ -1157,13 +2006,23 @@ impl AcpSessions {
                     .lock()
                     .await
                     .options
-                    .insert(chat.to_owned(), value);
+                    .insert(chat.to_owned(), value.clone());
+                if self.pupu_chat {
+                    session_options = value;
+                }
                 effective_reasoning_effort = Some(effort.to_owned());
             }
-            Ok(effective_reasoning_effort)
+            let effective = effective_config(&session_options);
+            if let Some(expected) = &cold_config
+                && effective != *expected
+            {
+                // Pinned configuration could not be re-established exactly.
+                return Err(RESTART_REQUIRED.into());
+            }
+            Ok((effective_reasoning_effort, effective))
         }
         .await;
-        let effective_reasoning_effort = match prepared {
+        let (effective_reasoning_effort, effective) = match prepared {
             Ok(value) => value,
             Err(error) => {
                 if generic_lab.is_some() {
@@ -1173,6 +2032,7 @@ impl AcpSessions {
                     let mut state = self.state.lock().await;
                     if !rebind && state.threads.get(chat).is_some_and(|id| id == &sid) {
                         state.threads.remove(chat);
+                        state.generations.remove(chat);
                         state.thread_tools.remove(chat);
                         state.thread_models.remove(chat);
                         state.resumed.remove(chat);
@@ -1185,6 +2045,12 @@ impl AcpSessions {
         };
         {
             let mut s = self.state.lock().await;
+            // Dispatch fence: with the state lock held, either close the start
+            // for pre-dispatch Stop and record the run, or honor a Stop that
+            // already arrived. Nothing is sent to the model before this point.
+            if !self.starts.fence(rid) {
+                return Err(CANCELLED_BEFORE_DISPATCH.into());
+            }
             if tool_binding.is_some() {
                 let options: Vec<_> = session_options["configOptions"]
                     .as_array()
@@ -1200,7 +2066,22 @@ impl AcpSessions {
                     s.thread_models.insert(chat.to_owned(), current.to_owned());
                 }
             }
-            s.runs.insert(rid.to_owned(),json!({"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":"starting","text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
+            s.next_seq += 1;
+            let seq = s.next_seq;
+            let identity = match tool_binding.as_ref() {
+                Some(binding)
+                    if self.pupu_chat
+                        && binding.schema == "openbox.tools.binding.v2"
+                        && binding.scope_digest.is_some() =>
+                {
+                    recovery_identity(&self.engine, &self.root, binding, &skill_metadata)?
+                }
+                _ => Value::Null,
+            };
+            let cold_recovery = cold.as_ref().map_or(Value::Null, |(generation, _)| {
+                json!({"from_generation":generation["generation"],"from_run":generation["run_id"],"identity_digest":generation["identity_digest"]})
+            });
+            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
             self.save(&s)?;
         }
         if let Some(lab) = &lab
@@ -1208,6 +2089,10 @@ impl AcpSessions {
         {
             let mut s = self.state.lock().await;
             let r = s.runs.get_mut(rid).expect("run saved");
+            if string(r, "state") != "starting" {
+                // A Stop already settled this run; keep its recorded outcome.
+                return Err(error);
+            }
             r["state"] = json!("failed");
             r["error"] = json!("OPENBOX_TOOL_UNAVAILABLE");
             self.save(&s)?;
@@ -1215,7 +2100,20 @@ impl AcpSessions {
         }
         {
             let mut s = self.state.lock().await;
-            s.runs.get_mut(rid).unwrap()["state"] = json!("running");
+            let run = s.runs.get_mut(rid).expect("run saved");
+            if string(run, "state") == "starting" {
+                run["state"] = json!("running");
+            } else if string(run, "state") != "running" {
+                // Stopped after the fence and before the prompt: the run is
+                // already settled (Unknown, per SEQ-033); never dispatch.
+                drop(s);
+                if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
+                    lab.finish().await;
+                }
+                return Ok(
+                    json!({"run_id":rid,"thread_id":sid,"effective_reasoning_effort":effective_reasoning_effort}),
+                );
+            }
             self.save(&s)?;
         }
         let has_images = attachment_prompt.iter().any(|part| part["type"] == "image");
@@ -1389,6 +2287,22 @@ impl AcpSessions {
                 }
                 r["approval"] = Value::Null;
             }
+            if let Some(r) = s.runs.get(&rid)
+                && recoverable(r)
+                && let Some(seq) = run_seq(r)
+            {
+                let digest = generation_digest(r);
+                let generation = s
+                    .generations
+                    .get(&chat)
+                    .and_then(|g| g["generation"].as_u64())
+                    .unwrap_or(0)
+                    + 1;
+                s.generations.insert(
+                    chat.clone(),
+                    json!({"generation":generation,"run_id":rid,"seq":seq,"identity_digest":digest}),
+                );
+            }
             let discard_empty = generic_lab.is_some()
                 && !rebind
                 && s.runs
@@ -1397,6 +2311,7 @@ impl AcpSessions {
                 && s.threads.get(&chat).is_some_and(|id| id == &sid);
             if discard_empty {
                 s.threads.remove(&chat);
+                s.generations.remove(&chat);
                 s.thread_tools.remove(&chat);
                 s.thread_models.remove(&chat);
                 s.resumed.remove(&chat);
@@ -1418,6 +2333,11 @@ impl AcpSessions {
         let native_pdf =
             enabled && self.engine == "claude" && caps["embeddedContext"].as_bool() == Some(true);
         json!({"schema":"openbox.offline.media-capabilities.v1","image":image,"native_pdf":native_pdf,"model_image_guard":if self.engine == "codex" {"adapter"} else {"unknown"},"max_part_bytes":4194304,"max_total_bytes":8388608,"max_parts":16})
+    }
+    /// Cold recovery of completed generic tool sessions (BC-044) is admitted
+    /// only in PuPu chat mode; every other mode refuses it before dispatch.
+    pub fn cold_resume_supported(&self) -> bool {
+        self.pupu_chat && self.cold_resume
     }
     pub fn supports_questions(&self) -> bool {
         self.official_chat || self.pupu_chat
@@ -1456,10 +2376,55 @@ impl AcpSessions {
         Ok(out)
     }
     pub async fn cancel(&self, chat: &str, rid: &str) -> Result<Value, String> {
-        // Serialize against admission and other cancels. A start must have recorded
-        // its ownership before Stop can choose which process it may terminate.
-        let _admission = self.admission.lock().await;
-        let response = |status, cleanup, effects| json!({"schema":"openbox.offline.cancel.v1","status":status,"cleanup":cleanup,"effects":effects});
+        // Stop must not wait for a start that holds admission across native
+        // RPCs (process spawn, session/load, configuration). Stops serialize
+        // among themselves only. A start that has not reached the dispatch
+        // fence is cancelled through its pending entry; a recorded run is
+        // stopped through its owned process below.
+        let response = cancel_response;
+        // One synchronous decision against the start registry, taken while the
+        // state lock is held so no fence can record the run in between.
+        let decision = {
+            let state = self.state.lock().await;
+            self.starts.stop(rid, chat, state.runs.contains_key(rid))
+        };
+        match decision {
+            StopDecision::Result(result) => return Ok(result),
+            StopDecision::Refused(error) => return Err(error.into()),
+            StopDecision::Wait => {
+                // Not under any Stop lock: waiting here must not delay other Stops.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                loop {
+                    if let Some(result) = self.starts.result(rid, chat) {
+                        return Ok(result);
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        // Fenced: nothing can be dispatched, but cleanup is not yet seen.
+                        return Ok(response("unknown", "unconfirmed", "unchanged"));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+            StopDecision::UseRun => {}
+        }
+        let run_lock = self
+            .cancel_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(rid.to_owned())
+            .or_default()
+            .clone();
+        let _cancel = run_lock.lock().await;
+        // Drop this run's Stop lock from the map once no other Stop holds it.
+        // Locals drop in reverse order, so `_cleanup` runs just before the
+        // `_cancel` guard is released. That is safe: this Stop has no work left
+        // then, and a Stop arriving in between creates a fresh lock for the run
+        // and is serialized against later Stops through it.
+        let _cleanup = CancelLockCleanup {
+            locks: &self.cancel_locks,
+            rid,
+            lock: &run_lock,
+        };
         // No broker operation takes the run-state lock while holding its own
         // lock. Clone the broker before taking state, then fence it while state
         // is held so approval and the durable stop have one ordering.
@@ -1775,7 +2740,21 @@ impl AcpSessions {
                                     && matches!(string(r, "state"), "running" | "approval")
                             })
                             .map(|(id, _)| id.clone());
-                    let Some(rid) = rid else { continue };
+                    let Some(rid) = rid else {
+                        drop(s);
+                        if let Some((chat, _)) = &scope {
+                            let kind = string(u, "sessionUpdate").to_owned();
+                            let mut replay = self.load_replay.lock().await;
+                            let counts = replay.entry(chat.clone()).or_insert_with(|| json!({}));
+                            if counts
+                                .as_object()
+                                .is_some_and(|m| m.len() < 64 || m.contains_key(&kind))
+                            {
+                                counts[&kind] = json!(counts[&kind].as_u64().unwrap_or(0) + 1);
+                            }
+                        }
+                        continue;
+                    };
                     let generic = s
                         .runs
                         .get(&rid)
@@ -2393,6 +3372,8 @@ mod tests {
             question_used_calls: HashSet::new(),
             question_deliveries: HashMap::new(),
             options: HashMap::new(),
+            generations: HashMap::new(),
+            next_seq: 0,
         };
         s.threads.insert("chat".into(), "session".into());
         s.thread_tools.insert("chat".into(), true);
@@ -2658,5 +3639,493 @@ mod tests {
         let mut extra = args.clone();
         extra["extra"] = json!(true);
         assert!(!valid_arguments("claude", &extra));
+    }
+}
+
+#[cfg(test)]
+mod cold_recovery_tests {
+    use super::*;
+    use crate::generic_broker::ToolBinding;
+    fn state() -> State {
+        State {
+            threads: HashMap::new(),
+            thread_tools: HashMap::new(),
+            thread_models: HashMap::new(),
+            runs: HashMap::new(),
+            resumed: HashSet::new(),
+            pending: HashMap::new(),
+            proposals: HashMap::new(),
+            questions: HashMap::new(),
+            question_calls: HashSet::new(),
+            question_used_calls: HashSet::new(),
+            question_deliveries: HashMap::new(),
+            options: HashMap::new(),
+            generations: HashMap::new(),
+            next_seq: 0,
+        }
+    }
+    fn binding(scope: &str) -> ToolBinding {
+        serde_json::from_value(json!({"schema":"openbox.tools.binding.v2","binding_id":"b","revision":"r","scope_digest":scope,"tools":[{"name":"read","description":"d","inputSchema":{"type":"object"},"toolkit_id":"k"}]})).unwrap()
+    }
+    fn completed(s: &mut State, chat: &str, rid: &str, mode: &str) {
+        s.next_seq += 1;
+        let run = json!({"seq":s.next_seq,"chat_id":chat,"tool_id":"__generic__","state":"completed","thread_id":"t","recovery_identity":{"engine":"codex","mode":mode},"effective_config":{"mode":mode,"model":"m","reasoning_effort":null}});
+        let digest = generation_digest(&run);
+        let generation = s
+            .generations
+            .get(chat)
+            .and_then(|g| g["generation"].as_u64())
+            .unwrap_or(0)
+            + 1;
+        s.generations.insert(
+            chat.into(),
+            json!({"generation":generation,"run_id":rid,"seq":s.next_seq,"identity_digest":digest}),
+        );
+        s.runs.insert(rid.into(), run);
+    }
+
+    #[test]
+    fn digest_is_independent_of_key_construction_order() {
+        let a: Value = serde_json::from_str(r#"{"b":1,"a":{"y":2,"x":3}}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"a":{"x":3,"y":2},"b":1}"#).unwrap();
+        assert_eq!(value_digest(&a), value_digest(&b));
+        assert_ne!(
+            value_digest(&a),
+            value_digest(&json!({"a":{"x":3,"y":2},"b":2}))
+        );
+    }
+
+    #[test]
+    fn cold_generation_is_the_latest_settled_run_not_an_arbitrary_one() {
+        let mut s = state();
+        // Many earlier completed runs: a map search would return any of them.
+        for i in 0..32 {
+            completed(&mut s, "chat", &format!("{i:032x}"), "read-only");
+        }
+        let latest = format!("{:032x}", 31);
+        for _ in 0..8 {
+            let (generation, run) = cold_generation(&s, "chat").unwrap();
+            assert_eq!(generation["run_id"], json!(latest));
+            assert_eq!(run["seq"], json!(32));
+            assert_eq!(generation["generation"], json!(32));
+        }
+        assert!(validate_recovery_state(&s).is_ok());
+    }
+
+    #[test]
+    fn cold_generation_refuses_later_unsettled_runs_and_missing_or_altered_records() {
+        let mut s = state();
+        completed(&mut s, "chat", &"1".repeat(32), "read-only");
+        assert!(cold_generation(&s, "chat").is_ok());
+        assert_eq!(cold_generation(&s, "other").unwrap_err(), RESTART_REQUIRED);
+        // A later failed run (e.g. pre-prompt failure) leaves no settled successor.
+        let mut later = s.runs[&"1".repeat(32)].clone();
+        s.next_seq += 1;
+        later["seq"] = json!(s.next_seq);
+        later["state"] = json!("failed");
+        s.runs.insert("2".repeat(32), later);
+        assert_eq!(cold_generation(&s, "chat").unwrap_err(), RESTART_REQUIRED);
+        s.runs.remove(&"2".repeat(32));
+        // The record must still describe the exact identity and effective config.
+        s.runs.get_mut(&"1".repeat(32)).unwrap()["effective_config"]["mode"] = json!("full-access");
+        assert_eq!(cold_generation(&s, "chat").unwrap_err(), RESTART_REQUIRED);
+        assert!(validate_recovery_state(&s).is_err());
+    }
+
+    #[test]
+    fn missing_read_back_is_not_recoverable_and_preprompt_failures_do_not_block() {
+        let mut s = state();
+        completed(&mut s, "chat", &"1".repeat(32), "read-only");
+        let run = s.runs[&"1".repeat(32)].clone();
+        assert!(recoverable(&run));
+        for field in ["mode", "model"] {
+            let mut bad = run.clone();
+            bad["effective_config"][field] = Value::Null;
+            assert!(!recoverable(&bad), "{field}");
+        }
+        let mut no_effort = run.clone();
+        no_effort["effective_config"]["reasoning_effort"] = Value::Null;
+        assert!(recoverable(&no_effort));
+        // A later run that provably sent nothing leaves the generation usable.
+        let mut nothing_sent = run.clone();
+        s.next_seq += 1;
+        nothing_sent["seq"] = json!(s.next_seq);
+        nothing_sent["state"] = json!("failed");
+        nothing_sent["no_request_sent"] = json!(true);
+        s.runs.insert("3".repeat(32), nothing_sent);
+        assert!(cold_generation(&s, "chat").is_ok());
+        s.runs.get_mut(&"3".repeat(32)).unwrap()["no_request_sent"] = json!(false);
+        assert!(cold_generation(&s, "chat").is_err());
+    }
+
+    #[test]
+    fn persisted_generation_records_are_closed_and_consistent() {
+        let mut s = state();
+        completed(&mut s, "chat", &"1".repeat(32), "read-only");
+        assert!(validate_recovery_state(&s).is_ok());
+        let good = s.generations["chat"].clone();
+        for (key, value) in [
+            ("generation", json!(0)),
+            ("seq", json!(9)),
+            ("run_id", json!("2".repeat(32))),
+            ("identity_digest", json!("0".repeat(64))),
+            ("extra", json!(true)),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            s.generations.insert("chat".into(), bad);
+            assert!(validate_recovery_state(&s).is_err(), "{key}");
+        }
+        s.generations.insert("chat".into(), good.clone());
+        s.generations.insert("elsewhere".into(), good);
+        assert!(validate_recovery_state(&s).is_err());
+        s.generations.remove("elsewhere");
+        s.next_seq = 0;
+        assert!(validate_recovery_state(&s).is_err());
+    }
+
+    #[test]
+    fn identity_binds_engine_closure_scope_tools_and_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = recovery_identity("codex", dir.path(), &binding(&"a".repeat(64)), &Value::Null)
+            .unwrap();
+        assert_eq!(
+            base,
+            recovery_identity("codex", dir.path(), &binding(&"a".repeat(64)), &Value::Null)
+                .unwrap()
+        );
+        assert_eq!(
+            base["closure"],
+            crate::offline_acp_process::pinned_closure("codex").unwrap()
+        );
+        assert_eq!(base["native_config"]["permission_mode"], "read-only");
+        let differs = [
+            recovery_identity(
+                "claude",
+                dir.path(),
+                &binding(&"a".repeat(64)),
+                &Value::Null,
+            )
+            .unwrap(),
+            recovery_identity("codex", dir.path(), &binding(&"b".repeat(64)), &Value::Null)
+                .unwrap(),
+            recovery_identity(
+                "codex",
+                dir.path(),
+                &binding(&"a".repeat(64)),
+                &json!({"skill_revision":"x"}),
+            )
+            .unwrap(),
+            recovery_identity(
+                "codex",
+                tempfile::tempdir().unwrap().path(),
+                &binding(&"a".repeat(64)),
+                &Value::Null,
+            )
+            .unwrap(),
+        ];
+        for other in differs {
+            assert_ne!(base, other);
+        }
+        let mut changed = binding(&"a".repeat(64));
+        changed.tools[0].description = "other".into();
+        assert_ne!(
+            base,
+            recovery_identity("codex", dir.path(), &changed, &Value::Null).unwrap()
+        );
+        assert!(
+            recovery_identity(
+                "unknown",
+                dir.path(),
+                &binding(&"a".repeat(64)),
+                &Value::Null
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn effective_config_reads_unique_current_values_only() {
+        let options = json!({"configOptions":[
+            {"id":"mode","category":"mode","type":"select","currentValue":"read-only","options":[]},
+            {"id":"model","category":"model","type":"select","currentValue":"m1","options":[]},
+            {"id":"effort","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"high","name":"High"}]}
+        ]});
+        assert_eq!(
+            effective_config(&options),
+            json!({"mode":"read-only","model":"m1","reasoning_effort":"high"})
+        );
+        let mut ambiguous = options.clone();
+        ambiguous["configOptions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"mode","currentValue":"default"}));
+        assert_eq!(effective_config(&ambiguous)["mode"], Value::Null);
+        assert_eq!(
+            effective_config(&json!({})),
+            json!({"mode":null,"model":null,"reasoning_effort":null})
+        );
+    }
+}
+
+#[cfg(test)]
+mod start_registry_tests {
+    use super::*;
+    fn fresh(r: &StartRegistry, rid: &str, chat: &str) -> tokio::sync::watch::Receiver<bool> {
+        match r.register(rid, chat, false) {
+            Registered::Fresh(rx) => rx,
+            _ => panic!("expected fresh registration"),
+        }
+    }
+    fn cancelled() -> Value {
+        cancel_response("cancelled", "not_applicable", "unchanged")
+    }
+
+    #[test]
+    fn stop_before_start_is_remembered_and_refuses_the_late_start() {
+        // R1 ordering: Stop for an unseen run, then its start arrives.
+        let r = StartRegistry::default();
+        assert_eq!(r.stop("x", "a", false), StopDecision::Result(cancelled()));
+        assert!(matches!(
+            r.register("x", "a", false),
+            Registered::Refused(CANCELLED_BEFORE_DISPATCH)
+        ));
+        assert!(!r.fence("x"), "a tombstoned run can never pass the fence");
+        assert_eq!(r.stop("x", "a", false), StopDecision::Result(cancelled()));
+    }
+
+    #[test]
+    fn start_before_stop_is_cancelled_and_can_never_reach_the_fence() {
+        // R1 ordering reversed, at every pre-dispatch phase.
+        for admitted in [false, true] {
+            let r = StartRegistry::default();
+            let rx = fresh(&r, "x", "a");
+            if admitted {
+                assert!(r.admit("x"));
+            }
+            assert_eq!(r.stop("x", "a", false), StopDecision::Wait);
+            assert!(*rx.borrow(), "start is signalled");
+            assert!(!r.admit("x"));
+            assert!(!r.fence("x"), "Stop accepted => dispatch impossible");
+            assert!(r.cancelling("x"));
+            assert_eq!(r.result("x", "a"), None);
+            r.complete_cancel("x", cancelled());
+            assert_eq!(r.result("x", "a"), Some(cancelled()));
+            r.finish("x");
+            assert_eq!(r.stop("x", "a", false), StopDecision::Result(cancelled()));
+            assert!(matches!(
+                r.register("x", "a", false),
+                Registered::Refused(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn fence_before_stop_routes_stop_to_the_recorded_run() {
+        let r = StartRegistry::default();
+        let _rx = fresh(&r, "x", "a");
+        assert!(r.admit("x"));
+        assert!(r.fence("x"));
+        assert_eq!(r.stop("x", "a", true), StopDecision::UseRun);
+        assert!(!r.cancelling("x"));
+        r.finish("x");
+        assert_eq!(r.stop("x", "a", true), StopDecision::UseRun);
+    }
+
+    #[test]
+    fn every_stop_record_is_bound_to_its_chat() {
+        // R2: tombstone, queued start, and completed cancellation.
+        let r = StartRegistry::default();
+        assert_eq!(
+            r.stop("tomb", "a", false),
+            StopDecision::Result(cancelled())
+        );
+        let _q = fresh(&r, "queued", "a");
+        let _c = fresh(&r, "done", "a");
+        assert_eq!(r.stop("done", "a", false), StopDecision::Wait);
+        r.complete_cancel("done", cancelled());
+        for rid in ["tomb", "queued", "done"] {
+            assert_eq!(
+                r.stop(rid, "b", false),
+                StopDecision::Refused("run identity conflict"),
+                "{rid}"
+            );
+            assert!(
+                matches!(
+                    r.register(rid, "b", false),
+                    Registered::Refused("run identity conflict")
+                ),
+                "{rid}"
+            );
+            assert_eq!(r.result(rid, "b"), None, "{rid}");
+        }
+        assert!(!r.cancelling("queued"), "foreign Stop must not cancel");
+        assert_eq!(
+            r.stop("done", "a", false),
+            StopDecision::Result(cancelled())
+        );
+    }
+
+    #[test]
+    fn stop_during_a_failing_starts_cleanup_still_gets_a_result() {
+        // N1: the start already failed on its own and is cleaning up when Stop
+        // arrives; settling must complete the Stop, not leave Cancelling.
+        let r = StartRegistry::default();
+        let _rx = fresh(&r, "x", "a");
+        assert!(r.admit("x"));
+        assert_eq!(r.stop("x", "a", false), StopDecision::Wait);
+        let outcome = cancel_response("cancelled", "confirmed", "unchanged");
+        assert!(r.seal("x"));
+        // Sealed but not yet published: the Stop keeps waiting while the start
+        // rolls back its durable state.
+        assert_eq!(r.result("x", "a"), None);
+        r.complete_cancel("x", outcome.clone());
+        assert_eq!(r.result("x", "a"), Some(outcome.clone()));
+        assert_eq!(r.stop("x", "a", false), StopDecision::Result(outcome));
+        // Without a Stop, settling removes the entry and nothing is cancelled.
+        let _rx = fresh(&r, "y", "a");
+        assert!(r.admit("y"));
+        assert!(!r.seal("y"));
+        assert!(matches!(r.register("y", "a", false), Registered::Fresh(_)));
+        // A start stopped while queued keeps its recorded result.
+        let _rx = fresh(&r, "z", "a");
+        assert_eq!(r.stop("z", "a", false), StopDecision::Wait);
+        r.complete_cancel("z", cancelled());
+        assert!(r.seal("z"));
+        assert_eq!(r.result("z", "a"), Some(cancelled()));
+    }
+
+    #[test]
+    fn final_stop_records_are_compacted_never_forgotten() {
+        let r = StartRegistry::default();
+        let _live = fresh(&r, "live", "a");
+        for i in 0..MAX_STOP_TOMBSTONES + 3 {
+            assert_eq!(
+                r.stop(&format!("t{i}"), "a", false),
+                StopDecision::Result(cancelled())
+            );
+        }
+        let entries = r.lock();
+        assert_eq!(r.archive.lock().unwrap().len(), 3);
+        let finals = entries
+            .values()
+            .filter(|e| matches!(e.phase, StartPhase::Cancelled(_)))
+            .count();
+        assert_eq!(finals, MAX_STOP_TOMBSTONES);
+        assert!(!entries.contains_key("t0") && !entries.contains_key("t2"));
+        assert!(entries.contains_key(&format!("t{}", MAX_STOP_TOMBSTONES + 2)));
+        assert!(
+            entries.contains_key("live"),
+            "live starts are never evicted"
+        );
+        drop(entries);
+        // Evicted records are archived, never forgotten: the late start of an
+        // evicted run ID is still refused, its Stop still answers the same,
+        // and another chat is still refused.
+        assert!(matches!(
+            r.register("t0", "a", false),
+            Registered::Refused(CANCELLED_BEFORE_DISPATCH)
+        ));
+        assert_eq!(r.stop("t0", "a", false), StopDecision::Result(cancelled()));
+        assert_eq!(r.result("t0", "a"), Some(cancelled()));
+        assert_eq!(
+            r.stop("t0", "b", false),
+            StopDecision::Refused("run identity conflict")
+        );
+        assert!(matches!(
+            r.register("t0", "b", false),
+            Registered::Refused("run identity conflict")
+        ));
+        assert!(!r.fence("t0"));
+        // A Stop always gets an answer; the queued start stays stoppable.
+        assert_eq!(r.stop("live", "a", false), StopDecision::Wait);
+        r.complete_cancel("live", cancelled());
+        assert_eq!(r.result("live", "a"), Some(cancelled()));
+    }
+
+    fn follow(r: &StartRegistry, rid: &str) -> (tokio::sync::watch::Receiver<bool>, u64) {
+        match r.register(rid, "a", false) {
+            Registered::Duplicate(Some(original)) => original,
+            _ => panic!("expected to follow a pending original"),
+        }
+    }
+
+    #[test]
+    fn duplicates_follow_while_the_original_is_pending() {
+        let r = StartRegistry::default();
+        let _rx = fresh(&r, "x", "a");
+        let (_, x) = follow(&r, "x");
+        assert!(r.pending("x", x), "queued");
+        assert!(r.admit("x"));
+        assert!(r.pending("x", x), "admitted");
+        assert!(r.fence("x"));
+        assert!(!r.pending("x", x), "dispatched: duplicate replays the run");
+        let _rx = fresh(&r, "y", "a");
+        let (_, y) = follow(&r, "y");
+        assert_eq!(r.stop("y", "a", false), StopDecision::Wait);
+        assert!(r.pending("y", y), "cancelling: duplicate keeps following");
+        r.complete_cancel("y", cancelled());
+        assert!(!r.pending("y", y));
+        let _rx = fresh(&r, "z", "a");
+        let (_, z) = follow(&r, "z");
+        assert!(!r.seal("z"));
+        assert!(!r.pending("z", z), "sealed: duplicate re-evaluates");
+    }
+
+    #[test]
+    fn a_duplicate_never_follows_a_stale_signal_or_a_later_registration() {
+        // C1: original O fails before the fence and is removed; duplicate D1
+        // re-registers the run ID; duplicate D2 still holds O's subscription.
+        let r = StartRegistry::default();
+        let o = fresh(&r, "x", "a");
+        let (mut d2_signal, o_order) = follow(&r, "x");
+        assert!(r.admit("x"));
+        assert!(!r.seal("x"), "O failed on its own and left");
+        drop(o);
+        let _d1 = fresh(&r, "x", "a");
+        // D2's followed registration is no longer pending although the run ID
+        // has a pending entry again: D2 must stop following O, not spin.
+        assert!(!r.pending("x", o_order));
+        assert!(r.has_changed_or_closed(&mut d2_signal));
+        // Re-evaluating, D2 follows D1 by its own order and D1's Stop signal.
+        let (d1_signal, d1_order) = follow(&r, "x");
+        assert_ne!(d1_order, o_order);
+        assert!(r.pending("x", d1_order));
+        assert_eq!(r.stop("x", "a", false), StopDecision::Wait);
+        assert!(*d1_signal.borrow(), "D2 now ends with D1's Stop");
+    }
+
+    #[test]
+    fn archived_outcomes_never_decode_an_unknown_effect_as_unchanged() {
+        for (status, cleanup, effects) in STOP_OUTCOMES {
+            let result = cancel_response(status, cleanup, effects);
+            assert_eq!(decode_outcome(encode_outcome(&result)), result);
+        }
+        let odd = cancel_response("cancelled", "confirmed", "unknown");
+        assert_eq!(
+            decode_outcome(encode_outcome(&odd)),
+            cancel_response("unknown", "unconfirmed", "unknown")
+        );
+        assert_eq!(decode_outcome(200)["effects"], "unknown");
+    }
+
+    #[test]
+    fn recorded_or_duplicate_starts_are_not_registered_twice() {
+        let r = StartRegistry::default();
+        assert!(matches!(
+            r.register("x", "a", true),
+            Registered::Duplicate(None)
+        ));
+        let _rx = fresh(&r, "y", "a");
+        let (follow, _) = follow(&r, "y");
+        assert_eq!(r.stop("y", "a", false), StopDecision::Wait);
+        assert!(*follow.borrow());
+        r.complete_cancel("y", cancelled());
+        assert!(r.seal("y"));
+        let _ = r.result("y", "a");
+        let r = StartRegistry::default();
+        let _rx = fresh(&r, "y", "a");
+        r.finish("y");
+        assert!(matches!(r.register("y", "a", false), Registered::Fresh(_)));
     }
 }

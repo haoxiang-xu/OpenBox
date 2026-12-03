@@ -61,6 +61,29 @@ pub struct Process {
     stopped: AtomicBool,
 }
 
+const CODEX_NODE_SHA256: &str = "ee6fb0e015284d83a91e8ec5213f43a157f8a392b58555301682892ba928c04a";
+const CODEX_ADAPTER_SHA256: &str =
+    "df41d2b8fc9d1247c035adcaf73d639c610b579ed84dbe5e6e98f51cc2940827";
+const CODEX_CLI_SHA256: &str = "f30a99714dc984876864239ef60563949b1e21421a7c9180422f51fd39186bc6";
+const CLAUDE_ADAPTER_SHA256: &str =
+    "bf613014aa60443a256a2d8168544c02694f1015e09bbbd9c928955b331f63d9";
+const CLAUDE_CLI_SHA256: &str = "4874591dc39bff1188921b82cbeb8a44e3a33b0f92c888b3d43639b9344101f7";
+const CODEX_CODE_MODE_HOST_SHA256: &str =
+    "0694f0e5c606a0015786cb94fb527b9526b4d892574cf5ba0e6bc7618cbc0d9d";
+/// Fixed executable closure verified by `Process::spawn` for each engine. Cold
+/// recovery binds a native session to exactly this closure; the values are the
+/// same constants the spawn path checks, never a self-reported version string.
+pub fn pinned_closure(engine: &str) -> Option<Value> {
+    match engine {
+        "codex" => Some(
+            json!({"adapter":"@agentclientprotocol/codex-acp@2.12.1","adapter_sha256":CODEX_ADAPTER_SHA256,"cli":"codex@0.172.0","cli_sha256":CODEX_CLI_SHA256,"node_sha256":CODEX_NODE_SHA256,"code_mode_host_sha256":CODEX_CODE_MODE_HOST_SHA256}),
+        ),
+        "claude" => Some(
+            json!({"adapter":"@agentclientprotocol/claude-agent-acp@0.113.0","adapter_sha256":CLAUDE_ADAPTER_SHA256,"cli":"claude","cli_sha256":CLAUDE_CLI_SHA256}),
+        ),
+        _ => None,
+    }
+}
 fn private_dir(path: &Path) -> Result<(), String> {
     let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.permissions().mode() & 0o077 != 0 {
@@ -132,6 +155,15 @@ fn configure_owned_broker_timeout(
 }
 impl Process {
     pub async fn spawn(config: ProcessConfig) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
+        Self::spawn_observed(config, None).await
+    }
+    /// Like `spawn`, and publishes the new process group ID to `group` as soon
+    /// as the child exists, so a caller that drops this future mid-initialize
+    /// can still verify that the (killed) group is gone.
+    pub async fn spawn_observed(
+        config: ProcessConfig,
+        group: Option<&std::sync::Mutex<Option<u32>>>,
+    ) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err("offline ACP requires macOS arm64".into());
         }
@@ -183,21 +215,9 @@ impl Process {
                 let node = std::fs::canonicalize(node).map_err(|e| e.to_string())?;
                 let a = assets.join("codex-acp-v2.12.1/dist/index.js");
                 let c = assets.join("codex-v0.172.0/codex-aarch64-apple-darwin");
-                verify(
-                    &node,
-                    "ee6fb0e015284d83a91e8ec5213f43a157f8a392b58555301682892ba928c04a",
-                )
-                .await?;
-                verify(
-                    &a,
-                    "df41d2b8fc9d1247c035adcaf73d639c610b579ed84dbe5e6e98f51cc2940827",
-                )
-                .await?;
-                verify(
-                    &c,
-                    "f30a99714dc984876864239ef60563949b1e21421a7c9180422f51fd39186bc6",
-                )
-                .await?;
+                verify(&node, CODEX_NODE_SHA256).await?;
+                verify(&a, CODEX_ADAPTER_SHA256).await?;
+                verify(&c, CODEX_CLI_SHA256).await?;
                 (node, vec![a], c)
             }
             "claude" => {
@@ -206,27 +226,15 @@ impl Process {
                 }
                 let a = assets.join("claude-v0.113.0/claude-agent-acp");
                 let c = assets.join("claude-v0.113.0/claude");
-                verify(
-                    &a,
-                    "bf613014aa60443a256a2d8168544c02694f1015e09bbbd9c928955b331f63d9",
-                )
-                .await?;
-                verify(
-                    &c,
-                    "4874591dc39bff1188921b82cbeb8a44e3a33b0f92c888b3d43639b9344101f7",
-                )
-                .await?;
+                verify(&a, CLAUDE_ADAPTER_SHA256).await?;
+                verify(&c, CLAUDE_CLI_SHA256).await?;
                 (a, vec![], c)
             }
             _ => return Err("unknown engine".into()),
         };
         let code_mode_host = if config.engine == "codex" {
             let host = assets.join("codex-v0.172.0/codex-code-mode-host");
-            verify(
-                &host,
-                "0694f0e5c606a0015786cb94fb527b9526b4d892574cf5ba0e6bc7618cbc0d9d",
-            )
-            .await?;
+            verify(&host, CODEX_CODE_MODE_HOST_SHA256).await?;
             Some(host)
         } else {
             None
@@ -342,6 +350,9 @@ impl Process {
         );
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         let pid = child.id().ok_or("missing PID")?;
+        if let Some(group) = group {
+            *group.lock().expect("process group sink") = Some(pid);
+        }
         let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("missing stdin")?));
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));

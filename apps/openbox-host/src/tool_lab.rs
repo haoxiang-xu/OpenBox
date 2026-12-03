@@ -332,6 +332,11 @@ async fn mcp(State(s): State<Lab>, h: HeaderMap, Json(v): Json<Value>) -> Respon
         _ => rpc_err(&id, -32601, "Method not found"),
     }
 }
+// ChatLab is driven only by the macOS arm64 offline ACP session owner.
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 pub(crate) struct ChatLab {
     lab: Lab,
     endpoint: String,
@@ -342,6 +347,10 @@ impl Drop for ChatLab {
         self.server.abort();
     }
 }
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 impl ChatLab {
     pub async fn new() -> Result<Self, String> {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))

@@ -147,6 +147,11 @@ pub(crate) async fn run() -> io::Result<()> {
             _ = std::future::ready(()) => {}
         }
     }
+    // Not `?`: on macOS arm64 the offline ACP owner must be shut down first.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(clippy::question_mark)
+    )]
     if let Err(error) = write_bootstrap(&format!("http://{authority}"), &token) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(acp) = &state.offline_acp {
@@ -321,6 +326,7 @@ fn engine_session_config() -> io::Result<Option<engine_control::Config>> {
         ));
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[allow(clippy::needless_return)]
     {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -392,6 +398,7 @@ fn offline_acp_config() -> io::Result<Option<offline_acp_session::SessionConfig>
         official_chat: false,
         pupu_chat: false,
         chat_capabilities: false,
+        cold_resume: false,
     }))
 }
 
@@ -450,6 +457,7 @@ fn official_chat_config() -> io::Result<Option<offline_acp_session::SessionConfi
         official_chat: true,
         pupu_chat: false,
         chat_capabilities: args.len() == 6,
+        cold_resume: false,
     }))
 }
 
@@ -469,7 +477,10 @@ fn pupu_chat_config() -> io::Result<Option<offline_acp_session::SessionConfig>> 
             "invalid offline PuPu chat configuration",
         )
     };
-    if args.len() != 6
+    // Cold recovery of completed tool sessions (BC-044) is off unless Main
+    // passes the explicit trailing opt-in flag.
+    let cold_resume = args.len() == 7 && args[6] == "--pupu-tools-cold-resume";
+    if !(args.len() == 6 || cold_resume)
         || !matches!(args[1].to_str(), Some("codex" | "claude"))
         || !Path::new(&args[2]).is_absolute()
         || !Path::new(&args[3]).is_absolute()
@@ -513,6 +524,7 @@ fn pupu_chat_config() -> io::Result<Option<offline_acp_session::SessionConfig>> 
         official_chat: false,
         pupu_chat: true,
         chat_capabilities: false,
+        cold_resume,
     }))
 }
 
@@ -584,15 +596,23 @@ fn router(state: AppState) -> Router {
         .route("/v1/control", post(control))
         .route("/v1/engine-control", post(engine_control_route))
         .route("/v1/events", get(events))
-        .fallback(|| async {
-            transport_error(StatusCode::NOT_FOUND, "NotFound", "route is unavailable")
-        })
-        .method_not_allowed_fallback(|| async {
-            transport_error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "Unsupported",
-                "method is unavailable",
+        .fallback(|request: Request| async {
+            reject_unread(
+                request,
+                transport_error(StatusCode::NOT_FOUND, "NotFound", "route is unavailable"),
             )
+            .await
+        })
+        .method_not_allowed_fallback(|request: Request| async {
+            reject_unread(
+                request,
+                transport_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "Unsupported",
+                    "method is unavailable",
+                ),
+            )
+            .await
         })
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -612,31 +632,58 @@ async fn drive_fixture(state: AppState) {
     }
 }
 
+/// Answer a request rejected before its body was read. Closing a socket that
+/// still holds unread request bytes makes the kernel send RST, which can
+/// discard the response before the client reads it. Drain a small bounded
+/// body for a short time first; larger or slower bodies still get the early
+/// close.
+async fn reject_unread(request: Request, response: Response) -> Response {
+    const DRAIN_LIMIT: usize = 64 * 1024;
+    let _ = time::timeout(
+        std::time::Duration::from_millis(500),
+        axum::body::to_bytes(request.into_body(), DRAIN_LIMIT),
+    )
+    .await;
+    response
+}
+
 async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let host = only_header(request.headers(), header::HOST).map(HeaderValue::as_bytes);
     let authority = request.uri().authority().map(|value| value.as_str());
     let required_host = state.authority.as_ref();
     if host != Some(required_host.as_bytes()) || authority.is_some_and(|host| host != required_host)
     {
-        return transport_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "invalid loopback Host",
-        );
+        return reject_unread(
+            request,
+            transport_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "invalid loopback Host",
+            ),
+        )
+        .await;
     }
     if request.headers().contains_key(header::ORIGIN) {
-        return transport_error(
-            StatusCode::FORBIDDEN,
-            "PermissionDenied",
-            "cross-origin clients are unavailable",
-        );
+        return reject_unread(
+            request,
+            transport_error(
+                StatusCode::FORBIDDEN,
+                "PermissionDenied",
+                "cross-origin clients are unavailable",
+            ),
+        )
+        .await;
     }
     if !authorized(request.headers(), state.token.as_bytes()) {
-        return transport_error(
-            StatusCode::UNAUTHORIZED,
-            "PermissionDenied",
-            "bearer authorization required",
-        );
+        return reject_unread(
+            request,
+            transport_error(
+                StatusCode::UNAUTHORIZED,
+                "PermissionDenied",
+                "bearer authorization required",
+            ),
+        )
+        .await;
     }
 
     let mut response = next.run(request).await;
@@ -670,11 +717,15 @@ fn authorized(headers: &HeaderMap, expected: &[u8]) -> bool {
 
 async fn control(State(state): State<AppState>, request: Request) -> Response {
     if request.uri().query().is_some() {
-        return transport_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "control accepts no query parameters",
-        );
+        return reject_unread(
+            request,
+            transport_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "control accepts no query parameters",
+            ),
+        )
+        .await;
     }
 
     let parsed = time::timeout(
@@ -722,11 +773,15 @@ async fn control(State(state): State<AppState>, request: Request) -> Response {
 
 async fn engine_control_route(State(state): State<AppState>, request: Request) -> Response {
     if request.uri().query().is_some() {
-        return transport_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "control accepts no query parameters",
-        );
+        return reject_unread(
+            request,
+            transport_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "control accepts no query parameters",
+            ),
+        )
+        .await;
     }
     match time::timeout(
         CONTROL_BODY_DEADLINE,
@@ -734,7 +789,19 @@ async fn engine_control_route(State(state): State<AppState>, request: Request) -
     )
     .await
     {
-        Ok(Ok(Json(request))) => engine_control::control(state.engine_manager, request).await,
+        // Detached for the same reason as offline session operations: a client
+        // disconnect must not abandon a supervised engine operation mid-await.
+        Ok(Ok(Json(request))) => {
+            tokio::spawn(engine_control::control(state.engine_manager, request))
+                .await
+                .unwrap_or_else(|_| {
+                    transport_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Internal",
+                        "engine control task failed",
+                    )
+                })
+        }
         Ok(Err(error)) => transport_error(error.status(), "InvalidRequest", "invalid control JSON"),
         Err(_) => transport_error(
             StatusCode::REQUEST_TIMEOUT,
@@ -791,18 +858,26 @@ async fn offline_body<T: serde::de::DeserializeOwned>(
     request: Request,
 ) -> Result<T, Box<Response>> {
     if state.offline_acp.is_none() {
-        return Err(Box::new(transport_error(
-            StatusCode::NOT_FOUND,
-            "NotFound",
-            "route is unavailable",
-        )));
+        return Err(Box::new(
+            reject_unread(
+                request,
+                transport_error(StatusCode::NOT_FOUND, "NotFound", "route is unavailable"),
+            )
+            .await,
+        ));
     }
     if request.uri().query().is_some() {
-        return Err(Box::new(transport_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "query is unavailable",
-        )));
+        return Err(Box::new(
+            reject_unread(
+                request,
+                transport_error(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidRequest",
+                    "query is unavailable",
+                ),
+            )
+            .await,
+        ));
     }
     match time::timeout(
         CONTROL_BODY_DEADLINE,
@@ -823,6 +898,20 @@ async fn offline_body<T: serde::de::DeserializeOwned>(
         ))),
     }
 }
+/// Run an offline session operation on its own task. axum drops a handler's
+/// future when the client disconnects; session operations hold registrations,
+/// locks, owned processes and half-written state across awaits, so they must
+/// run to completion (or to their own cancellation) regardless of the client.
+/// The outcome stays queryable through the operation's normal replay paths.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+async fn detached<F>(operation: F) -> Result<serde_json::Value, String>
+where
+    F: std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static,
+{
+    tokio::spawn(operation)
+        .await
+        .unwrap_or_else(|_| Err("OPENBOX_HOST_OPERATION_FAILED".into()))
+}
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn offline_result(result: Result<serde_json::Value, String>) -> Response {
     match result {
@@ -836,8 +925,19 @@ async fn offline_capabilities(State(state): State<AppState>, request: Request) -
         Ok(value) => value,
         Err(error) => return *error,
     };
-    Json(json!({"schema":"openbox.offline.capabilities.v1","pupu_tools_multiturn":true,"pupu_tools_cancel":1}))
-        .into_response()
+    // Instance capability: what this running Host mode actually admits. The
+    // one-shot `--offline-capabilities` probe reports what the binary supports
+    // in `--offline-pupu-chat-acp` mode on this platform; Main admits cold
+    // recovery from this instance answer, never from the binary probe alone.
+    let cold_resume = state
+        .offline_acp
+        .as_ref()
+        .is_some_and(|acp| acp.cold_resume_supported());
+    Json(offline_capabilities_body(cold_resume)).into_response()
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn offline_capabilities_body(cold_resume: bool) -> serde_json::Value {
+    json!({"schema":"openbox.offline.capabilities.v1","pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":if cold_resume { 1 } else { 0 }})
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[derive(Deserialize)]
@@ -889,12 +989,10 @@ async fn offline_question_respond(State(state): State<AppState>, request: Reques
         Ok(value) => value,
         Err(error) => return *error,
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .question_respond(
+        detached(async move {
+            acp.question_respond(
                 &q.chat_id,
                 &q.run_id,
                 &q.question_id,
@@ -902,7 +1000,9 @@ async fn offline_question_respond(State(state): State<AppState>, request: Reques
                 &q.action,
                 q.answers,
             )
-            .await,
+            .await
+        })
+        .await,
     )
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -926,12 +1026,10 @@ async fn offline_start(State(state): State<AppState>, request: Request) -> Respo
         Ok(value) => value,
         Err(error) => return *error,
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .start(
+        detached(async move {
+            acp.start(
                 &request.chat_id,
                 &request.text,
                 &request.run_id,
@@ -942,7 +1040,9 @@ async fn offline_start(State(state): State<AppState>, request: Request) -> Respo
                 request.reasoning_effort.as_deref(),
                 request.prompt_parts,
             )
-            .await,
+            .await
+        })
+        .await,
     )
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -951,14 +1051,8 @@ async fn offline_poll(State(state): State<AppState>, request: Request) -> Respon
         Ok(value) => value,
         Err(error) => return *error,
     };
-    offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .poll(&request.run_id, &request.chat_id)
-            .await,
-    )
+    let acp = state.offline_acp.clone().expect("checked");
+    offline_result(detached(async move { acp.poll(&request.run_id, &request.chat_id).await }).await)
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 async fn offline_cancel(State(state): State<AppState>, request: Request) -> Response {
@@ -966,13 +1060,9 @@ async fn offline_cancel(State(state): State<AppState>, request: Request) -> Resp
         Ok(value) => value,
         Err(error) => return *error,
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .cancel(&request.chat_id, &request.run_id)
-            .await,
+        detached(async move { acp.cancel(&request.chat_id, &request.run_id).await }).await,
     )
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -981,18 +1071,18 @@ async fn offline_respond(State(state): State<AppState>, request: Request) -> Res
         Ok(value) => value,
         Err(error) => return *error,
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .respond(
+        detached(async move {
+            acp.respond(
                 &request.run_id,
                 &request.chat_id,
                 &request.approval_id,
                 &request.decision,
             )
-            .await,
+            .await
+        })
+        .await,
     )
 }
 
@@ -1269,14 +1359,8 @@ async fn offline_tools_claim(State(state): State<AppState>, request: Request) ->
         Ok(v) => v,
         Err(e) => return *e,
     };
-    offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .generic_claim(&q.chat_id, &q.run_id)
-            .await,
-    )
+    let acp = state.offline_acp.clone().expect("checked");
+    offline_result(detached(async move { acp.generic_claim(&q.chat_id, &q.run_id).await }).await)
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 async fn offline_tools_update(State(state): State<AppState>, request: Request) -> Response {
@@ -1288,13 +1372,13 @@ async fn offline_tools_update(State(state): State<AppState>, request: Request) -
         ("interaction", Some(v), None) | ("result", None, Some(v)) => v,
         _ => return transport_error(StatusCode::BAD_REQUEST, "InvalidRequest", "invalid update"),
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .generic_update(&q.chat_id, &q.run_id, &q.claim_id, &q.kind, data)
-            .await,
+        detached(async move {
+            acp.generic_update(&q.chat_id, &q.run_id, &q.claim_id, &q.kind, data)
+                .await
+        })
+        .await,
     )
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1303,12 +1387,12 @@ async fn offline_tools_decision(State(state): State<AppState>, request: Request)
         Ok(v) => v,
         Err(e) => return *e,
     };
+    let acp = state.offline_acp.clone().expect("checked");
     offline_result(
-        state
-            .offline_acp
-            .as_ref()
-            .expect("checked")
-            .generic_decision(&q.chat_id, &q.run_id, &q.claim_id, &q.interaction_id)
-            .await,
+        detached(async move {
+            acp.generic_decision(&q.chat_id, &q.run_id, &q.claim_id, &q.interaction_id)
+                .await
+        })
+        .await,
     )
 }
