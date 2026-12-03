@@ -3,6 +3,7 @@
 approval_wait_acp_offline.py
 attachment_acp_offline.py
 attachment_tool_retry_acp_offline.py
+box_admission_offline.py
 generic_cold_recovery_counterexamples_offline.py
 generic_cold_recovery_matrix_offline.py
 generic_cold_recovery_stop_offline.py

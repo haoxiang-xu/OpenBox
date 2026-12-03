@@ -57,6 +57,10 @@ struct AppState {
     engine_manager: Option<engine_control::Manager>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     offline_acp: Option<Arc<offline_acp_session::AcpSessions>>,
+    /// C3 Box mode: the template admission result. When set, no host engine
+    /// process is started and every session operation refuses before dispatch.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    box_admission: Option<Arc<Result<String, &'static str>>>,
 }
 
 impl AppState {
@@ -72,6 +76,8 @@ impl AppState {
             engine_manager: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             offline_acp: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            box_admission: None,
         }
     }
 
@@ -123,7 +129,17 @@ pub(crate) async fn run() -> io::Result<()> {
     let mut state = AppState::new(Host::new(epoch.clone()), &authority, &token);
     state.engine_manager = config.map(|config| engine_control::Manager::new(epoch, config));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let Some(config) = offline_acp_config()?
+    let box_template = pupu_box_template();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(path) = &box_template {
+        // C3 Box mode: validate the PuPu chat arguments, admit the template,
+        // and never start a host engine process (no silent host fallback).
+        pupu_chat_config()?;
+        state.box_admission = Some(Arc::new(crate::box_template::admit(
+            path,
+            crate::box_template::backend_supported(),
+        )));
+    } else if let Some(config) = offline_acp_config()?
         .or(official_chat_config()?)
         .or(pupu_chat_config()?)
     {
@@ -461,6 +477,40 @@ fn official_chat_config() -> io::Result<Option<offline_acp_session::SessionConfi
     }))
 }
 
+/// Parse the trailing options of `--offline-pupu-chat-acp` (after the five
+/// positional arguments): each at most once, any order, nothing else.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn pupu_chat_options(args: &[std::ffi::OsString]) -> Option<(bool, Option<std::path::PathBuf>)> {
+    let mut cold_resume = false;
+    let mut box_template = None;
+    let mut rest = args.get(6..)?.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--pupu-tools-cold-resume" && !cold_resume {
+            cold_resume = true;
+        } else if arg == "--box-template" && box_template.is_none() {
+            let path = std::path::PathBuf::from(rest.next()?);
+            if !path.is_absolute() {
+                return None;
+            }
+            box_template = Some(path);
+        } else {
+            return None;
+        }
+    }
+    Some((cold_resume, box_template))
+}
+/// The C3 Box template requested for this PuPu chat Host, if any.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn pupu_box_template() -> Option<std::path::PathBuf> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args
+        .first()
+        .is_some_and(|arg| arg == "--offline-pupu-chat-acp")
+    {
+        return None;
+    }
+    pupu_chat_options(&args).and_then(|(_, template)| template)
+}
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn pupu_chat_config() -> io::Result<Option<offline_acp_session::SessionConfig>> {
     use std::path::{Path, PathBuf};
@@ -477,10 +527,12 @@ fn pupu_chat_config() -> io::Result<Option<offline_acp_session::SessionConfig>> 
             "invalid offline PuPu chat configuration",
         )
     };
-    // Cold recovery of completed tool sessions (BC-044) is off unless Main
-    // passes the explicit trailing opt-in flag.
-    let cold_resume = args.len() == 7 && args[6] == "--pupu-tools-cold-resume";
-    if !(args.len() == 6 || cold_resume)
+    // Trailing options: `--pupu-tools-cold-resume` (BC-044 opt-in) and
+    // `--box-template <absolute path>` (C3 Box mode, see `pupu_box_template`).
+    let Some((cold_resume, _)) = pupu_chat_options(&args) else {
+        return Err(invalid());
+    };
+    if args.len() < 6
         || !matches!(args[1].to_str(), Some("codex" | "claude"))
         || !Path::new(&args[2]).is_absolute()
         || !Path::new(&args[3]).is_absolute()
@@ -567,6 +619,10 @@ fn router(state: AppState) -> Router {
     let router = router
         .route("/v1/offline/auth", post(offline_auth))
         .route("/v1/offline/capabilities", post(offline_capabilities))
+        .route(
+            "/v1/offline/box_capabilities",
+            post(offline_box_capabilities),
+        )
         .route(
             "/v1/offline/start",
             post(offline_start).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
@@ -857,7 +913,29 @@ async fn offline_body<T: serde::de::DeserializeOwned>(
     state: &AppState,
     request: Request,
 ) -> Result<T, Box<Response>> {
-    if state.offline_acp.is_none() {
+    if let Some(admission) = &state.box_admission {
+        // Box mode: refuse before any session work, with the admission reason.
+        return Err(Box::new(
+            reject_unread(
+                request,
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": crate::box_template::refusal(admission)})),
+                )
+                    .into_response(),
+            )
+            .await,
+        ));
+    }
+    offline_body_any(state, request).await
+}
+/// Body parsing for routes that also answer in Box mode (capabilities).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+async fn offline_body_any<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    request: Request,
+) -> Result<T, Box<Response>> {
+    if state.offline_acp.is_none() && state.box_admission.is_none() {
         return Err(Box::new(
             reject_unread(
                 request,
@@ -921,7 +999,7 @@ fn offline_result(result: Result<serde_json::Value, String>) -> Response {
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 async fn offline_capabilities(State(state): State<AppState>, request: Request) -> Response {
-    let _: OfflineAuth = match offline_body(&state, request).await {
+    let _: OfflineAuth = match offline_body_any(&state, request).await {
         Ok(value) => value,
         Err(error) => return *error,
     };
@@ -934,6 +1012,20 @@ async fn offline_capabilities(State(state): State<AppState>, request: Request) -
         .as_ref()
         .is_some_and(|acp| acp.cold_resume_supported());
     Json(offline_capabilities_body(cold_resume)).into_response()
+}
+/// C3 Box instance capability. CLOSED `openbox.offline.box-capabilities.v1`:
+/// `execution` is `not_configured` (no Box mode) or `unavailable` with the
+/// admission `reason`; this Host build never reports Box execution available.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+async fn offline_box_capabilities(State(state): State<AppState>, request: Request) -> Response {
+    let _: OfflineAuth = match offline_body_any(&state, request).await {
+        Ok(value) => value,
+        Err(error) => return *error,
+    };
+    Json(crate::box_template::capabilities(
+        state.box_admission.as_deref(),
+    ))
+    .into_response()
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn offline_capabilities_body(cold_resume: bool) -> serde_json::Value {

@@ -1,4 +1,6 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod box_template;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod generic_broker;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod official_acp;
