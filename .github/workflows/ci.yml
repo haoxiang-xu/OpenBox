@@ -8,6 +8,19 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
   push:
     branches: [main, claude/openbox-c1-host-baseline]
+  # Nightly flake hunt on the Host integration branch. GitHub only fires
+  # schedule and workflow_dispatch from the default branch's copy of this
+  # file, so these take effect once this workflow is on main.
+  schedule:
+    - cron: '17 9 * * *' # 09:17 UTC
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or SHA to stress
+        default: claude/openbox-c1-host-baseline
+      repeat:
+        description: Repeats of the Host unit tests and cold-recovery/Stop tests
+        default: '8'
 
 permissions:
   contents: read
@@ -28,7 +41,7 @@ jobs:
   # Portable checks. macOS arm64 is covered (with the Host offline suite) by
   # host-macos below, so it is not repeated here.
   check:
-    if: github.event.action != 'labeled'
+    if: github.event.action != 'labeled' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -57,13 +70,17 @@ jobs:
   host-macos:
     if: github.event.action != 'labeled' || github.event.label.name == 'ci:stress'
     runs-on: macos-26
-    timeout-minutes: 90
+    # Single pass ~22 min, ci:stress ~42 min, nightly (8x) ~80 min.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 180 || 90 }}
     env:
-      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      NIGHTLY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+      # What to check out: the PR head, the pushed commit, or for nightly runs
+      # the integration branch (its SHA is recorded from the checkout).
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (inputs.ref || 'claude/openbox-c1-host-baseline')) || github.sha }}
       # Stress applies only to the run started by adding the ci:stress label;
       # later pushes go back to a single pass even if the label stays on.
       STRESS: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:stress' }}
-      ARTIFACT: openbox-host-evidence-${{ github.event.pull_request.head.sha || github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
+      ARTIFACT: openbox-host-evidence-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || github.event.pull_request.head.sha || github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -84,12 +101,16 @@ jobs:
         env:
           OPENBOX_TEST_ASSETS: ${{ runner.temp }}/host-assets
           OPENBOX_TEST_NODE: ${{ runner.temp }}/host-assets/node-v24.18.0-darwin-arm64/bin/node
-          OPENBOX_HEAD_SHA: ${{ env.HEAD_SHA }}
-          OPENBOX_HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          # Only a SHA can be compared with HEAD; nightly runs check out a branch.
+          OPENBOX_HEAD_SHA: ${{ env.NIGHTLY != 'true' && env.HEAD_SHA || '' }}
+          OPENBOX_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          OPENBOX_HEAD_REF: ${{ github.head_ref || (env.NIGHTLY == 'true' && env.HEAD_SHA) || github.ref_name }}
           OPENBOX_PR_NUMBER: ${{ github.event.pull_request.number }}
           # Stress: Host unit tests and the cold-recovery/Stop offline tests 3x
           # (~45 min); the rest of the suite once.
-          OPENBOX_REPEAT: ${{ env.STRESS == 'true' && '3' || '1' }}
+          # Nightly: the same subset 8x by default (a 5% flake shows up with
+          # ~34% probability per night per test, ~95% within a week).
+          OPENBOX_REPEAT: ${{ env.NIGHTLY == 'true' && (inputs.repeat || '8') || env.STRESS == 'true' && '3' || '1' }}
           OPENBOX_REPEAT_MATCH: cold_recovery|cold_resume
           OPENBOX_ARTIFACT: ${{ env.ARTIFACT }}
         run: python3 -B .github/ci/run_host_evidence.py "$RUNNER_TEMP/evidence"

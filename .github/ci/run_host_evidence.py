@@ -34,9 +34,9 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / 'apps/openbox-host/tests'
 OFFLINE_TIMEOUT = 900
-# Fewer discovered offline tests than this means discovery broke, not that
-# there is nothing to test.
-MIN_OFFLINE_TESTS = 10
+# The exact set of offline tests CI must run. Discovery must match it, so a
+# deleted, renamed or newly added test cannot change coverage silently.
+EXPECTED_LIST = Path(__file__).resolve().parent / 'host-offline-tests.txt'
 # *_offline.py files that cannot run on a hosted runner, with the reason.
 # Every other *_offline.py under apps/openbox-host/tests runs automatically,
 # so a new offline test is covered without editing CI.
@@ -97,6 +97,13 @@ def run(name, cmd, logs, timeout=None, env=None):
     return result
 
 
+def write_manifest(dest, data):
+    # Atomic: a kill mid-write never leaves a truncated MANIFEST.json.
+    tmp = dest / 'MANIFEST.json.tmp'
+    tmp.write_text(json.dumps(data, indent=1) + '\n')
+    tmp.replace(dest / 'MANIFEST.json')
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
@@ -109,15 +116,15 @@ def main():
     node = Path(os.environ['OPENBOX_TEST_NODE']).resolve()
 
     head = out(['git', 'rev-parse', 'HEAD'])
+    write_manifest(dest, {
+        'schema': 'openbox.host-evidence.v1', 'status': 'incomplete',
+        'source': {'commit': head}, 'artifact': os.environ.get('OPENBOX_ARTIFACT'),
+        'note': 'run did not finish (cancelled, timed out or crashed); do not use as evidence',
+    })
     expected = os.environ.get('OPENBOX_HEAD_SHA')
     if expected and expected != head:
         raise SystemExit(f'checked-out HEAD {head} is not the commit under test {expected}')
     dirty = out(['git', 'status', '--porcelain', '--untracked-files=no'])
-    (dest / 'MANIFEST.json').write_text(json.dumps({
-        'schema': 'openbox.host-evidence.v1', 'status': 'incomplete',
-        'source': {'commit': head}, 'artifact': os.environ.get('OPENBOX_ARTIFACT'),
-        'note': 'run did not finish (cancelled, timed out or crashed); do not use as evidence',
-    }, indent=1) + '\n')
 
     results = []
     cargo = [
@@ -142,9 +149,13 @@ def main():
                PYTHONDONTWRITEBYTECODE='1')
     offline = sorted(p for p in TESTS.glob('*_offline.py') if p.name not in EXCLUDED)
     not_run = [{'name': n, 'reason': r} for n, r in EXCLUDED.items() if (TESTS / n).exists()]
-    if len(offline) < MIN_OFFLINE_TESTS:
+    listed = {l.strip() for l in EXPECTED_LIST.read_text().splitlines()
+              if l.strip() and not l.lstrip().startswith('#')}
+    found = {p.name for p in offline}
+    if listed != found:
         results.append({'name': 'offline-discovery', 'status': 'FAIL',
-                        'reason': f'found {len(offline)} *_offline.py, expected at least {MIN_OFFLINE_TESTS}'})
+                        'reason': f'missing: {sorted(listed - found)}; not in {EXPECTED_LIST.name}: {sorted(found - listed)}'})
+        print(f'FAIL     offline-discovery: {results[-1]["reason"]}', flush=True)
     for test in offline:
         runs = repeat if repeat_match.search(test.stem) else 1
         for i in range(1, runs + 1):
@@ -187,6 +198,7 @@ def main():
             'ref': os.environ.get('OPENBOX_HEAD_REF') or out(['git', 'rev-parse', '--abbrev-ref', 'HEAD']),
             'pull_request': os.environ.get('OPENBOX_PR_NUMBER') or None,
             'base_ref': os.environ.get('GITHUB_BASE_REF') or None,
+            'base_sha': os.environ.get('OPENBOX_BASE_SHA') or None,
             'files_sha256': files,
         },
         'ci': {
@@ -218,7 +230,7 @@ def main():
             {'name': 'vendor model/auth', 'reason': 'CI has no credentials; tests use the loopback fixture model'},
         ],
     }
-    (dest / 'MANIFEST.json').write_text(json.dumps(manifest, indent=1) + '\n')
+    write_manifest(dest, manifest)
 
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
     if summary:
@@ -231,7 +243,8 @@ def main():
             s.write('| step | status | seconds |\n|---|---|---|\n')
             for r in results:
                 flag = ' (left processes behind)' if r.get('leaked_process_group') else ''
-                s.write(f'| {r["name"]} | {r["status"]}{flag} | {r.get("seconds", "")} |\n')
+                why = f' ({r["reason"]})' if r.get('reason') else ''
+                s.write(f'| {r["name"]} | {r["status"]}{flag}{why} | {r.get("seconds", "")} |\n')
             for n in not_run:
                 s.write(f'| {n["name"]} | NOT_RUN ({n["reason"]}) | |\n')
             for n in inner_not_run:
