@@ -590,15 +590,23 @@ fn router(state: AppState) -> Router {
         .route("/v1/control", post(control))
         .route("/v1/engine-control", post(engine_control_route))
         .route("/v1/events", get(events))
-        .fallback(|| async {
-            transport_error(StatusCode::NOT_FOUND, "NotFound", "route is unavailable")
-        })
-        .method_not_allowed_fallback(|| async {
-            transport_error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "Unsupported",
-                "method is unavailable",
+        .fallback(|request: Request| async {
+            reject_unread(
+                request,
+                transport_error(StatusCode::NOT_FOUND, "NotFound", "route is unavailable"),
             )
+            .await
+        })
+        .method_not_allowed_fallback(|request: Request| async {
+            reject_unread(
+                request,
+                transport_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "Unsupported",
+                    "method is unavailable",
+                ),
+            )
+            .await
         })
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -703,11 +711,15 @@ fn authorized(headers: &HeaderMap, expected: &[u8]) -> bool {
 
 async fn control(State(state): State<AppState>, request: Request) -> Response {
     if request.uri().query().is_some() {
-        return transport_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "control accepts no query parameters",
-        );
+        return reject_unread(
+            request,
+            transport_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "control accepts no query parameters",
+            ),
+        )
+        .await;
     }
 
     let parsed = time::timeout(
@@ -755,11 +767,15 @@ async fn control(State(state): State<AppState>, request: Request) -> Response {
 
 async fn engine_control_route(State(state): State<AppState>, request: Request) -> Response {
     if request.uri().query().is_some() {
-        return transport_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "control accepts no query parameters",
-        );
+        return reject_unread(
+            request,
+            transport_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "control accepts no query parameters",
+            ),
+        )
+        .await;
     }
     match time::timeout(
         CONTROL_BODY_DEADLINE,
@@ -824,18 +840,26 @@ async fn offline_body<T: serde::de::DeserializeOwned>(
     request: Request,
 ) -> Result<T, Box<Response>> {
     if state.offline_acp.is_none() {
-        return Err(Box::new(transport_error(
-            StatusCode::NOT_FOUND,
-            "NotFound",
-            "route is unavailable",
-        )));
+        return Err(Box::new(
+            reject_unread(
+                request,
+                transport_error(StatusCode::NOT_FOUND, "NotFound", "route is unavailable"),
+            )
+            .await,
+        ));
     }
     if request.uri().query().is_some() {
-        return Err(Box::new(transport_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "query is unavailable",
-        )));
+        return Err(Box::new(
+            reject_unread(
+                request,
+                transport_error(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidRequest",
+                    "query is unavailable",
+                ),
+            )
+            .await,
+        ));
     }
     match time::timeout(
         CONTROL_BODY_DEADLINE,
