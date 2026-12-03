@@ -15,21 +15,24 @@
 - `openbox-host`: the exact binary the offline tests ran.
 - `logs/`: raw output per step.
 
-The run's summary page shows the same table, plus processes a step left behind and cases a test itself reports as NOT_RUN.
+The run's summary page shows the same table, plus processes a step left behind and cases a test itself reports as NOT_RUN. Leftover processes are shown but do not fail the run (the offline tests assert their own cleanup).
 
 Accept evidence only when all of these hold: the run concluded `success`; `MANIFEST.json` has `status: passed`; its `source.commit` equals the PR's final head and the run's `head_sha` in the API; `sha256(openbox-host)` equals `binary.sha256`. `host-macos` tests the PR head itself, while `check` tests the merge commit.
 
 ## Offline suite
 
 - New `*_offline.py` files are picked up automatically. Each is invoked as `python3 -B <test> <openbox-host>`, with `OPENBOX_TEST_ASSETS` and `OPENBOX_TEST_NODE` set, a 15-minute timeout, and its own process group.
-- Fewer than 10 discovered tests fails the run (broken discovery is not "nothing to test").
+- `host-offline-tests.txt` is the exact list CI must run. A discovered `*_offline.py` that is not listed, or a listed one that is missing, fails the run. Add new tests to the list in the same PR.
+- A test that skips a case on purpose must print `NOT_RUN` (that literal string) so the summary and `not_run_inside_tests` show it.
 - Exclusions live in `EXCLUDED` in `run_host_evidence.py`, each with a reason (currently `engine_control_offline.py`, which needs a local VM).
 - Pinned engines come from `host-assets.json`: archive SHA-256 is checked before extraction and every extracted file is checked against the same digests the Host verifies at spawn. Archives are cached by the spec's hash.
 - No credentials are available; the tests use the loopback fixture model.
 
 ## Repeat runs (flake hunting)
 
-Adding the `ci:stress` label to a PR starts one `host-macos` run with the Host unit tests and the cold-recovery/Stop offline tests (`OPENBOX_REPEAT_MATCH`) run 3 times and the rest once (~45 min). Only the run started by the label event repeats; later pushes are single-pass even if the label stays. Re-add the label to stress again. This surfaces intermittent failures; it does not prove the absence of races.
+Adding the `ci:stress` label to a PR starts one `host-macos` run with the Host unit tests and the cold-recovery/Stop offline tests (`OPENBOX_REPEAT_MATCH`) run 3 times and the rest once (~45 min). Only the run started by the label event repeats; later pushes are single-pass even if the label stays. Re-add the label to stress again. This is a smoke check: a test that fails 5% of the time is caught only ~14% of the time by 3 repeats.
+
+A nightly run (09:17 UTC, plus manual `workflow_dispatch` with `ref` and `repeat` inputs) repeats the same subset 8x on `claude/openbox-c1-host-baseline` (~80 min, 180 min timeout), which catches a 5% flake with ~34% probability per night and ~95% within a week. **GitHub only runs `schedule`/`workflow_dispatch` from the default branch's copy of the workflow, so this is inactive until this `ci.yml` is on `main`.** Nightly artifacts are named `openbox-host-evidence-nightly-run<id>-<attempt>`; the manifest records the commit that was checked out.
 
 ## Actions
 
