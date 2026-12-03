@@ -134,15 +134,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # The same commit host-macos built, to recompute the source digests.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          sparse-checkout: .github/ci
+          ref: ${{ github.event.pull_request.head.sha || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (inputs.ref || 'claude/openbox-c1-host-baseline')) || github.sha }}
+          path: src
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: openbox-host-evidence-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || github.event.pull_request.head.sha || github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
           path: bundle
-      - name: Check manifest, commit and binary hash
+      - name: Check manifest, commit, source and binary digests, results, platform
         run: |
-          python3 -B .github/ci/verify_evidence.py bundle \
+          python3 -B src/.github/ci/verify_evidence.py bundle src \
             "${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '' || github.event.pull_request.head.sha || github.sha }}"
