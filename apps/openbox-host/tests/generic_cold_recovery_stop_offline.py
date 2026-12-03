@@ -166,6 +166,21 @@ def stop_matrix(engine):
             # repeated Stop is idempotent; the cancelled run ID cannot be started again
             again, _ = timed_stop(h, ids_a)
             assert again == result_a, again
+            # Stop records are bound to their chat: queued, cancelled-in-recovery
+            # and never-seen run IDs all refuse a foreign chat (no replayed success)
+            ghost = {'chat_id': 'ghost-chat', 'run_id': '6' * 32}
+            tomb, _ = timed_stop(h, ghost)
+            assert tomb == {'schema': 'openbox.offline.cancel.v1', 'status': 'cancelled',
+                            'cleanup': 'not_applicable', 'effects': 'unchanged'}, tomb
+            for rid in (ids_c['run_id'], ids_a['run_id'], ghost['run_id']):
+                foreign, _ = timed_stop(h, {'chat_id': 'intruder-chat', 'run_id': rid})
+                assert 'refused' in foreign and 'run identity conflict' in foreign['refused'], (rid, foreign)
+                h.refused('/v1/offline/start', {'chat_id': 'intruder-chat', 'run_id': rid, 'text': 'x',
+                                                'tool_binding': m.binding(7)}, 'run identity conflict')
+            same, _ = timed_stop(h, ghost)
+            assert same == tomb, same
+            out['foreign_chat_stop'] = 'refused_for_queued_cancelled_and_unseen'
+
             h.refused('/v1/offline/start', {**ids_a, 'text': 'turn 3 marker', 'tool_binding': m.binding(3)},
                       'OPENBOX_CANCELLED_BEFORE_DISPATCH')
             # B stays stopped with an uncertain outcome; nothing re-dispatches

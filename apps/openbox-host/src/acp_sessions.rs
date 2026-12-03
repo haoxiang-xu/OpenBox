@@ -215,26 +215,181 @@ pub struct AcpSessions {
     /// running, i.e. native history replayed by `session/load`. They are counted
     /// for evidence and never attributed to a run, approval or receipt.
     load_replay: Mutex<HashMap<String, Value>>,
-    /// Starts that have not yet reached the dispatch fence, by run ID,
-    /// registered before waiting for admission. Stop of such a start never
-    /// waits for the admission lock or a native RPC.
-    pending_starts: Mutex<HashMap<String, PendingStart>>,
-    /// Process group of the owned ACP process a pending start spawned, by run
-    /// ID, recorded synchronously when spawn returns so a dropped start can
-    /// still verify that its group exited.
-    spawned_groups: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<Option<u32>>>>>,
-    /// Stop results for starts cancelled before dispatch, by run ID.
-    cancelled_starts: Mutex<HashMap<String, Value>>,
+    /// Lifecycle of every start that has not been recorded as a run, and of
+    /// every Stop that ended one, by run ID. All transitions are synchronous.
+    starts: StartRegistry,
     /// Serializes Stop requests without depending on admission.
     cancel_lock: Mutex<()>,
 }
-struct PendingStart {
+/// Phase of a start before its run is recorded. The dispatch fence and Stop
+/// both transition the same entry under one synchronous lock, so a Stop that
+/// reports success and a dispatch are mutually exclusive by construction.
+#[derive(Debug, PartialEq)]
+enum StartPhase {
+    /// Registered, waiting for admission.
+    Queued,
+    /// Holding admission, doing pre-dispatch native work.
+    Admitted,
+    /// Passed the fence: the run is recorded; Stop uses the run.
+    Dispatched,
+    /// Stop accepted; the start is unwinding and computing cleanup.
+    Cancelling,
+    /// Final Stop result (also a tombstone for a run never seen).
+    Cancelled(Value),
+}
+struct StartEntry {
     chat: String,
+    phase: StartPhase,
     cancel: tokio::sync::watch::Sender<bool>,
-    cancelled: bool,
-    /// Set at the dispatch fence or when the start finished: from then on Stop
-    /// uses the recorded run, never the pre-dispatch path.
-    closed: bool,
+    /// Process group of the owned ACP process, published from inside spawn.
+    group: Arc<std::sync::Mutex<Option<u32>>>,
+}
+enum Registered {
+    Fresh(tokio::sync::watch::Receiver<bool>),
+    /// Same chat and run already in flight or recorded: proceed unregistered
+    /// (identical retries are answered by run-identity replay).
+    Duplicate,
+    Refused(&'static str),
+}
+#[derive(Debug, PartialEq)]
+enum StopDecision {
+    Result(Value),
+    Wait,
+    UseRun,
+    Refused(&'static str),
+}
+#[derive(Default)]
+struct StartRegistry {
+    entries: std::sync::Mutex<HashMap<String, StartEntry>>,
+}
+impl StartRegistry {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, StartEntry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// `recorded`: whether the run already exists (caller holds the state lock).
+    fn register(&self, rid: &str, chat: &str, recorded: bool) -> Registered {
+        let mut entries = self.lock();
+        match entries.get(rid) {
+            Some(entry) if entry.chat != chat => Registered::Refused("run identity conflict"),
+            Some(StartEntry {
+                phase: StartPhase::Cancelled(_) | StartPhase::Cancelling,
+                ..
+            }) => Registered::Refused(CANCELLED_BEFORE_DISPATCH),
+            Some(_) => Registered::Duplicate,
+            None if recorded => Registered::Duplicate,
+            None => {
+                let (cancel, receiver) = tokio::sync::watch::channel(false);
+                entries.insert(
+                    rid.to_owned(),
+                    StartEntry {
+                        chat: chat.to_owned(),
+                        phase: StartPhase::Queued,
+                        cancel,
+                        group: Arc::new(std::sync::Mutex::new(None)),
+                    },
+                );
+                Registered::Fresh(receiver)
+            }
+        }
+    }
+    /// Queued -> Admitted; false if a Stop already took it.
+    fn admit(&self, rid: &str) -> bool {
+        match self.lock().get_mut(rid) {
+            Some(entry) if entry.phase == StartPhase::Queued => {
+                entry.phase = StartPhase::Admitted;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+    /// The dispatch fence (caller holds the state lock and records the run
+    /// before releasing it). Admitted -> Dispatched; false if stopped.
+    fn fence(&self, rid: &str) -> bool {
+        match self.lock().get_mut(rid) {
+            Some(entry) if entry.phase == StartPhase::Admitted => {
+                entry.phase = StartPhase::Dispatched;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+    fn group(&self, rid: &str) -> Option<Arc<std::sync::Mutex<Option<u32>>>> {
+        self.lock().get(rid).map(|entry| entry.group.clone())
+    }
+    fn cancelling(&self, rid: &str) -> bool {
+        self.lock()
+            .get(rid)
+            .is_some_and(|entry| entry.phase == StartPhase::Cancelling)
+    }
+    /// Cancelling -> Cancelled(result).
+    fn complete_cancel(&self, rid: &str, result: Value) {
+        if let Some(entry) = self.lock().get_mut(rid)
+            && entry.phase == StartPhase::Cancelling
+        {
+            entry.phase = StartPhase::Cancelled(result);
+        }
+    }
+    /// A start that was not cancelled leaves the registry.
+    fn finish(&self, rid: &str) {
+        let mut entries = self.lock();
+        if entries.get(rid).is_some_and(|entry| {
+            matches!(
+                entry.phase,
+                StartPhase::Queued | StartPhase::Admitted | StartPhase::Dispatched
+            )
+        }) {
+            entries.remove(rid);
+        }
+    }
+    fn result(&self, rid: &str, chat: &str) -> Option<Value> {
+        match self.lock().get(rid) {
+            Some(StartEntry {
+                chat: owner,
+                phase: StartPhase::Cancelled(result),
+                ..
+            }) if owner == chat => Some(result.clone()),
+            _ => None,
+        }
+    }
+    /// `recorded`: whether the run exists (caller holds the state lock, so no
+    /// fence can record it concurrently).
+    fn stop(&self, rid: &str, chat: &str, recorded: bool) -> StopDecision {
+        let mut entries = self.lock();
+        let full = entries.len() >= MAX_STOP_TOMBSTONES;
+        match entries.get_mut(rid) {
+            Some(entry) if entry.chat != chat => StopDecision::Refused("run identity conflict"),
+            Some(entry) => match &entry.phase {
+                StartPhase::Cancelled(result) => StopDecision::Result(result.clone()),
+                StartPhase::Cancelling => StopDecision::Wait,
+                StartPhase::Dispatched => StopDecision::UseRun,
+                StartPhase::Queued | StartPhase::Admitted => {
+                    entry.phase = StartPhase::Cancelling;
+                    let _ = entry.cancel.send(true);
+                    StopDecision::Wait
+                }
+            },
+            None if recorded => StopDecision::UseRun,
+            None if full => StopDecision::Refused("unknown run"),
+            None => {
+                // Stop for a run never seen: remember it so a late start of
+                // this run ID is refused.
+                let result = cancel_response("cancelled", "not_applicable", "unchanged");
+                let (cancel, _) = tokio::sync::watch::channel(true);
+                entries.insert(
+                    rid.to_owned(),
+                    StartEntry {
+                        chat: chat.to_owned(),
+                        phase: StartPhase::Cancelled(result.clone()),
+                        cancel,
+                        group: Arc::new(std::sync::Mutex::new(None)),
+                    },
+                );
+                StopDecision::Result(result)
+            }
+        }
+    }
 }
 const CANCELLED_BEFORE_DISPATCH: &str = "OPENBOX_CANCELLED_BEFORE_DISPATCH";
 /// Wait until a process group no longer exists (ESRCH), for at most 5 s.
@@ -901,9 +1056,7 @@ impl AcpSessions {
             admission: Mutex::new(()),
             can_load,
             load_replay: Mutex::new(HashMap::new()),
-            pending_starts: Mutex::new(HashMap::new()),
-            spawned_groups: std::sync::Mutex::new(HashMap::new()),
-            cancelled_starts: Mutex::new(HashMap::new()),
+            starts: StartRegistry::default(),
             cancel_lock: Mutex::new(()),
         });
         {
@@ -965,40 +1118,32 @@ impl AcpSessions {
     ) -> Result<Value, String> {
         // Register before waiting for admission: a start queued behind another
         // chat's long recovery must still be stoppable.
-        let (cancel, mut cancelled_rx) = tokio::sync::watch::channel(false);
-        let registered = {
-            let mut pending = self.pending_starts.lock().await;
-            if pending.contains_key(rid) {
-                false
-            } else {
-                pending.insert(
-                    rid.to_owned(),
-                    PendingStart {
-                        chat: chat.to_owned(),
-                        cancel,
-                        cancelled: false,
-                        closed: false,
-                    },
-                );
-                true
-            }
+        let registration = {
+            let state = self.state.lock().await;
+            self.starts
+                .register(rid, chat, state.runs.contains_key(rid))
         };
+        let cancelled_rx = match registration {
+            Registered::Fresh(receiver) => Some(receiver),
+            Registered::Duplicate => None,
+            Registered::Refused(error) => return Err(error.into()),
+        };
+        let registered = cancelled_rx.is_some();
+        let mut cancel_wait = cancelled_rx.clone();
         let guard = tokio::select! {
             guard = self.admission.lock() => Some(guard),
-            _ = cancelled_rx.wait_for(|cancelled| *cancelled), if registered => None,
+            _ = async { cancel_wait.as_mut().expect("registered").wait_for(|c| *c).await }, if registered => None,
         };
-        let Some(_guard) = guard else {
+        let Some(_guard) = guard.filter(|_| !registered || self.starts.admit(rid)) else {
             // Stopped while queued: nothing was started.
-            self.cancelled_starts.lock().await.insert(
-                rid.to_owned(),
+            self.starts.complete_cancel(
+                rid,
                 cancel_response("cancelled", "not_applicable", "unchanged"),
             );
-            self.pending_starts.lock().await.remove(rid);
             return Err(CANCELLED_BEFORE_DISPATCH.into());
         };
         let result = self
             .start_admitted(
-                registered,
                 cancelled_rx,
                 chat,
                 text,
@@ -1011,20 +1156,15 @@ impl AcpSessions {
                 prompt_parts,
             )
             .await;
-        if registered {
-            self.pending_starts.lock().await.remove(rid);
+        if registered && !self.starts.cancelling(rid) {
+            self.starts.finish(rid);
         }
-        self.spawned_groups
-            .lock()
-            .expect("spawned groups")
-            .remove(rid);
         result
     }
     #[allow(clippy::too_many_arguments)]
     async fn start_admitted(
         self: &Arc<Self>,
-        registered: bool,
-        mut cancelled_rx: tokio::sync::watch::Receiver<bool>,
+        cancelled_rx: Option<tokio::sync::watch::Receiver<bool>>,
         chat: &str,
         text: &str,
         rid: &str,
@@ -1035,9 +1175,8 @@ impl AcpSessions {
         reasoning_effort: Option<&str>,
         prompt_parts: Vec<crate::prompt_parts::PromptPart>,
     ) -> Result<Value, String> {
-        if self.cancelled_starts.lock().await.contains_key(rid) {
-            return Err(CANCELLED_BEFORE_DISPATCH.into());
-        }
+        let registered = cancelled_rx.is_some();
+        let mut cancel_wait = cancelled_rx;
         let existed = self.generic_processes.lock().await.contains_key(chat);
         let had_thread = self.state.lock().await.threads.contains_key(chat);
         // Stop before the dispatch fence drops the start at its current await
@@ -1055,18 +1194,11 @@ impl AcpSessions {
                 reasoning_effort,
                 prompt_parts,
             ) => result,
-            _ = cancelled_rx.wait_for(|cancelled| *cancelled), if registered => Err(CANCELLED_BEFORE_DISPATCH.into()),
+            _ = async { cancel_wait.as_mut().expect("registered").wait_for(|c| *c).await }, if registered => Err(CANCELLED_BEFORE_DISPATCH.into()),
         };
-        let cancelled = {
-            let mut pending = self.pending_starts.lock().await;
-            match pending.get_mut(rid) {
-                Some(entry) if registered => {
-                    entry.closed = true;
-                    entry.cancelled && result.is_err()
-                }
-                _ => false,
-            }
-        };
+        // Cancelling is only reachable before the fence, so a cancelled start
+        // never returns a dispatched run.
+        let cancelled = registered && self.starts.cancelling(rid);
         let had_slot = self
             .generic_processes
             .lock()
@@ -1092,11 +1224,9 @@ impl AcpSessions {
             }
             drop(state);
             let spawned = self
-                .spawned_groups
-                .lock()
-                .expect("spawned groups")
-                .get(rid)
-                .and_then(|group| *group.lock().expect("process group sink"));
+                .starts
+                .group(rid)
+                .and_then(|group| *group.lock().unwrap_or_else(|e| e.into_inner()));
             let outcome = if had_slot {
                 if cleanup.is_ok() {
                     cancel_response("cancelled", "confirmed", "unchanged")
@@ -1114,10 +1244,8 @@ impl AcpSessions {
             } else {
                 cancel_response("cancelled", "not_applicable", "unchanged")
             };
-            self.cancelled_starts
-                .lock()
-                .await
-                .insert(rid.to_owned(), outcome);
+            self.starts.complete_cancel(rid, outcome);
+            return Err(CANCELLED_BEFORE_DISPATCH.into());
         }
         cleanup?;
         result
@@ -1319,11 +1447,10 @@ impl AcpSessions {
         let process = if tool_binding.is_some() {
             let mut process_config = self.process_config.clone();
             process_config.owned_broker = true;
-            let group = Arc::new(std::sync::Mutex::new(None));
-            self.spawned_groups
-                .lock()
-                .expect("spawned groups")
-                .insert(rid.to_owned(), group.clone());
+            let group = self
+                .starts
+                .group(rid)
+                .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
             let (child, rx) = Process::spawn_observed(process_config, Some(&group))
                 .await
                 .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED")?;
@@ -1341,11 +1468,13 @@ impl AcpSessions {
             let handler = child.clone();
             let me = self.clone();
             let scope = (chat.to_owned(), rid.to_owned());
+            // Take the slot lock first: spawning the event task and recording
+            // ownership happen with no await in between, so a dropped start can
+            // never leave a detached task holding the process.
+            let mut slots = self.generic_processes.lock().await;
             let task = tokio::spawn(async move { me.events(rx, handler, Some(scope)).await });
-            self.generic_processes
-                .lock()
-                .await
-                .insert(chat.to_owned(), (rid.to_owned(), child.clone(), task));
+            slots.insert(chat.to_owned(), (rid.to_owned(), child.clone(), task));
+            drop(slots);
             child
         } else {
             self.process.read().await.clone()
@@ -1666,16 +1795,8 @@ impl AcpSessions {
             // Dispatch fence: with the state lock held, either close the start
             // for pre-dispatch Stop and record the run, or honor a Stop that
             // already arrived. Nothing is sent to the model before this point.
-            {
-                let mut pending = self.pending_starts.lock().await;
-                if let Some(entry) = pending.get_mut(rid)
-                    && entry.chat == chat
-                {
-                    if entry.cancelled {
-                        return Err(CANCELLED_BEFORE_DISPATCH.into());
-                    }
-                    entry.closed = true;
-                }
+            if !self.starts.fence(rid) {
+                return Err(CANCELLED_BEFORE_DISPATCH.into());
             }
             if tool_binding.is_some() {
                 let options: Vec<_> = session_options["configOptions"]
@@ -1707,7 +1828,7 @@ impl AcpSessions {
             let cold_recovery = cold.as_ref().map_or(Value::Null, |(generation, _)| {
                 json!({"from_generation":generation["generation"],"from_run":generation["run_id"],"identity_digest":generation["identity_digest"]})
             });
-            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":"starting","text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
+            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
             self.save(&s)?;
         }
         if let Some(lab) = &lab
@@ -1723,8 +1844,11 @@ impl AcpSessions {
         {
             let mut s = self.state.lock().await;
             let run = s.runs.get_mut(rid).expect("run saved");
-            if string(run, "state") != "starting" {
-                // Stopped after the fence but before the prompt: never dispatch.
+            if string(run, "state") == "starting" {
+                run["state"] = json!("running");
+            } else if string(run, "state") != "running" {
+                // Stopped after the fence and before the prompt: the run is
+                // already settled (Unknown, per SEQ-033); never dispatch.
                 drop(s);
                 if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
                     lab.finish().await;
@@ -1733,7 +1857,6 @@ impl AcpSessions {
                     json!({"run_id":rid,"thread_id":sid,"effective_reasoning_effort":effective_reasoning_effort}),
                 );
             }
-            run["state"] = json!("running");
             self.save(&s)?;
         }
         let has_images = attachment_prompt.iter().any(|part| part["type"] == "image");
@@ -2002,56 +2125,32 @@ impl AcpSessions {
         // fence is cancelled through its pending entry; a recorded run is
         // stopped through its owned process below.
         let response = cancel_response;
-        if let Some(previous) = self.cancelled_starts.lock().await.get(rid) {
-            return Ok(previous.clone());
-        }
-        let pre_dispatch = {
-            let mut pending = self.pending_starts.lock().await;
-            match pending.get_mut(rid) {
-                Some(entry) if entry.chat == chat && !entry.closed => {
-                    entry.cancelled = true;
-                    let _ = entry.cancel.send(true);
-                    true
-                }
-                _ => false,
-            }
+        // One synchronous decision against the start registry, taken while the
+        // state lock is held so no fence can record the run in between.
+        let decision = {
+            let state = self.state.lock().await;
+            self.starts.stop(rid, chat, state.runs.contains_key(rid))
         };
-        if pre_dispatch {
-            // Not under cancel_lock: waiting here must not delay other Stops.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-            loop {
-                if let Some(result) = self.cancelled_starts.lock().await.get(rid) {
-                    return Ok(result.clone());
+        match decision {
+            StopDecision::Result(result) => return Ok(result),
+            StopDecision::Refused(error) => return Err(error.into()),
+            StopDecision::Wait => {
+                // Not under cancel_lock: waiting here must not delay other Stops.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                loop {
+                    if let Some(result) = self.starts.result(rid, chat) {
+                        return Ok(result);
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        // Fenced: nothing can be dispatched, but cleanup is not yet seen.
+                        return Ok(response("unknown", "unconfirmed", "unchanged"));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-                if !self.pending_starts.lock().await.contains_key(rid) {
-                    break;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    // Fenced: nothing can be dispatched, but cleanup is not yet seen.
-                    return Ok(response("unknown", "unconfirmed", "unchanged"));
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            if let Some(result) = self.cancelled_starts.lock().await.get(rid) {
-                return Ok(result.clone());
-            }
+            StopDecision::UseRun => {}
         }
         let _cancel = self.cancel_lock.lock().await;
-        {
-            // Stop for a run this Host has never seen (its start may still be
-            // in flight to the Host): remember it so that start is refused.
-            let state = self.state.lock().await;
-            if !state.runs.contains_key(rid) && !self.pending_starts.lock().await.contains_key(rid)
-            {
-                let mut tombstones = self.cancelled_starts.lock().await;
-                if tombstones.len() >= MAX_STOP_TOMBSTONES {
-                    return Err("unknown run".into());
-                }
-                let result = response("cancelled", "not_applicable", "unchanged");
-                tombstones.insert(rid.to_owned(), result.clone());
-                return Ok(result);
-            }
-        }
         // No broker operation takes the run-state lock while holding its own
         // lock. Clone the broker before taking state, then fence it while state
         // is held so approval and the durable stop have one ordering.
@@ -2073,55 +2172,6 @@ impl AcpSessions {
                 return Ok(response("already_terminal", "not_applicable", "unknown"));
             }
             let sid = string(run, "thread_id").to_owned();
-            if string(run, "state") == "starting" {
-                // Past the dispatch fence but before the prompt: the start sees
-                // the state change and never prompts, so nothing was sent.
-                if let Some(lab) = &lab {
-                    lab.finish().await;
-                }
-                let run = state.runs.get_mut(rid).expect("checked");
-                run["state"] = json!("failed");
-                run["error"] = json!(CANCELLED_BEFORE_DISPATCH);
-                run["no_request_sent"] = json!(true);
-                run["approval"] = Value::Null;
-                self.save(&state)?;
-                drop(state);
-                let slot = {
-                    let mut processes = self.generic_processes.lock().await;
-                    if processes.get(chat).is_some_and(|(run, _, _)| run == rid) {
-                        processes.remove(chat)
-                    } else {
-                        None
-                    }
-                };
-                let cleanup = match slot {
-                    Some((_, process, task)) => {
-                        task.abort();
-                        let _ = task.await;
-                        if process.shutdown().await.is_ok() {
-                            "confirmed"
-                        } else {
-                            "unconfirmed"
-                        }
-                    }
-                    None => "unconfirmed",
-                };
-                let result = response(
-                    if cleanup == "confirmed" {
-                        "cancelled"
-                    } else {
-                        "unknown"
-                    },
-                    cleanup,
-                    "unchanged",
-                );
-                let mut state = self.state.lock().await;
-                if let Some(run) = state.runs.get_mut(rid) {
-                    run["cancel_result"] = result.clone();
-                }
-                self.save(&state)?;
-                return Ok(result);
-            }
             let snapshot = if let Some(lab) = &lab {
                 lab.finish().await;
                 lab.poll(chat, rid).await.ok()
@@ -3541,5 +3591,114 @@ mod cold_recovery_tests {
             effective_config(&json!({})),
             json!({"mode":null,"model":null,"reasoning_effort":null})
         );
+    }
+}
+
+#[cfg(test)]
+mod start_registry_tests {
+    use super::*;
+    fn fresh(r: &StartRegistry, rid: &str, chat: &str) -> tokio::sync::watch::Receiver<bool> {
+        match r.register(rid, chat, false) {
+            Registered::Fresh(rx) => rx,
+            _ => panic!("expected fresh registration"),
+        }
+    }
+    fn cancelled() -> Value {
+        cancel_response("cancelled", "not_applicable", "unchanged")
+    }
+
+    #[test]
+    fn stop_before_start_is_remembered_and_refuses_the_late_start() {
+        // R1 ordering: Stop for an unseen run, then its start arrives.
+        let r = StartRegistry::default();
+        assert_eq!(r.stop("x", "a", false), StopDecision::Result(cancelled()));
+        assert!(matches!(
+            r.register("x", "a", false),
+            Registered::Refused(CANCELLED_BEFORE_DISPATCH)
+        ));
+        assert!(!r.fence("x"), "a tombstoned run can never pass the fence");
+        assert_eq!(r.stop("x", "a", false), StopDecision::Result(cancelled()));
+    }
+
+    #[test]
+    fn start_before_stop_is_cancelled_and_can_never_reach_the_fence() {
+        // R1 ordering reversed, at every pre-dispatch phase.
+        for admitted in [false, true] {
+            let r = StartRegistry::default();
+            let rx = fresh(&r, "x", "a");
+            if admitted {
+                assert!(r.admit("x"));
+            }
+            assert_eq!(r.stop("x", "a", false), StopDecision::Wait);
+            assert!(*rx.borrow(), "start is signalled");
+            assert!(!r.admit("x"));
+            assert!(!r.fence("x"), "Stop accepted => dispatch impossible");
+            assert!(r.cancelling("x"));
+            assert_eq!(r.result("x", "a"), None);
+            r.complete_cancel("x", cancelled());
+            assert_eq!(r.result("x", "a"), Some(cancelled()));
+            r.finish("x");
+            assert_eq!(r.stop("x", "a", false), StopDecision::Result(cancelled()));
+            assert!(matches!(
+                r.register("x", "a", false),
+                Registered::Refused(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn fence_before_stop_routes_stop_to_the_recorded_run() {
+        let r = StartRegistry::default();
+        let _rx = fresh(&r, "x", "a");
+        assert!(r.admit("x"));
+        assert!(r.fence("x"));
+        assert_eq!(r.stop("x", "a", true), StopDecision::UseRun);
+        assert!(!r.cancelling("x"));
+        r.finish("x");
+        assert_eq!(r.stop("x", "a", true), StopDecision::UseRun);
+    }
+
+    #[test]
+    fn every_stop_record_is_bound_to_its_chat() {
+        // R2: tombstone, queued start, and completed cancellation.
+        let r = StartRegistry::default();
+        assert_eq!(
+            r.stop("tomb", "a", false),
+            StopDecision::Result(cancelled())
+        );
+        let _q = fresh(&r, "queued", "a");
+        let _c = fresh(&r, "done", "a");
+        assert_eq!(r.stop("done", "a", false), StopDecision::Wait);
+        r.complete_cancel("done", cancelled());
+        for rid in ["tomb", "queued", "done"] {
+            assert_eq!(
+                r.stop(rid, "b", false),
+                StopDecision::Refused("run identity conflict"),
+                "{rid}"
+            );
+            assert!(
+                matches!(
+                    r.register(rid, "b", false),
+                    Registered::Refused("run identity conflict")
+                ),
+                "{rid}"
+            );
+            assert_eq!(r.result(rid, "b"), None, "{rid}");
+        }
+        assert!(!r.cancelling("queued"), "foreign Stop must not cancel");
+        assert_eq!(
+            r.stop("done", "a", false),
+            StopDecision::Result(cancelled())
+        );
+    }
+
+    #[test]
+    fn recorded_or_duplicate_starts_are_not_registered_twice() {
+        let r = StartRegistry::default();
+        assert!(matches!(r.register("x", "a", true), Registered::Duplicate));
+        let _rx = fresh(&r, "y", "a");
+        assert!(matches!(r.register("y", "a", false), Registered::Duplicate));
+        r.finish("y");
+        assert!(matches!(r.register("y", "a", false), Registered::Fresh(_)));
     }
 }
