@@ -48,8 +48,12 @@ jobs:
   # macOS arm64: the Host's real target. Builds the exact PR head commit, runs
   # fmt/clippy/tests and every Host *_offline.py against pinned native engines,
   # and uploads binary + MANIFEST.json + raw logs named by that commit.
+  # Skipped on draft PRs: on a private repo macOS minutes bill at 10x and a full
+  # run takes ~25 min. It runs when the PR is marked ready and on every push after.
   host-macos:
-    if: github.event.action != 'labeled' || github.event.label.name == 'ci:stress'
+    if: >-
+      !github.event.pull_request.draft &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:stress')
     runs-on: macos-26
     timeout-minutes: 90
     env:
