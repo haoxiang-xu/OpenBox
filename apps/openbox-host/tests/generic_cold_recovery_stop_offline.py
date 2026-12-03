@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import generic_cold_recovery_matrix_offline as m
 
-m.HOST = Path(sys.argv[1]).resolve()
+m.HOST = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 ENGINES = sys.argv[2:] or ['codex', 'claude']
 STOP_DEADLINE = 10.0  # a single stalled native RPC may otherwise hold for 120 s
 
@@ -138,6 +138,24 @@ def stop_matrix(engine):
             tc.join(timeout=STOP_DEADLINE)
             assert not tc.is_alive() and isinstance(box.get('c'), m.Refused) and 'OPENBOX_CANCELLED_BEFORE_DISPATCH' in box['c'].body, box.get('c')
             out['stop_queued_start'] = {'seconds': round(took_c, 2), **result_c}
+            # 0b. an identical duplicate queued behind its original is stopped too
+            ids_d = {'chat_id': 'dup-chat', 'run_id': '8' * 32}
+            dup = {}
+            def start_d(key):
+                try:
+                    dup[key] = h.post('/v1/offline/start', {**ids_d, 'text': 'turn 8 marker', 'tool_binding': m.binding(8)})
+                except m.Refused as e:
+                    dup[key] = e
+            td = [threading.Thread(target=start_d, args=(k,)) for k in ('first', 'duplicate')]
+            td[0].start(); time.sleep(0.3); td[1].start(); time.sleep(0.5)
+            assert all(t_.is_alive() for t_ in td), f'duplicate starts did not queue: {dup}'
+            result_d, took_d = timed_stop(h, ids_d)
+            assert took_d < STOP_DEADLINE and result_d.get('status') == 'cancelled', (took_d, result_d)
+            for t_ in td:
+                t_.join(timeout=STOP_DEADLINE)
+            assert all(isinstance(dup.get(k), m.Refused) and 'OPENBOX_CANCELLED_BEFORE_DISPATCH' in dup[k].body
+                       for k in ('first', 'duplicate')), dup
+            out['stop_queued_duplicate'] = {'seconds': round(took_d, 2), **result_d}
             # 1. Stop of another chat is not blocked by A's stalled recovery
             result_b, took_b = timed_stop(h, ids_b)
             assert took_b < STOP_DEADLINE, f'Stop of other chat blocked {took_b:.1f}s: {result_b}'
@@ -173,6 +191,8 @@ def stop_matrix(engine):
             st = h.saved()
             assert ids_a['run_id'] not in st['runs'], 'cancelled pre-dispatch start left a run record'
             assert ids_c['run_id'] not in st['runs'] and 'queued-chat' not in st['threads'], 'stopped queued start ran'
+            assert ids_d['run_id'] not in st['runs'] and 'dup-chat' not in st['threads'], 'stopped duplicate ran'
+            assert all('turn 8 marker' not in m.wire_text(r) for r in h.model.requests), 'stopped duplicate reached the model'
             assert all('turn 5 marker' not in m.wire_text(r) for r in h.model.requests), 'stopped queued start reached the model'
             h.refused('/v1/offline/start', {**ids_c, 'text': 'turn 5 marker', 'tool_binding': m.binding(5)},
                       'OPENBOX_CANCELLED_BEFORE_DISPATCH')
@@ -272,12 +292,14 @@ def capability(engine):
     return results
 
 
-failed = False
-for engine in ENGINES:
-    for name, fn in (('capability', capability), ('stop', stop_matrix)):
-        try:
-            print(json.dumps({'engine': engine, 'case': name, 'result': 'PASS', **fn(engine)}), flush=True)
-        except Exception as e:
-            failed = True
-            print(json.dumps({'engine': engine, 'case': name, 'result': 'FAIL', 'error': f'{type(e).__name__}: {e}'[:2000]}), flush=True)
-sys.exit(1 if failed else 0)
+
+if __name__ == '__main__':
+    failed = False
+    for engine in ENGINES:
+        for name, fn in (('capability', capability), ('stop', stop_matrix)):
+            try:
+                print(json.dumps({'engine': engine, 'case': name, 'result': 'PASS', **fn(engine)}), flush=True)
+            except Exception as e:
+                failed = True
+                print(json.dumps({'engine': engine, 'case': name, 'result': 'FAIL', 'error': f'{type(e).__name__}: {e}'[:2000]}), flush=True)
+    sys.exit(1 if failed else 0)

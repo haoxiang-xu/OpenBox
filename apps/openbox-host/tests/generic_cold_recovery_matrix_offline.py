@@ -88,7 +88,9 @@ class Harness:
         threading.Thread(target=self.model.serve_forever, daemon=True).start()
         self.host = None
         self.boot = None
-        self.cold_resume = True  # Host opt-in flag for BC-044 (off by default)
+        # Host opt-in flag for BC-044 (off by default). OPENBOX_COLD_RESUME_FLAG=0
+        # omits it, for running these scripts against builds older than the flag.
+        self.cold_resume = os.environ.get('OPENBOX_COLD_RESUME_FLAG', '1') != '0'
 
     def launch(self):
         self.host = subprocess.Popen(
@@ -192,6 +194,20 @@ class Harness:
                 break
             time.sleep(0.05)
         assert snap and snap['state'] == 'completed' and answered, snap
+        # exactly one tool call per turn: no further claim, no second result
+        try:
+            extra = self.post('/v1/offline/tools/claim', ids).get('claim')
+        except Refused:
+            extra = None
+        assert not extra, f'second claim in one turn: {extra}'
+        try:
+            self.post('/v1/offline/tools/update', {**ids, 'claim_id': claim['claim_id'], 'kind': 'result',
+                                                   'result': {'content': [{'type': 'text', 'text': 'again'}], 'isError': False}})
+        except Refused:
+            pass
+        else:
+            raise AssertionError('Host accepted a second result for one call')
+        assert len(snap['tool_history']) == 1, snap['tool_history']
         return start, ids, claim, snap
 
 
@@ -281,6 +297,12 @@ def run(engine):
             # Agent-loop requests carry the selected tool; auxiliary ones (e.g. title) do not.
             main = [r for r in new_wire if 'read_fixture' in json.dumps(r.get('tools', []))]
             assert main and all('turn 1 marker' in wire_text(r) for r in main), 'native history not in recovered model input'
+            # recovered history is not duplicated: the prior user turn appears exactly
+            # once in each agent-loop request (same count as in the original turn)
+            original_main = [r for r in h.model.requests[:wire_before] if 'read_fixture' in json.dumps(r.get('tools', []))]
+            per_request = {wire_text(r).count('turn 1 marker') for r in original_main if 'turn 1 marker' in wire_text(r)}
+            assert all(wire_text(r).count('turn 1 marker') in per_request for r in main), (per_request, [wire_text(r).count('turn 1 marker') for r in main])
+            results['history_marker_count'] = sorted(per_request)
             assert claim2['call_id'] != claim1['call_id']
             st = h.saved()
             run2 = st['runs'][ids2['run_id']]
@@ -332,7 +354,7 @@ def run(engine):
             won = [n for n, o in outcomes.items() if not isinstance(o, Refused)]
             lost = [n for n, o in outcomes.items() if isinstance(o, Refused)]
             assert len(won) == 1 and len(lost) == 1, outcomes
-            assert 'chat busy' in outcomes[lost[0]].body or 'identity conflict' in outcomes[lost[0]].body, outcomes[lost[0]].body
+            assert 'chat busy' in outcomes[lost[0]].body, outcomes[lost[0]].body
             n3 = won[0]
             start3, ids3, _, _ = h.turn(chat, n3, 'allow', binding(n3), started=outcomes[n3])
             assert f'{lost[0]:x}' * 32 not in h.saved()['runs'], 'refused racer left a run record'
@@ -365,7 +387,7 @@ def run(engine):
                 p.write_bytes(os.urandom(max(len(data), 4096)))
             h.launch()
             h.refused('/v1/offline/start', {'chat_id': chat, 'run_id': '4' * 32, 'text': 'turn 4 marker',
-                                            'tool_binding': binding(4)})
+                                            'tool_binding': binding(4)}, RESTART)
             assert h.saved()['threads'][chat] == sid
             results['corrupt_transcript'] = 'refused_before_prompt'
             h.stop()
@@ -401,44 +423,57 @@ def run(engine):
             start7, _, _, _ = h.turn(chat, 7, 'allow', binding(7))
             assert start7['thread_id'] == sid
             results['after_negatives'] = 'recovered'
-            # --- interrupted recovery: Host killed while a cold start is in flight ---------
-            ichat = 'interrupted-chat'
-            istart, _, _, _ = h.turn(ichat, 11, 'allow', binding(11))
-            h.stop()
-            h.launch()
-            iwire = len(h.model.requests)
-            box = {}
-            def inflight():
-                try:
-                    box['r'] = h.post('/v1/offline/start', {'chat_id': ichat, 'run_id': 'c' * 32, 'text': 'turn 12 marker',
-                                                            'tool_binding': binding(12)})
-                except Exception as e:  # connection reset by the kill is expected
-                    box['r'] = e
-            t = threading.Thread(target=inflight); t.start()
-            time.sleep(0.3)
-            os.killpg(h.host.pid, signal.SIGKILL); h.host.wait(timeout=10); h.host = None
-            t.join(timeout=30)
-            for _ in range(40):
-                if not engine_processes():
-                    break
-                time.sleep(0.25)
-            assert engine_processes() == [], 'engine processes survived Host SIGKILL'
-            h.launch()
-            st = h.saved()
-            partial = st['runs'].get('c' * 32)
-            assert st['threads'][ichat] == istart['thread_id']
-            if partial is None:
-                # interrupted before the run was recorded: nothing was dispatched, recover normally
-                assert all('turn 12 marker' not in wire_text(r) for r in h.model.requests[iwire:])
-                s13, _, _, _ = h.turn(ichat, 13, 'allow', binding(13))
-                assert s13['thread_id'] == istart['thread_id']
-                results['interrupted_recovery'] = 'not_recorded_then_recovered'
-            else:
-                # recorded: outcome is uncertain, must be Unknown and block, never re-dispatched
-                assert partial['state'] == 'unknown', partial['state']
-                h.refused('/v1/offline/start', {'chat_id': ichat, 'run_id': 'd' * 32, 'text': 'retry',
-                                                'tool_binding': binding(13)}, 'chat busy')
-                results['interrupted_recovery'] = 'recorded_unknown_blocked'
+            # --- interrupted recovery, both branches made deterministic ---------------------
+            def interrupted(ichat, n, kill_when):
+                istart, _, _, _ = h.turn(ichat, n, 'allow', binding(n))
+                h.stop()
+                h.launch()
+                idle = set(engine_processes())
+                iwire = len(h.model.requests)
+                rid = f'{n + 1:x}' * 32
+                box = {}
+                def inflight():
+                    try:
+                        box['r'] = h.post('/v1/offline/start', {'chat_id': ichat, 'run_id': rid, 'text': f'turn {n + 1} marker',
+                                                                'tool_binding': binding(n + 1)})
+                    except Exception as e:  # connection reset by the kill is expected
+                        box['r'] = e
+                t = threading.Thread(target=inflight); t.start()
+                deadline = time.monotonic() + 60
+                while not kill_when(idle, iwire, n + 1):
+                    assert time.monotonic() < deadline, 'kill point never reached'
+                    time.sleep(0.002)
+                os.killpg(h.host.pid, signal.SIGKILL); h.host.wait(timeout=10); h.host = None
+                t.join(timeout=30)
+                for _ in range(40):
+                    if not engine_processes():
+                        break
+                    time.sleep(0.25)
+                assert engine_processes() == [], 'engine processes survived Host SIGKILL'
+                h.launch()
+                st = h.saved()
+                assert st['threads'][ichat] == istart['thread_id']
+                return istart, rid, st['runs'].get(rid), iwire
+            # (a) killed as soon as the new owned engine process exists: before the run
+            #     is recorded, nothing reached the model, the chat recovers normally
+            istart, rid, partial, iwire = interrupted(
+                'interrupted-early', 11, lambda idle, w, m_: bool(set(engine_processes()) - idle))
+            assert partial is None, partial
+            assert all('turn 12 marker' not in wire_text(r) for r in h.model.requests[iwire:])
+            s13, _, _, _ = h.turn('interrupted-early', 13, 'allow', binding(13))
+            assert s13['thread_id'] == istart['thread_id']
+            results['interrupted_before_record'] = 'no_run_no_dispatch_then_recovered'
+            # (b) killed once the model has received the new turn: the run was recorded
+            #     and may have had effects, so it is Unknown, blocks and is never redone
+            istart, rid, partial, iwire = interrupted(
+                'interrupted-late', 14, lambda idle, w, m_: any(f'turn {m_} marker' in wire_text(r) for r in h.model.requests[w:]))
+            assert partial is not None and partial['state'] == 'unknown', partial
+            before = len(h.model.requests)
+            h.refused('/v1/offline/start', {'chat_id': 'interrupted-late', 'run_id': '0' * 32, 'text': 'retry',
+                                            'tool_binding': binding(16)}, 'chat busy')
+            time.sleep(1)
+            assert len(h.model.requests) == before, 'unknown run was re-dispatched'
+            results['interrupted_after_record'] = 'unknown_blocked_not_redone'
         finally:
             h.close()
     return results
@@ -455,5 +490,5 @@ if __name__ == '__main__':
             print(json.dumps({'engine': engine, 'result': 'FAIL', 'error': f'{type(e).__name__}: {e}'[:3000]}), flush=True)
     print(json.dumps({'scope': 'Host-only pinned ACP/CLI + local fixture model + stub executor',
                       'not_run': ['PuPu Main/sidecar', 'Unchain runtime', 'GUI', 'vendor model/auth',
-                                  'Host kill after the interrupted run was recorded (timing; same path as unknown_at_restart)']}))
+                                  'valid-but-different model/effort values (fixture catalogs advertise one model; Codex reports no effort option)']}))
     sys.exit(1 if failed else 0)

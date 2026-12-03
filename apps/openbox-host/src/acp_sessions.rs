@@ -254,8 +254,9 @@ struct StartEntry {
 enum Registered {
     Fresh(tokio::sync::watch::Receiver<bool>),
     /// Same chat and run already in flight or recorded: proceed unregistered
-    /// (identical retries are answered by run-identity replay).
-    Duplicate,
+    /// (identical retries are answered by run-identity replay). While the
+    /// original is still pending, the duplicate follows its Stop signal.
+    Duplicate(Option<tokio::sync::watch::Receiver<bool>>),
     Refused(&'static str),
 }
 #[derive(Debug, PartialEq)]
@@ -269,14 +270,40 @@ enum StopDecision {
 struct StartRegistry {
     entries: std::sync::Mutex<HashMap<String, StartEntry>>,
     order: std::sync::atomic::AtomicU64,
+    /// Final Stop records evicted from `entries`, kept for the Host's lifetime
+    /// in compact form (128-bit run ID and chat digests + outcome code, about
+    /// 40 bytes each) so an evicted run ID is still refused and still answers
+    /// its Stop idempotently. Locked only while `entries` is held.
+    archive: std::sync::Mutex<HashMap<u128, (u128, u8)>>,
+}
+const STOP_OUTCOMES: [(&str, &str, &str); 3] = [
+    ("cancelled", "confirmed", "unchanged"),
+    ("cancelled", "not_applicable", "unchanged"),
+    ("unknown", "unconfirmed", "unchanged"),
+];
+fn short_digest(text: &str) -> u128 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    u128::from_be_bytes(digest[..16].try_into().expect("16 bytes"))
+}
+fn encode_outcome(result: &Value) -> u8 {
+    STOP_OUTCOMES
+        .iter()
+        .position(|(status, cleanup, effects)| *result == cancel_response(status, cleanup, effects))
+        .map_or(2, |index| index as u8)
+}
+fn decode_outcome(code: u8) -> Value {
+    let (status, cleanup, effects) = STOP_OUTCOMES[usize::from(code).min(2)];
+    cancel_response(status, cleanup, effects)
 }
 impl StartRegistry {
     fn next_order(&self) -> u64 {
         self.order
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
-    /// Make room for one more final Stop record (never removes `keep`).
-    fn evict_oldest_final(entries: &mut HashMap<String, StartEntry>, keep: &str) {
+    /// Make room for one more final Stop record (never removes `keep`); the
+    /// evicted record moves to the compact archive, it is never forgotten.
+    fn evict_oldest_final(&self, entries: &mut HashMap<String, StartEntry>, keep: &str) {
         let is_final = |rid: &String, e: &StartEntry| {
             rid != keep && matches!(e.phase, StartPhase::Cancelled(_))
         };
@@ -289,9 +316,29 @@ impl StartRegistry {
             .filter(|(r, e)| is_final(r, e))
             .min_by_key(|(_, e)| e.order)
             .map(|(rid, _)| rid.clone())
+            && let Some(entry) = entries.remove(&oldest)
+            && let StartPhase::Cancelled(result) = &entry.phase
         {
-            entries.remove(&oldest);
+            self.archive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    short_digest(&oldest),
+                    (short_digest(&entry.chat), encode_outcome(result)),
+                );
         }
+    }
+    /// Archived final Stop record for `rid`: Ok(result) for its chat,
+    /// Err(conflict) for another chat, None if never archived.
+    fn archived(&self, rid: &str, chat: &str) -> Option<Result<Value, &'static str>> {
+        let archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
+        archive.get(&short_digest(rid)).map(|(owner, code)| {
+            if *owner == short_digest(chat) {
+                Ok(decode_outcome(*code))
+            } else {
+                Err("run identity conflict")
+            }
+        })
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, StartEntry>> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
@@ -305,8 +352,12 @@ impl StartRegistry {
                 phase: StartPhase::Cancelled(_) | StartPhase::Cancelling,
                 ..
             }) => Registered::Refused(CANCELLED_BEFORE_DISPATCH),
-            Some(_) => Registered::Duplicate,
-            None if recorded => Registered::Duplicate,
+            Some(entry) => Registered::Duplicate(Some(entry.cancel.subscribe())),
+            None if recorded => Registered::Duplicate(None),
+            None if self.archived(rid, chat).is_some() => match self.archived(rid, chat) {
+                Some(Err(conflict)) => Registered::Refused(conflict),
+                _ => Registered::Refused(CANCELLED_BEFORE_DISPATCH),
+            },
             None => {
                 let (cancel, receiver) = tokio::sync::watch::channel(false);
                 entries.insert(
@@ -337,13 +388,20 @@ impl StartRegistry {
     /// The dispatch fence (caller holds the state lock and records the run
     /// before releasing it). Admitted -> Dispatched; false if stopped.
     fn fence(&self, rid: &str) -> bool {
-        match self.lock().get_mut(rid) {
+        let mut entries = self.lock();
+        match entries.get_mut(rid) {
             Some(entry) if entry.phase == StartPhase::Admitted => {
                 entry.phase = StartPhase::Dispatched;
                 true
             }
             Some(_) => false,
-            None => true,
+            // An unregistered start passes only if no Stop record exists for
+            // this run ID at all, including archived ones.
+            None => !self
+                .archive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&short_digest(rid)),
         }
     }
     fn group(&self, rid: &str) -> Option<Arc<std::sync::Mutex<Option<u32>>>> {
@@ -362,7 +420,7 @@ impl StartRegistry {
             .get(rid)
             .is_some_and(|entry| entry.phase == StartPhase::Cancelling)
         {
-            Self::evict_oldest_final(&mut entries, rid);
+            self.evict_oldest_final(&mut entries, rid);
             if let Some(entry) = entries.get_mut(rid) {
                 entry.phase = StartPhase::Cancelled(result);
             }
@@ -371,20 +429,16 @@ impl StartRegistry {
     /// Atomically end a registered start. If a Stop took it at any point
     /// (including while the start was already failing on its own), record the
     /// Stop result and report `true`; otherwise remove the entry.
-    fn settle(&self, rid: &str, cancel_outcome: Value) -> bool {
+    /// Atomically close a registered start. If a Stop took it at any point
+    /// (including while the start was already failing on its own) the entry
+    /// stays `Cancelling` and `true` is returned: the caller rolls back its
+    /// durable state first and only then publishes the Stop result with
+    /// `complete_cancel`. Otherwise the entry is removed and `false` returned;
+    /// from then on a Stop sees either the recorded run or no run at all.
+    fn seal(&self, rid: &str) -> bool {
         let mut entries = self.lock();
-        if entries
-            .get(rid)
-            .is_some_and(|entry| entry.phase == StartPhase::Cancelling)
-        {
-            Self::evict_oldest_final(&mut entries, rid);
-            if let Some(entry) = entries.get_mut(rid) {
-                entry.phase = StartPhase::Cancelled(cancel_outcome);
-            }
-            return true;
-        }
-        match entries.get_mut(rid) {
-            Some(entry) if matches!(entry.phase, StartPhase::Cancelled(_)) => true,
+        match entries.get(rid).map(|entry| &entry.phase) {
+            Some(StartPhase::Cancelling | StartPhase::Cancelled(_)) => true,
             Some(_) => {
                 entries.remove(rid);
                 false
@@ -412,7 +466,8 @@ impl StartRegistry {
                 phase: StartPhase::Cancelled(result),
                 ..
             }) if owner == chat => Some(result.clone()),
-            _ => None,
+            Some(_) => None,
+            None => self.archived(rid, chat).and_then(Result::ok),
         }
     }
     /// `recorded`: whether the run exists (caller holds the state lock, so no
@@ -432,11 +487,15 @@ impl StartRegistry {
                 }
             },
             None if recorded => StopDecision::UseRun,
+            None if self.archived(rid, chat).is_some() => match self.archived(rid, chat) {
+                Some(Ok(result)) => StopDecision::Result(result),
+                _ => StopDecision::Refused("run identity conflict"),
+            },
             None => {
                 // Stop for a run never seen: remember it so a late start of
                 // this run ID is refused. Memory stays bounded by evicting the
                 // oldest final Stop record; live starts are never evicted.
-                Self::evict_oldest_final(&mut entries, rid);
+                self.evict_oldest_final(&mut entries, rid);
                 let result = cancel_response("cancelled", "not_applicable", "unchanged");
                 let (cancel, _) = tokio::sync::watch::channel(true);
                 entries.insert(
@@ -455,6 +514,25 @@ impl StartRegistry {
     }
 }
 const CANCELLED_BEFORE_DISPATCH: &str = "OPENBOX_CANCELLED_BEFORE_DISPATCH";
+/// Removes a per-run Stop lock from the map when the last Stop using it ends.
+struct CancelLockCleanup<'a> {
+    locks: &'a std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    rid: &'a str,
+    lock: &'a Arc<Mutex<()>>,
+}
+impl Drop for CancelLockCleanup<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        // The map and this Stop hold one reference each; any other holder is a
+        // Stop still waiting for the same run.
+        if locks
+            .get(self.rid)
+            .is_some_and(|held| Arc::ptr_eq(held, self.lock) && Arc::strong_count(held) <= 2)
+        {
+            locks.remove(self.rid);
+        }
+    }
+}
 /// Wait until a process group no longer exists (ESRCH), for at most 5 s.
 async fn process_group_gone(pgid: u32) -> bool {
     for _ in 0..100 {
@@ -1187,12 +1265,24 @@ impl AcpSessions {
             self.starts
                 .register(rid, chat, state.runs.contains_key(rid))
         };
-        let cancelled_rx = match registration {
-            Registered::Fresh(receiver) => Some(receiver),
-            Registered::Duplicate => None,
+        let (cancelled_rx, mut follows) = match registration {
+            Registered::Fresh(receiver) => (Some(receiver), None),
+            Registered::Duplicate(original) => (None, original),
             Registered::Refused(error) => return Err(error.into()),
         };
         let registered = cancelled_rx.is_some();
+        if let Some(original) = follows.as_mut() {
+            // A queued duplicate ends with its original's Stop instead of
+            // waiting for admission; its run ID is then refused anyway.
+            let guard = tokio::select! {
+                guard = self.admission.lock() => Some(guard),
+                _ = original.wait_for(|c| *c) => None,
+            };
+            drop(guard);
+            if *original.borrow() {
+                return Err(CANCELLED_BEFORE_DISPATCH.into());
+            }
+        }
         let mut cancel_wait = cancelled_rx.clone();
         let guard = tokio::select! {
             guard = self.admission.lock() => Some(guard),
@@ -1219,10 +1309,17 @@ impl AcpSessions {
             };
             match again {
                 Registered::Fresh(receiver) => {
-                    self.starts.admit(rid);
+                    if !self.starts.admit(rid) {
+                        // Stopped between re-registration and admission.
+                        self.starts.complete_cancel(
+                            rid,
+                            cancel_response("cancelled", "not_applicable", "unchanged"),
+                        );
+                        return Err(CANCELLED_BEFORE_DISPATCH.into());
+                    }
                     (Some(receiver), true)
                 }
-                Registered::Duplicate => (None, false),
+                Registered::Duplicate(_) => (None, false),
                 Registered::Refused(error) => return Err(error.into()),
             }
         };
@@ -1245,23 +1342,37 @@ impl AcpSessions {
             return result;
         }
         // One atomic transition: a Stop that arrived at any point before this,
-        // even while a failing start was still cleaning up, gets a result.
-        if !self.starts.settle(rid, cancel_outcome) {
+        // even while a failing start was still cleaning up, is honored.
+        if !self.starts.seal(rid) {
             return result;
         }
         if result.is_ok() {
             // Unreachable: Stop can only take a start before the fence.
+            self.starts
+                .complete_cancel(rid, cancel_response("unknown", "unconfirmed", "unknown"));
             return result;
         }
+        // Roll back durable state before the Stop result becomes visible.
         let mut state = self.state.lock().await;
+        let mut rollback = Ok(());
         if !had_thread && state.threads.remove(chat).is_some() {
             state.generations.remove(chat);
             state.thread_tools.remove(chat);
             state.thread_models.remove(chat);
             state.resumed.remove(chat);
             state.options.remove(chat);
-            self.save(&state)?;
+            rollback = self.save(&state);
         }
+        drop(state);
+        self.starts.complete_cancel(
+            rid,
+            if rollback.is_ok() {
+                cancel_outcome
+            } else {
+                cancel_response("unknown", "unconfirmed", "unchanged")
+            },
+        );
+        rollback?;
         Err(CANCELLED_BEFORE_DISPATCH.into())
     }
     #[allow(clippy::too_many_arguments)]
@@ -2253,6 +2364,12 @@ impl AcpSessions {
             .or_default()
             .clone();
         let _cancel = run_lock.lock().await;
+        // Drop this run's Stop lock from the map once no other Stop holds it.
+        let _cleanup = CancelLockCleanup {
+            locks: &self.cancel_locks,
+            rid,
+            lock: &run_lock,
+        };
         // No broker operation takes the run-state lock while holding its own
         // lock. Clone the broker before taking state, then fence it while state
         // is held so approval and the durable stop have one ordering.
@@ -3803,24 +3920,28 @@ mod start_registry_tests {
         assert!(r.admit("x"));
         assert_eq!(r.stop("x", "a", false), StopDecision::Wait);
         let outcome = cancel_response("cancelled", "confirmed", "unchanged");
-        assert!(r.settle("x", outcome.clone()));
+        assert!(r.seal("x"));
+        // Sealed but not yet published: the Stop keeps waiting while the start
+        // rolls back its durable state.
+        assert_eq!(r.result("x", "a"), None);
+        r.complete_cancel("x", outcome.clone());
         assert_eq!(r.result("x", "a"), Some(outcome.clone()));
         assert_eq!(r.stop("x", "a", false), StopDecision::Result(outcome));
         // Without a Stop, settling removes the entry and nothing is cancelled.
         let _rx = fresh(&r, "y", "a");
         assert!(r.admit("y"));
-        assert!(!r.settle("y", cancelled()));
+        assert!(!r.seal("y"));
         assert!(matches!(r.register("y", "a", false), Registered::Fresh(_)));
         // A start stopped while queued keeps its recorded result.
         let _rx = fresh(&r, "z", "a");
         assert_eq!(r.stop("z", "a", false), StopDecision::Wait);
         r.complete_cancel("z", cancelled());
-        assert!(r.settle("z", cancel_response("unknown", "unconfirmed", "unchanged")));
+        assert!(r.seal("z"));
         assert_eq!(r.result("z", "a"), Some(cancelled()));
     }
 
     #[test]
-    fn final_stop_records_are_bounded_by_evicting_the_oldest() {
+    fn final_stop_records_are_compacted_never_forgotten() {
         let r = StartRegistry::default();
         let _live = fresh(&r, "live", "a");
         for i in 0..MAX_STOP_TOMBSTONES + 3 {
@@ -3830,6 +3951,7 @@ mod start_registry_tests {
             );
         }
         let entries = r.lock();
+        assert_eq!(r.archive.lock().unwrap().len(), 3);
         let finals = entries
             .values()
             .filter(|e| matches!(e.phase, StartPhase::Cancelled(_)))
@@ -3842,6 +3964,24 @@ mod start_registry_tests {
             "live starts are never evicted"
         );
         drop(entries);
+        // Evicted records are archived, never forgotten: the late start of an
+        // evicted run ID is still refused, its Stop still answers the same,
+        // and another chat is still refused.
+        assert!(matches!(
+            r.register("t0", "a", false),
+            Registered::Refused(CANCELLED_BEFORE_DISPATCH)
+        ));
+        assert_eq!(r.stop("t0", "a", false), StopDecision::Result(cancelled()));
+        assert_eq!(r.result("t0", "a"), Some(cancelled()));
+        assert_eq!(
+            r.stop("t0", "b", false),
+            StopDecision::Refused("run identity conflict")
+        );
+        assert!(matches!(
+            r.register("t0", "b", false),
+            Registered::Refused("run identity conflict")
+        ));
+        assert!(!r.fence("t0"));
         // A Stop always gets an answer; the queued start stays stoppable.
         assert_eq!(r.stop("live", "a", false), StopDecision::Wait);
         r.complete_cancel("live", cancelled());
@@ -3851,9 +3991,21 @@ mod start_registry_tests {
     #[test]
     fn recorded_or_duplicate_starts_are_not_registered_twice() {
         let r = StartRegistry::default();
-        assert!(matches!(r.register("x", "a", true), Registered::Duplicate));
+        assert!(matches!(
+            r.register("x", "a", true),
+            Registered::Duplicate(None)
+        ));
         let _rx = fresh(&r, "y", "a");
-        assert!(matches!(r.register("y", "a", false), Registered::Duplicate));
+        let Registered::Duplicate(Some(follow)) = r.register("y", "a", false) else {
+            panic!("duplicate of a pending start follows its Stop signal");
+        };
+        assert_eq!(r.stop("y", "a", false), StopDecision::Wait);
+        assert!(*follow.borrow());
+        r.complete_cancel("y", cancelled());
+        assert!(r.seal("y"));
+        let _ = r.result("y", "a");
+        let r = StartRegistry::default();
+        let _rx = fresh(&r, "y", "a");
         r.finish("y");
         assert!(matches!(r.register("y", "a", false), Registered::Fresh(_)));
     }
