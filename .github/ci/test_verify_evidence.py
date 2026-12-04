@@ -37,8 +37,11 @@ def listed_tests():
                   if l.strip() and not l.lstrip().startswith('#'))
 
 
+MATCH = 'cold_recovery|cold_resume'  # the workflow's REPEAT_MATCH
+
+
 class VerifyEvidence(unittest.TestCase):
-    def build(self, repeat=1, repeat_match='cold_recovery|cold_resume'):
+    def build(self, repeat=1, repeat_match=MATCH):
         """A complete, valid bundle for the current checkout."""
         d = Path(tempfile.mkdtemp(prefix='evidence-test-'))
         self.addCleanup(shutil.rmtree, d)
@@ -53,9 +56,11 @@ class VerifyEvidence(unittest.TestCase):
                  if p.startswith(ve.SOURCE_PREFIXES) and (ROOT / p).is_file()}
         self.manifest = {
             'schema': 'openbox.host-evidence.v1', 'status': 'passed',
-            'source': {'commit': git('rev-parse', 'HEAD').strip(), 'files_sha256': files},
+            'source': {'commit': git('rev-parse', 'HEAD').strip(), 'tree_clean': True,
+                       'files_sha256': files},
             'ci': {'repeat': repeat, 'repeat_match': repeat_match},
-            'binary': {'sha256': sha256(d / 'openbox-host'), 'rustc': 'rustc test'},
+            'binary': {'sha256': sha256(d / 'openbox-host'),
+                       'rustc': f'rustc {ve.pinned_rustc(ROOT)} (0000000 2026-01-01)'},
             'platform': {'os': '26.7.2', 'arch': 'arm64'},
             'results': results,
         }
@@ -71,6 +76,9 @@ class VerifyEvidence(unittest.TestCase):
         ok, checks = ve.verify(self.bundle, ROOT, out=lines.append, **kw)
         return ok, checks, '\n'.join(lines)
 
+    def stress(self, **kw):
+        return self.verdict(expected_repeat=3, expected_repeat_match=MATCH, **kw)
+
     def assertFails(self, check, **kw):
         ok, checks, report = self.verdict(**kw)
         self.assertFalse(ok, report)
@@ -83,7 +91,7 @@ class VerifyEvidence(unittest.TestCase):
 
     def test_complete_stress_bundle_passes(self):
         self.build(repeat=3)
-        ok, _, report = self.verdict(expected_repeat=3)
+        ok, _, report = self.stress()
         self.assertTrue(ok, report)
 
     def test_missing_mandatory_steps_fail(self):
@@ -124,11 +132,23 @@ class VerifyEvidence(unittest.TestCase):
         self.manifest['results'] = [r for r in self.manifest['results']
                                     if r['name'] != 'generic_cold_recovery_stop_offline.repeat3']
         self.write()
-        self.assertFails('steps are exactly the expected set')
+        self.assertFails('steps are exactly the expected set', expected_repeat=3, expected_repeat_match=MATCH)
 
     def test_declared_repeat_lower_than_requested_fails(self):
         self.build(repeat=1)
-        self.assertFails('repeat count is valid and as requested', expected_repeat=3)
+        self.assertFails('repeat count is as requested', expected_repeat=3, expected_repeat_match=MATCH)
+        self.assertFails('steps are exactly the expected set', expected_repeat=3, expected_repeat_match=MATCH)
+
+    def test_bundle_declaring_narrower_repeat_scope_fails(self):
+        # The bundle claims 3 repetitions but a scope that matches nothing, so
+        # every offline test ran once. The scope must come from the workflow.
+        self.build(repeat=3, repeat_match='matches-nothing')
+        self.assertFails('repeat scope is as requested', expected_repeat=3, expected_repeat_match=MATCH)
+        self.assertFails('steps are exactly the expected set', expected_repeat=3, expected_repeat_match=MATCH)
+
+    def test_stress_bundle_without_requested_stress_fails(self):
+        self.build(repeat=3)
+        self.assertFails('repeat count is as requested')
 
     def test_missing_logs_directory_fails(self):
         self.build()
@@ -143,6 +163,32 @@ class VerifyEvidence(unittest.TestCase):
     def test_log_path_outside_bundle_fails(self):
         self.build()
         self.manifest['results'][0]['log'] = 'logs/../MANIFEST.json'
+        self.write()
+        self.assertFails('every row PASS, exit 0, raw log present')
+
+    def test_whitespace_only_log_fails(self):
+        self.build()
+        (self.bundle / 'logs' / 'fmt.log').write_text('\n')
+        self.assertFails('every row PASS, exit 0, raw log present')
+
+    def test_rows_sharing_one_log_fail(self):
+        self.build()
+        for r in self.manifest['results']:
+            r['log'] = 'logs/fmt.log'
+        self.write()
+        self.assertFails('every row PASS, exit 0, raw log present')
+
+    def test_exit_not_an_integer_fails(self):
+        for value in (False, '0', None, 0.0):
+            with self.subTest(exit=value):
+                self.build()
+                self.manifest['results'][1]['exit'] = value
+                self.write()
+                self.assertFails('every row PASS, exit 0, raw log present')
+
+    def test_leaked_process_group_fails(self):
+        self.build()
+        self.manifest['results'][3]['leaked_process_group'] = True
         self.write()
         self.assertFails('every row PASS, exit 0, raw log present')
 
@@ -163,6 +209,42 @@ class VerifyEvidence(unittest.TestCase):
         self.manifest['status'] = 'incomplete'
         self.write()
         self.assertFails('status is passed')
+
+    def test_other_schema_fails(self):
+        self.build()
+        self.manifest['schema'] = 'openbox.host-evidence.v0'
+        self.write()
+        self.assertFails('schema is v1')
+
+    def test_dirty_tree_fails(self):
+        self.build()
+        self.manifest['source']['tree_clean'] = False
+        self.write()
+        self.assertFails('producer tree was clean')
+
+    def test_unpinned_rustc_fails(self):
+        self.build()
+        self.manifest['binary']['rustc'] = 'rustc 1.99.0 (0000000 2026-01-01)'
+        self.write()
+        self.assertFails('rustc is the pinned toolchain')
+
+    def test_missing_binary_fails(self):
+        self.build()
+        (self.bundle / 'openbox-host').unlink()
+        self.assertFails('binary present')
+
+    def test_checkout_not_manifest_commit_fails(self):
+        self.build()
+        self.manifest['source']['commit'] = '0' * 40
+        self.write()
+        self.assertFails('checkout is the manifest commit')
+
+    def test_empty_offline_list_fails(self):
+        self.build()
+        original = ve.listed_offline_tests
+        ve.listed_offline_tests = lambda src: set()
+        self.addCleanup(setattr, ve, 'listed_offline_tests', original)
+        self.assertFails('offline test list is non-empty')
 
     def test_binary_mismatch_fails(self):
         self.build()
