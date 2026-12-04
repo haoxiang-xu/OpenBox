@@ -18,6 +18,7 @@ flowchart LR
     store[(Invocation / receipt /<br/>interaction store #526)]
     sup[Process supervisor<br/>process groups, limits]
     svc[Host services<br/>workspace, artifacts, credentials,<br/>interaction, process]
+    cred[Credential service<br/>SecretRef resolution]
     acp[Goose adapter<br/>ACP client]
   end
 
@@ -53,6 +54,9 @@ flowchart LR
   acp <-->|ACP stdio| loop
   admit --> other
   loop --> prov
+  cred -.->|provider key as process env| prov
+  cred -.->|per-invocation secrets| svc
+  prov -->|HTTPS, allowlisted API provider| llm[(Model provider API)]
   loop --> sess
   loop --> gclient
   gclient -->|MCP| gw
