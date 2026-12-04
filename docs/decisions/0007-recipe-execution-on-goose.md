@@ -27,18 +27,25 @@ It has no graph, no typed ports, no deterministic branch and no revision pin.
 2. **Agent nodes run on Goose through a per-run projection.** OpenBox resolves the node's bindings,
    then builds an ephemeral Goose recipe (instructions, provider/model, `max_turns`, response schema,
    `extensions = [OpenBox gateway]`, no `parameters`, no `sub_recipes`, no `retry`) and passes it to
-   `goose acp` at session creation. The projection is derived data with its own digest; it is never
+   `goose acp` at session creation. On the ACP path a recipe's extensions are **added to** Goose's
+   default `developer` builtin, so the projection alone is not gateway-only: the Host's generated
+   Goose config disables `developer` and the preflight reads back `developer_absent`
+   (goose-architecture.md §6.4–§6.5). The projection is derived data with its own digest; it is never
    saved as a Goose recipe file and never edited by users.
 3. **Deterministic structure runs in a new OpenBox Flow executor, not in Goose and not in a model.**
    Start/End bindings, sequential Agent→Agent hand-off, If/Else, Switch, Code, Tool Call, Skill Read and
    pinned Workflow Call execute in the Flow executor (#535, v0.2.2). Each Agent node is one Goose
    session; the executor never runs an Agent loop, never compacts, and never turns a branch into a
    prompt. Provider-free Workflows make zero model requests.
-4. **Versioning:** documents that bind an Agent node to Goose use a new Skeleton `schema_version: 2`
-   whose Agent node carries a `goose` engine block instead of the Unchain `kernel` block. Version 1
-   documents remain valid, readable and editable and keep running on the explicitly declared legacy
-   route until the user upgrades them. Upgrading creates a new draft and a new revision; it never
-   rewrites a published revision. `schema_version` is the format; the immutable pin is
+4. **Versioning.** v0.2.1 changes no schema: Goose Agents are ordinary `schema_version: 1` documents,
+   and the engine choice is a PuPu-store engine binding record keyed by resource ID and draft digest
+   (#522), because PuPu's store validates documents with `unchain.skeleton` and a new version needs a
+   validator owner outside Unchain first. In v0.2.2 #535 introduces `schema_version: 2`, which replaces
+   the Agent node's Unchain `kernel` block with an engine-neutral `goose` block and puts the engine
+   choice in the document. That is a **scoped redesign of the Agent node**, not of the graph; #535 must
+   name the v2 validator's owner before any v2 save. Version 1 documents remain valid, readable and
+   editable throughout. Conversions create new drafts and revisions; nothing rewrites a published
+   revision. `schema_version` is the format; the immutable pin is
    `(workflow_id, revision_id, definition_digest)`.
 5. **First stage (v0.2.1, #522)** supports on Goose only Agent documents with one Agent node,
    Start→Agent→End, a toolkit pool whose tools the gateway actually serves, and no subagent pool,
@@ -58,7 +65,7 @@ It has no graph, no typed ports, no deterministic branch and no revision pin.
   of one Agent node, which is exactly what they are good at.
 - **Full versioned redesign of the definition format.** Forces every saved user definition through a
   lossy conversion for no execution benefit; the Skeleton v1 graph semantics are already engine-neutral
-  except for the Agent node's `kernel` block, which is the only part we version.
+  except for the Agent node's `kernel` block. Decision 4 is a redesign scoped to that block only.
 - **Keep running Skeleton on Unchain's `unchain.skeleton` runtime behind Goose Agent nodes.** Leaves the
   Unchain runtime as a required dependency past v0.3.0 (#551) and keeps two owners for run state.
 - **Collapse a Workflow into one Goose session with instructions describing the graph.** Turns
@@ -66,10 +73,13 @@ It has no graph, no typed ports, no deterministic branch and no revision pin.
 
 ## Consequences
 
-- #535 implements the Flow executor and `schema_version: 2`; #533 adds delegation for subagent pools;
+- #522 adds the PuPu-store engine binding record and the preflight that reads it; #535 implements the
+  Flow executor, `schema_version: 2` and its non-Unchain validator; #533 adds delegation for subagent pools;
   #536 the Skills service for `skill_read`; hooks pools need their own design in #535 (§6 of the
   compatibility page) and are refused until then.
-- The built-in Default agent attaches an Explore subagent pool, so it is not on the Goose route in
-  v0.2.1 unless HAOXIANG chooses otherwise (decision D1 in the readiness table).
+- The built-in Default agent attaches an Explore subagent pool, so Default as shipped is not on the
+  Goose route before #533. Whether v0.2.1 offers an opt-in Goose variant without Explore is open
+  (D1). Default on the legacy route, the hooks pool and memory (#531) are **cutover blockers for
+  #553**, not only v0.2.1 refusals.
 - Goose's recipe schema becomes an interface we generate. A Goose upgrade that changes it is a new
   binding and re-runs the projection golden tests.

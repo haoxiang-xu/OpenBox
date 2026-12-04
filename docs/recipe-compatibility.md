@@ -25,13 +25,19 @@ execution of any definition is NOT_RUN.
 
 ## 2. Real mapping examples
 
-All examples are producer output or producer-asserted output, not hand-made fixtures.
+Each example carries a label: **producer output** (written by real PuPu/Unchain code, with the build
+named), **test assertion** (asserted by a real-store test in PuPu `d100f00`), or **hypothetical**
+(a design consequence not exercised). E1, E2 and E4 were read from a local Skeleton store
+(`pupu.skeleton_resource_store.v4`) written by a **development build on 2026-11-14 and 2026-11-21**,
+not by the pinned v0.2.0 release; the built-in seeds they came from are the v0.2.0 source linked in
+each example. Digests below are the store's `draft_digest` / `definition_digest`.
 
 ### E1. Explore (built-in, simple Agent)
 
 Source: the built-in seed [`EXPLORE_RECIPE`](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/recipe_seeds.py#L40-L136)
 and the Skeleton document that PuPu's legacy migration wrote for it (`legacy-7d46412105f1c86495860808`,
-read from a real local store; prompt shortened here). Relevant nodes:
+read from a local store; prompt shortened here). **Label: producer output (dev build, 2026-11-14),
+draft digest `443532fcc1e249fde06b6ba18ab060fcc1a39d7ffa364f2aac7f2c9e01a9e449`.** Relevant nodes:
 
 ```json
 {"id": "agent_main", "type": "agent", "config": {
@@ -56,6 +62,7 @@ settings: { goose_provider: <binding>, goose_model: <user's selected model; sour
 extensions:
   - { type: streamable_http, name: openbox, uri: "http://127.0.0.1:<port>/mcp/<binding>", timeout: <> approval expiry }
 # no parameters, no sub_recipes, no retry, no response (no json_schema in source)
+# plus, outside the recipe: config extensions.developer.enabled: false (§6.4 of the architecture)
 ```
 
 The gateway serves exactly the seven enabled tools. In v0.2.1 the first slice serves `read`/`write`
@@ -66,13 +73,16 @@ gateway still applies `shell`'s approval policy. `images`/`files` inputs map to 
 only if the provider supports them (#538); otherwise refused when non-empty.
 
 Lost or changed: per-tool history optimizers (Goose compacts), `max_iterations` vs Goose `max_turns`
-(turn counting differs), the `context` output (no Goose equivalent; the node exposes `message` only
-and a definition that binds `context` downstream is refused).
+(turn counting differs), the `context` output (no Goose equivalent: `null` is supplied where a binding
+says `missing: "null"`, otherwise refused; see E3). The projection is only half of the gateway-only
+guarantee: the generated Goose config must also disable the default `developer` builtin, because on
+the ACP path a recipe's extensions are added to it (goose-architecture.md §6.4).
 
 ### E2. Default (built-in, Agent with a subagent reference)
 
 Source: [`DEFAULT_RECIPE`](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/recipe_seeds.py#L138-L243)
-and its migrated document `legacy-aa91b9383ac6c245d330799c`: prompt sentinel
+and its migrated document `legacy-aa91b9383ac6c245d330799c` (**label: producer output, dev build,
+2026-11-14, draft digest `778af6b3cb2ce0e0c360c146aed83b95816f1e4a57ab05f0d52b10265be452e0`**): prompt sentinel
 `{{USE_BUILTIN_DEVELOPER_PROMPT}}`, `core` with all tools, `merge_with_user_selected: true`, and
 
 ```json
@@ -93,40 +103,52 @@ Goose mode and run outside the gateway (goose-architecture.md §9). **v0.2.1: re
 
 ### E3. Legacy a1→a2 exact-output chain
 
-Source: a legacy chain where `a2`'s prompt is `"{{#a1.output#}} second"` (as in
-[test_unchain_adapter_recipe_graph_runtime.py#L20-L38](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/tests/test_unchain_adapter_recipe_graph_runtime.py#L20-L38)).
+**Label: producer output, run by us.** Source chain: the legacy recipe used by PuPu's
+[test_unchain_adapter_recipe_graph_runtime.py#L20-L38](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/tests/test_unchain_adapter_recipe_graph_runtime.py#L20-L38)
+(`a1` prompt `"first {{#start.text#}}"`, `a2` prompt `"{{#a1.output#}} second"`). The same chain was
+run through both real producers on 2026-12-03, Python 3.11.7, macOS, no model, store, app or network:
 
-Producer output, step 1: running Unchain's real converter `convert_legacy_definition` at `4276d71` on
-that chain (pure function, no model; [script](evidence/goose-550/convert_legacy_chain.py) and
-[output](evidence/goose-550/convert_legacy_chain.out.txt), run 2026-12-03 with Python 3 on macOS) keeps the text and the
-legacy fields, and passes `diagnose_skeleton_draft` with no diagnostics:
-
-```text
-a1 agent {"prompt": {"kind": "text", "text": "first {{#start.text#}}"}, "legacy_fields": {...}}
-a2 agent {"prompt": {"kind": "text", "text": "{{#a1.output#}} second"}, "legacy_fields": {...}}
-```
-
-Step 2: PuPu's legacy upgrade turns the textual reference into an explicit binding and **renames the
-legacy `output` to `message`**. Asserted by the real-store test
-[`test_each_legacy_node_uses_its_own_model_and_prompt_binding`](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/tests/test_skeleton_legacy_upgrade_save.py#L420-L438):
+1. Unchain's converter `convert_legacy_definition` at `4276d71`
+   ([script](evidence/goose-550/convert_legacy_chain.py), [output](evidence/goose-550/convert_legacy_chain.out.txt)):
+   keeps the prompt text and the legacy fields; `diagnose_skeleton_draft` reports no diagnostics.
+2. PuPu v0.2.0's real `SkeletonResourceStore.migrate_legacy` → `preview_legacy_upgrade` →
+   `apply_legacy_upgrade` on a temporary store, with source trees from `git archive` of PuPu `d100f00`
+   and Unchain `4276d71`, and the kernel choices from PuPu's own upgrade test
+   ([script](evidence/goose-550/upgrade_legacy_chain.py), [output](evidence/goose-550/upgrade_legacy_chain.out.txt)).
+   The saved `schema_version: 1` document has, for `a2`:
 
 ```json
-{"kernel": {"prompt": "Beta {{#input.__legacy_prompt_0#}}", "profile": {"model": "model-b", "…": "…"}},
- "execution": {"inputs": [{"name": "__legacy_prompt_0", "value": {"kind": "ref", "node_id": "agent_main", "path": ["message"]}}]}}
+{"kernel.prompt": "{{#input.__legacy_prompt_0#}} second", "kernel.profile.model": "model-a2",
+ "execution": {"inputs": [
+   {"name": "message",           "missing": "error", "value": {"kind": "ref", "node_id": "a1", "path": ["message"]}},
+   {"name": "context",           "missing": "null",  "value": {"kind": "ref", "node_id": "a1", "path": ["context"]}},
+   {"name": "__legacy_prompt_0", "missing": "error", "value": {"kind": "ref", "node_id": "a1", "path": ["message"]}}],
+  "outputs": [{"name": "message", "source": {"kind": "result", "path": ["message"]}},
+              {"name": "context", "source": {"kind": "result", "path": ["context"]}}]}}
 ```
 
-Mapping (v0.2.2, Flow executor): run `agent_main` as Goose session 1; its `message` output is the exact
-text of Goose's final assistant message for that turn (ACP final message chunks concatenated; with a
-response schema, the validated JSON instead). The executor substitutes that string into the second
-node's instructions and starts Goose session 2 with model `model-b`. No model decides the order or
-the value. Each node keeps its own model and prompt. **v0.2.1: refused (`multiple_agent_nodes`).**
-Not achievable with Goose sub-recipes: they are separate sessions picked by the parent model, so
-neither order nor exact hand-off is guaranteed.
+Two facts the mapping must respect: the legacy `output` becomes `message`, and the upgrade adds a
+`context` hand-off from `a1` to `a2` (and to `end`) with `missing: "null"`. PuPu's upgrade test
+[`test_each_legacy_node_uses_its_own_model_and_prompt_binding`](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/tests/test_skeleton_legacy_upgrade_save.py#L420-L438)
+asserts the same binding on a different two-node chain.
+
+Mapping (v0.2.2, Flow executor): run `a1` as Goose session 1; its `message` is the exact text of Goose's
+final assistant message for that turn (with a response schema, the validated JSON instead; the exact
+boundary is an open item, §6). The executor substitutes it into `a2`'s instructions and starts Goose
+session 2 with `a2`'s own model. No model decides order or value. `context` has no Goose equivalent:
+the executor supplies `null`, which the `missing: "null"` binding admits; this is a behavior change
+(the next Agent no longer receives the previous Agent's Unchain context) that the run preflight must
+show and the user must acknowledge (§5). A binding of `context` with `missing: "error"` is refused.
+**v0.2.1: refused (`multiple_agent_nodes`).** Goose sub-recipes cannot replace this: separate sessions
+picked by the parent model, so neither order nor exact hand-off is guaranteed.
 
 ### E4. Provider-free Workflow with typed parameters, If/Switch, Code, Tool Call, Skill Read, nested call
 
-Source: a Workflow saved by the actual Builder in a local store (`kind: workflow`, id `life`; code
-bodies are stored by digest, a Skill path is redacted). Structure:
+**Label: producer output (Builder in a dev build, last saved 2026-11-21), draft digest
+`04871747331e04d26e17d580032a8ce8613845724c0acd7c7a37e18b20b14ea4`.** A Workflow (`kind: workflow`,
+id `life`). Each Code node's source is referenced by a content-addressed path
+`__pupu_code__/sha256/<digest>` and the bytes live in the store's code-source blobs; the Skill path is
+redacted. Structure:
 
 ```text
 input_schema: {type: object, required: [text, mode], additionalProperties: false,
@@ -162,8 +184,11 @@ there is no branch construct, and a Workflow has no Agent to run.
 
 ### E5. Pinned A stays A after B is published
 
-The `workflow_call` above names `rev-1-03eee1ceaeb99ad6` of `test-workflow-2` (published revision,
-ordinal 1, a Start→Code→End Workflow). Publishing a new revision of `test-workflow-2` creates a new
+**Label: the pin is producer output; "after B is published" is hypothetical.** The `workflow_call`
+above names `rev-1-03eee1ceaeb99ad6` of `test-workflow-2` (published revision, ordinal 1, definition
+digest `03eee1ceaeb99ad6659b80ef5a8feb3988fdb234aae3b2f594b42b95ee414eca`, a Start→Code→End
+Workflow). The store holds only that one revision; a second publish was not performed. By source,
+publishing a new revision of `test-workflow-2` creates a new
 `revision_id` and digest; the caller still names rev-1. At admission PuPu freezes the full transitive
 closure and checks every digest ([skeleton_workflow_snapshot.py#L142-L231](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/skeleton_workflow_snapshot.py#L142-L231));
 the Flow executor resolves only from that frozen snapshot, never from the live store. The Goose
@@ -171,72 +196,96 @@ recipe `version` field is a file-format semver and plays no part in pinning.
 
 ### E6. A Goose recipe offered for import
 
-A Goose recipe file with `retry`, `sub_recipes`, non-gateway `extensions`, or `parameters` of type
+**Label: hypothetical** (Goose import is not a PuPu feature today). A Goose recipe file with `retry`, `sub_recipes`, non-gateway `extensions`, or `parameters` of type
 `file` is refused at import: `retry` runs `sh -c` outside the gateway
 ([retry.rs#L42-L104](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/agents/retry.rs#L42-L104)),
 sub-recipes are model-directed, extensions bypass the gateway, and `file` parameters read host files.
 A recipe with only `title/description/instructions/prompt/settings/response` imports as a new
-Skeleton v2 Agent draft (one Agent node), so it then follows the normal Builder path.
+single-Agent draft (§4), so it then follows the normal Builder path.
 
 ## 3. Compatibility matrix
 
 Legend: **G1** = supported on Goose in v0.2.1 (#522); **G2** = v0.2.2 Flow executor (#535); **G3** =
 v0.2.3 (#533 delegation); **L** = stays on the explicitly selected legacy route until then; **—** =
-not an existing capability.
+not an existing capability. "Cutover (#553)" says whether the case blocks the v0.2.4 production
+cutover until resolved; a blocker can only be cleared by delivery or an explicit owner decision.
 
-| Case | Legacy `.recipe` | Skeleton Agent | Skeleton Workflow | Goose stage | Notes / lost fields |
-| --- | --- | --- | --- | --- | --- |
-| Simple Agent (one node, toolkit pool) | yes | yes | n/a | **G1** if the gateway serves every enabled tool | `context` output, history optimizers dropped; `max_iterations`→`max_turns` |
-| Explore as a root Agent | yes | yes | n/a | G1 after `shell`/`lsp` are served | E1 |
-| Default (Explore in subagent pool) | yes | yes | n/a | **L** in v0.2.1, G3 | E2; decision D1 |
-| a1→a2 exact output | yes (textual `{{#a1.output#}}`) | yes (explicit binding, `output`→`message`) | n/a | G2 | E3 |
-| Typed required/default params | Start outputs only (`text/images/files`) | Start outputs | closed `input_schema` | G2 | Goose params are strings; not used |
-| Provider-free Start→End | no (needs ≥1 Agent) | no (needs Agent) | yes | G2, zero model requests | E4 |
-| If/Switch, selected branch only | no | yes | yes | G2 | E4 |
-| Code node / Python environment | no | yes | yes | G2 | Python environment revision replaces `environment_profile_id` lookup |
-| Tool Call node | no | yes | yes | G2 | Same invocation core as Goose tool calls |
-| Skill Read | no | yes | yes | G2 with #536 | — |
-| Nested Workflow call, pinned revision | no | yes | yes | G2 | E5 |
-| Subagent pool / delegation / worker batch | yes | yes | forbidden | G3 | E2 |
-| Hooks pool | no | yes | forbidden | refused until #535 designs it | Phase hooks have no Goose equivalent we can govern; plugin hooks are disabled (§9 of the architecture) |
-| Tool approval and deny | yes (kernel confirm) | yes (+ `approval_timeout_ms`) | yes | G1 for Agent tool calls, G2 for Tool Call nodes | Approval in OpenBox core; expires; never inherited |
-| Stop | yes | yes | yes | G1 | Stop admission → `session/cancel` → cancel invocations → record outcomes |
-| Checkpoint / recovery | Context V2 graph checkpoints | durable exclusive DAG v2, recovery envelopes ([recovery.py](https://github.com/haoxiang-xu/unchain/blob/4276d71a811c1229915843bed60c5b3273dd74a4/src/unchain/skeleton/recovery.py)) | same | G1 only "restart shows Unknown, no replay"; G2 per-node journal | An Agent node in flight at crash becomes `outcome_unknown`; Goose `session/load` restores the conversation, not the effect (#527) |
-| FYI/BTW/queue during a run | chat only ([interject_router.py](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/interject_router.py)); recipe runs: — (#214) | — | — | G1 chat: **queue only**; btw/fyi refused with a reason | Goose steer is `_goose/unstable/session/steer`; not used in the first path (decision D4) |
-| Unknown outcome | `outcome_unknown` | `outcome_unknown` | same | G1 | Never retried, never re-run on Unchain |
-| Arbitrary cycles | rejected | rejected | rejected | — | Not a requirement |
+| Case | Legacy `.recipe` | Skeleton Agent | Skeleton Workflow | Goose stage | Cutover (#553) | Notes / lost fields |
+| --- | --- | --- | --- | --- | --- | --- |
+| Simple Agent (one node, toolkit pool) | yes | yes | n/a | **G1** if the gateway serves every enabled tool | — | `context` output → `null`; history optimizers dropped; `max_iterations`→`max_turns` |
+| Explore as a root Agent | yes | yes | n/a | G1 after `shell`/`lsp` are served | blocker until served | E1 |
+| Default (Explore in subagent pool) | yes | yes | n/a | **L** in v0.2.1, G3 | **blocker** until #533 | E2; decision D1 |
+| a1→a2 exact output | yes (textual `{{#a1.output#}}`) | yes (explicit binding, `output`→`message`, `context` hand-off) | n/a | G2 | blocker until #535 | E3 |
+| Kernel profile and auth (`kernel_profile_auth_v1`: `profile.provider/protocol/endpoint/model/credential_ref`, `context_window`, `output_limit`) | model string only | yes | n/a | G1 for allowlisted API providers | blocker for profiles whose provider is not allowlisted | `credential_ref` → OpenBox credential service → Goose process env (architecture §6.2); `protocol`/`endpoint` → Goose provider config; `context_window`/`output_limit` → Goose model config where supported, else shown as dropped; CLI/ACP-backed providers refused |
+| Structured output (`kernel.json_schema`, `structured_output_v1`) | no | yes | n/a | G1 | — | → Goose recipe `response.json_schema` (final-output tool); providers without support refused (Goose's own unsupported-message path) |
+| Typed required/default params | Start outputs only (`text/images/files`) | Start outputs | closed `input_schema` | G2 | blocker until #535 | Goose params are strings; not used |
+| Provider-free Start→End | no (needs ≥1 Agent) | no (needs Agent) | yes | G2, zero model requests | blocker until #535 | E4 |
+| If/Switch, selected branch only | no | yes | yes | G2 | blocker until #535 | E4 |
+| Concurrency | single chain, sequential | exclusive DAG: one outlet taken per branch, no parallel branches | same | G2 sequential | — | No parallel node execution exists today, none is added |
+| Subagent pool / delegation (`parallel_safe`, `allowed_modes` delegate/handoff/worker, `spawn_worker_batch`) | yes | yes | forbidden | G3 | **blocker** until #533 | Worker batches are the only parallelism today; they arrive after single delegation, and `parallel_safe: false` children are never run in parallel |
+| Memory and context (Memory V2, subagent `memory_policy` ephemeral/scoped_persistent, `history: root`, `overflow`) | via chat Context V2 | yes | n/a | not on the Goose route in v0.2.1; #531 (v0.2.2) | **blocker** until #531 | Goose owns its context and compaction; `history`/`overflow` dropped with acknowledgement; memory reaches Goose only through OpenBox memory tools (#531) |
+| Code node / Python environment | no | yes | yes | G2 | blocker until #535 | Python environment revision replaces `environment_profile_id` lookup |
+| Tool Call node | no | yes | yes | G2 | blocker until #535 | Same invocation core as Goose tool calls |
+| Skill Read | no | yes | yes | G2 with #536 | blocker until #536 | — |
+| Nested Workflow call, pinned revision | no | yes | yes | G2 | blocker until #535 | E5 |
+| Hooks pool | no | yes | forbidden | refused until #535 designs it | **blocker** until a design or an explicit owner decision (D5) | Phase hooks have no Goose equivalent we can govern; Goose plugin hooks are disabled |
+| Tool approval and deny | yes (kernel confirm) | yes (+ `approval_timeout_ms`) | yes | G1 for Agent tool calls, G2 for Tool Call nodes | — | Approval in OpenBox core; expires; never inherited |
+| Stop | yes | yes | yes | G1 | — | Stop admission → `session/cancel` → cancel invocations → record outcomes |
+| Checkpoint / recovery | Context V2 graph checkpoints | durable exclusive DAG v2, recovery envelopes ([recovery.py](https://github.com/haoxiang-xu/unchain/blob/4276d71a811c1229915843bed60c5b3273dd74a4/src/unchain/skeleton/recovery.py)) | same | G1 only "restart shows Unknown, no replay"; G2 per-node journal | blocker until #527/#535 | An Agent node in flight at crash becomes `outcome_unknown`; Goose `session/load` restores the conversation, not the effect |
+| FYI/BTW/queue during a run | chat only ([interject_router.py](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/interject_router.py)); recipe runs: — (#214) | — | — | G1 chat: **queue only**; btw/fyi refused with a reason | blocker for chat btw/fyi (D4) | Goose steer is `_goose/unstable/session/steer`; not used in the first path |
+| Unknown outcome | `outcome_unknown` | `outcome_unknown` | same | G1 | — | Never retried, never re-run on Unchain |
+| Arbitrary cycles | rejected | rejected | rejected | — | — | Not a requirement |
+
 
 ## 4. v0.2.1 basic Builder path (#522)
 
-1. **Create**: Builder "New Agent" on the Goose engine creates a `schema_version: 2` draft with
-   Start→Agent→End and a toolkit pool. The engine selector shows Goose and the legacy route; the choice
-   is stored in the document, not inferred at run time.
-2. **Save / reopen**: unchanged PuPu store, edit tokens and digests. v1 documents open as before.
+No schema change in v0.2.1. PuPu's store validates documents with `unchain.skeleton`
+([skeleton_resource_store.py#L18-L30](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/skeleton_resource_store.py#L18-L30)),
+so a new schema version would need a validator owner outside Unchain first. v0.2.1 therefore keeps
+`schema_version: 1` documents unchanged and records the engine choice next to them.
+
+1. **Create**: Builder "New Agent" creates an ordinary v1 Agent draft (Start→Agent→End + toolkit pool,
+   Agent node with its v1 `kernel`). Choosing "Goose" writes an **engine binding record** in the PuPu
+   store, keyed by resource ID and draft digest: `{engine: "goose", goose_artifact, provider allowlist
+   entry}`. The document itself is untouched. Owner: #522 (PuPu store change plus the OpenBox
+   preflight that reads it).
+2. **Save / reopen**: unchanged store, edit tokens and digests. A draft edit that changes the digest
+   keeps the binding only if the user saves with Goose still selected; a stale binding is refused at
+   run time (`engine_binding_stale`).
 3. **Run preflight** (before any dispatch), refusing with a typed reason:
    `unsupported_node:<type>`, `multiple_agent_nodes`, `subagent_pool_unsupported`,
-   `hooks_pool_unsupported`, `tool_unavailable:<names>`, `context_output_bound`,
-   `attachments_unsupported`, `engine_binding_missing`, and every goose-architecture.md §6.3 check.
-4. **Run**: projection (E1 shape) → `goose acp` session → gateway → invocation core → Python/Rust
-   workers → results to Goose → final message → End output `message`.
+   `hooks_pool_unsupported`, `tool_unavailable:<names>`, `context_required` (a `context` binding with
+   `missing: "error"`), `attachments_unsupported`, `provider_not_allowlisted`, `engine_binding_missing`,
+   `engine_binding_stale`, and every goose-architecture.md §6.5 check.
+4. **Run**: v1 `kernel` → projection (E1 shape; `kernel.profile` → provider/model, `credential_ref` →
+   credential service, `prompt` → instructions with bindings substituted, `max_iterations` →
+   `max_turns`, `json_schema` → `response.json_schema`) → `goose acp` session → gateway → invocation
+   core → Python/Rust workers → results to Goose → final message → End output `message`.
 5. **Approve / deny**: in the existing approval UI, backed by the OpenBox core.
 6. **Complete**: End output recorded; run summary links the invocation receipts and the Goose session.
-7. **Legacy route stays usable**: an unsupported or v1 document can be run on the legacy route only by
-   explicit user choice before admission; a Goose failure never triggers it.
+7. **Legacy route stays usable**: a document without a Goose binding, or one refused by preflight,
+   runs on the legacy route only by explicit user choice before admission; a Goose failure never
+   triggers it.
 
 ## 5. Migration and version policy
 
 - Original `.recipe` files, migrated v1 documents and all published revisions are kept. Nothing is
-  rewritten in place; the Builder creates a new draft for each conversion and a new revision on publish.
-- v1 → v2 conversion maps an Agent node's `kernel` to the `goose` block: `profile` →
-  provider/model binding, `prompt` → instructions template, `max_iterations` → `max_turns` (flagged
-  as changed meaning), `json_schema` → response schema. `history: root` and `overflow` have no Goose
-  equivalent and are shown to the user as dropped; the conversion needs the user's acknowledgement,
-  like today's legacy-upgrade choices.
+  rewritten in place; conversions create a new draft and publishing creates a new revision.
+- v0.2.1: v1 documents plus a PuPu-side engine binding (§4). Dropped Unchain-only kernel fields
+  (`history`, `overflow`, per-tool optimizers, `context` hand-off) are listed in the run preflight
+  result and need the user's acknowledgement once per draft digest.
+- v0.2.2 (#535): `schema_version: 2` replaces the Agent node's Unchain `kernel` block with an
+  engine-neutral `goose` block and makes the engine choice part of the document. This is a **scoped
+  redesign** of the Agent node only; the graph, bindings, branches, Code, Tool Call and Workflow
+  Call semantics stay those of v1. #535 must name the v2 validator's owner outside Unchain (proposed:
+  an OpenBox validator crate used by both the Flow executor and PuPu's store via the Host) before v2
+  documents can be saved.
 - A Workflow's format does not change; only its executor does (G2).
 - Old runs are never moved: an admitted legacy run finishes or stops on its own engine; history is
   read-only legacy data.
 - Validation at load refuses unknown fields (closed objects), unknown schema versions and digest
   mismatches; a refused document stays editable.
+
 
 ## 6. Open items handed to implementation tickets
 
@@ -246,4 +295,6 @@ not an existing capability.
 | Hooks pool semantics | #535 | No governed equivalent; needs a design or an owner decision to drop |
 | `images`/`files` Start outputs to Goose content | #538 | Provider-dependent |
 | Delegation and worker batches | #533 | Needs child bindings and budgets |
+| v2 validator owner outside Unchain | #535 | Required before any v2 save |
+| Unchain `context` hand-off between Agents | #535 / #531 | Today supplied as `null` with acknowledgement; a governed equivalent may come from memory (#531) |
 | Skills service for `skill_read` and skill scripts | #536 | Service not defined yet |
