@@ -40,6 +40,7 @@
           "store_seq": 2
         }
       ],
+      "source_complete": true,
       "source_role": "user",
       "text": "What version does config.toml declare?",
       "truncated": false
@@ -69,6 +70,7 @@
           "store_seq": 5
         }
       ],
+      "source_complete": true,
       "source_role": "tool",
       "text": "assistant called read_file (call-1) with {\"path\":\"config.toml\"}\nresult: {\"content\":\"version = \\\"1.2.0\\\"\\napi_key = \\\"[REDACTED]\\\"\\n\"}",
       "truncated": false
@@ -83,6 +85,7 @@
           "store_seq": 6
         }
       ],
+      "source_complete": true,
       "source_role": "assistant",
       "text": "config.toml declares version 1.2.0.",
       "truncated": false
@@ -97,6 +100,7 @@
           "store_seq": 9
         }
       ],
+      "source_complete": true,
       "source_role": "user",
       "text": "Correction: I meant the version in Cargo.lock, not config.toml.",
       "truncated": false
@@ -123,6 +127,7 @@
           "store_seq": 12
         }
       ],
+      "source_complete": true,
       "source_role": "tool",
       "text": "assistant called read_file (call-2) with {\"path\":\"Cargo.lock\"}\noutcome UNKNOWN: execution started but no result was recorded before the run ended (run_cancelled: user_stop). Do not assume it did or did not take effect.",
       "truncated": false
@@ -137,6 +142,7 @@
           "store_seq": 12
         }
       ],
+      "source_complete": true,
       "source_role": "system",
       "text": "the run ended without completing (run_cancelled: user_stop)",
       "truncated": false
@@ -151,6 +157,7 @@
           "store_seq": 14
         }
       ],
+      "source_complete": true,
       "source_role": "user",
       "text": "Please also update the changelog after checking.",
       "truncated": false
@@ -172,6 +179,7 @@
           "store_seq": 16
         }
       ],
+      "source_complete": true,
       "source_role": "tool",
       "text": "assistant proposed write_file (call-3) with {\"content\":\"## 1.2.1\",\"path\":\"CHANGELOG.md\"}\nNOT DISPATCHED: the run ended before execution started (run_failed: host restarted before dispatch). This work is unfinished.",
       "truncated": false
@@ -186,6 +194,7 @@
           "store_seq": 16
         }
       ],
+      "source_complete": true,
       "source_role": "system",
       "text": "the run ended without completing (run_failed: host restarted before dispatch)",
       "truncated": false

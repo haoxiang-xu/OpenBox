@@ -74,11 +74,12 @@ impl Status {
 }
 
 /// Content kinds a selection can contain.
-pub const CONTENT_KINDS: [&str; 11] = [
+pub const CONTENT_KINDS: [&str; 12] = [
     "framing_text",
     "user_text",
     "assistant_text",
     "tool_exchange",
+    "tool_result_out_of_line",
     "tool_unknown_outcome",
     "tool_unfinished",
     "run_interrupted",
@@ -101,6 +102,7 @@ pub fn status(target: Target, kind: &str) -> Status {
             "user_text"
             | "assistant_text"
             | "tool_exchange"
+            | "tool_result_out_of_line"
             | "tool_unknown_outcome"
             | "tool_unfinished"
             | "run_interrupted",

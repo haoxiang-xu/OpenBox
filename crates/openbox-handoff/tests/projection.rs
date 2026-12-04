@@ -52,7 +52,7 @@ fn reject(src: &Value, req: &Value, code: &str) {
 
 #[test]
 fn golden_previews_are_deterministic_for_every_target() {
-    for chat in ["a", "b"] {
+    for chat in ["a", "b", "c"] {
         for target in ["codex-acp", "claude-acp", "openbox-native"] {
             let src = source(chat);
             let req = request(chat, target);
@@ -632,10 +632,12 @@ fn tool_result_and_start_must_match_their_call() {
         &req,
         "incomplete_tool_pair",
     );
-    // Evidence reference must bind the result digest and be an artifact.
+    // The evidence reference must be an artifact with a valid identifier
+    // (its ID is assigned by the producer's repository, so it is not tied to
+    // the digest; see the chat-c sample from Unchain's SQLite store).
     reject(
         &edit("a", 4, |e| {
-            e["payload"]["full_output_ref"]["id"] = json!("0".repeat(64))
+            e["payload"]["full_output_ref"]["id"] = json!(" artifact")
         }),
         &req,
         "schema_invalid",
@@ -987,4 +989,129 @@ fn renumber(src: &mut Value, req: &mut Value) {
     src["watermark"] =
         json!({"store_seq": n, "event_id": src["events"][n - 1]["event"]["event_id"].clone()});
     req["range"] = json!({"start_store_seq": 1, "end_store_seq": n});
+}
+
+// ------------------------------------------------------------------------
+// Codex independent review of 5e31dfa8 (P2): results above Unchain's 16,000
+// byte inline limit, produced through Unchain's real SQLite store.
+
+const HANDLE_ID: &str = "vault-handle-0042";
+const HANDLE_LABEL: &str = "production db";
+
+#[test]
+fn p2_large_producer_results_never_carry_secret_handles() {
+    for target in ["codex-acp", "claude-acp", "openbox-native"] {
+        let p = preview(&source("c"), &request("c", target)).unwrap();
+        let all = String::from_utf8(canonical::canonical_bytes(&p)).unwrap();
+        assert!(!all.contains(HANDLE_ID), "{target}: handle id leaked");
+        assert!(!all.contains(HANDLE_LABEL), "{target}: handle label leaked");
+        assert!(
+            !all.contains("\"scope\":\"chat-c\""),
+            "{target}: handle scope leaked"
+        );
+    }
+}
+
+#[test]
+fn p2_out_of_line_results_are_references_marked_partial() {
+    let p = preview(&source("c"), &request("c", "codex-acp")).unwrap();
+    let src = source("c");
+    let exchanges: Vec<&Value> = p["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "tool_exchange")
+        .collect();
+    assert_eq!(exchanges.len(), 2);
+    for (item, index) in exchanges.iter().zip([4usize, 7]) {
+        let payload = &src["events"][index]["event"]["payload"];
+        // Producer-supplied partial content: not complete, and not clipped here.
+        assert_eq!(item["source_complete"], false);
+        assert_eq!(item["truncated"], false);
+        // The full-output reference and digest stay available as evidence.
+        assert_eq!(
+            item["evidence"]["artifact_id"],
+            payload["full_output_ref"]["id"]
+        );
+        assert_eq!(item["evidence"]["sha256"], payload["result_sha256"]);
+        assert_eq!(item["evidence"]["bytes"], payload["result_bytes"]);
+        assert!(
+            item["text"]
+                .as_str()
+                .unwrap()
+                .contains("partial preview is withheld")
+        );
+    }
+    let withheld: Vec<(u64, &str, &str)> = p["withheld"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["field"] == "result.preview")
+        .map(|w| {
+            (
+                w["store_seq"].as_u64().unwrap(),
+                w["field"].as_str().unwrap(),
+                w["reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        withheld,
+        [
+            (5, "result.preview", "unverifiable_partial_preview"),
+            (8, "result.preview", "unverifiable_partial_preview")
+        ]
+    );
+    assert!(
+        p["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["content"] == "tool_result_out_of_line" && c["status"] == "representable")
+    );
+    // No part of either producer preview reaches the output.
+    let all = String::from_utf8(canonical::canonical_bytes(&p)).unwrap();
+    assert!(!all.contains("credential_handle"));
+    assert!(!all.contains(&"x".repeat(64)));
+    assert!(!all.contains(&"p".repeat(64)));
+    // Inline results stay complete even when the producer's auxiliary
+    // payload preview is truncated.
+    let src = edit("a", 4, |e| {
+        e["payload"]["preview_truncated"] = json!(true);
+    });
+    let p = preview(&src, &request("a", "codex-acp")).unwrap();
+    assert_eq!(p["items"][1]["source_complete"], true);
+}
+
+#[test]
+fn p2_out_of_line_wrapper_must_match_its_reference() {
+    let req = request("c", "codex-acp");
+    for (field, value) in [
+        ("content_sha256", json!("0".repeat(64))),
+        ("content_bytes", json!(1)),
+        ("preview", json!({"handle_id": "x"})),
+        ("extra", json!(true)),
+    ] {
+        let src = edit("c", 4, |e| e["payload"]["result"][field] = value.clone());
+        reject(&src, &req, "schema_invalid");
+    }
+    let src = edit("c", 4, |e| {
+        e["payload"]["result"]["full_output_ref"]["id"] = json!("artifact-other")
+    });
+    reject(&src, &req, "schema_invalid");
+    // Over the inline limit, a plain result is not the producer's shape.
+    let src = edit("c", 4, |e| {
+        e["payload"]["result"] = json!({"credential_handle": "x"})
+    });
+    reject(&src, &req, "schema_invalid");
+    // The secret is never recovered from a forged inline copy either: an
+    // inline handle object is withheld as before.
+    let src = edit("c", 4, |e| {
+        e["payload"]["result_bytes"] = json!(100);
+        e["payload"]["result"] = json!({"credential_handle": {"schema": "unchain.opaque_secret_handle.v1",
+            "handle_id": HANDLE_ID, "label": HANDLE_LABEL, "scope": "chat-c"}});
+    });
+    let p = preview(&src, &req).unwrap();
+    let all = String::from_utf8(canonical::canonical_bytes(&p)).unwrap();
+    assert!(!all.contains(HANDLE_ID));
 }

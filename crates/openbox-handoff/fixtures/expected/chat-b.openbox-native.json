@@ -24,6 +24,7 @@
           "store_seq": 2
         }
       ],
+      "source_complete": true,
       "source_role": "user",
       "text": "Summarize the release plan in one sentence.",
       "truncated": false
@@ -38,6 +39,7 @@
           "store_seq": 3
         }
       ],
+      "source_complete": true,
       "source_role": "assistant",
       "text": "Ship 0.2.1 after the cold recovery checks pass.",
       "truncated": false
@@ -52,6 +54,7 @@
           "store_seq": 6
         }
       ],
+      "source_complete": true,
       "source_role": "user",
       "text": "And who reviews it?",
       "truncated": false
@@ -66,6 +69,7 @@
           "store_seq": 7
         }
       ],
+      "source_complete": true,
       "source_role": "assistant",
       "text": "Codex performs the independent acceptance.",
       "truncated": false

@@ -1,0 +1,490 @@
+{
+  "binding": {
+    "binding_id": "binding-chat-c",
+    "revision": "rev-1"
+  },
+  "chat_id": "chat-c",
+  "events": [
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-c",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-a775fb15cfa662cb6c2a282c8d9688decde85653e71bed66476fdc86930b0315",
+        "event_type": "run_started",
+        "operation": {
+          "operation_id": "operation-a775fb15cfa662cb6c2a282c8d9688decde85653e71bed66476fdc86930b0315",
+          "payload_sha256": "547ba830f6f5b1f3705f24762375e0d4d97b2d60e763aad3db6dfec381e3fe44",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "run_id": "attempt-1"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 1
+      },
+      "event_sha256": "e2354f8e63460589d7a564d492ce63d6fba7ddef58443b5bb5e87d3b234674a6"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-c",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-cc3575ecbbd022482dd5186e52bfe3e6b83658a4556b3a80451232e3ae563626",
+        "event_type": "message.user",
+        "operation": {
+          "operation_id": "operation-cc3575ecbbd022482dd5186e52bfe3e6b83658a4556b3a80451232e3ae563626",
+          "payload_sha256": "4e34e79e7145c5c919a5f2cd8224a10682f9a4b6f1c390d29280d437af33def9",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "content_bytes": 74,
+          "content_ref": {
+            "fragment": "",
+            "id": "artifact-0718b379eccf67849291448daf601c5a9dc06f20ead6f7f56ce8a198f8d0d063",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          },
+          "content_sha256": "c2f6251a67ab5c073f43cb602d3276de56714b6f5bc925a5fa45c9b4ad3a8851",
+          "message": {
+            "content": "Fetch the deployment config and the audit log.",
+            "role": "user"
+          },
+          "preview": "{\"content\":\"Fetch the deployment config and the audit log.\",\"role\":\"user\"}",
+          "preview_truncated": false,
+          "run_id": "attempt-1"
+        },
+        "resource_refs": [
+          {
+            "fragment": "",
+            "id": "artifact-0718b379eccf67849291448daf601c5a9dc06f20ead6f7f56ce8a198f8d0d063",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          }
+        ],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 2
+      },
+      "event_sha256": "d1c152cfc9523864c013731b7df063f3cb03a71ecbcbf708f917ffa6548d8c7a"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-c",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-83235359d735b9e07f6e7b2b16bdbce33aeb9dfa4377d3f4d59c627df4dca866",
+        "event_type": "tool_call",
+        "operation": {
+          "operation_id": "operation-83235359d735b9e07f6e7b2b16bdbce33aeb9dfa4377d3f4d59c627df4dca866",
+          "payload_sha256": "4d0929cb4f7ad94532c1aad786bbe0c8f7f76ca629f17e3874bb2b4d2eee7a99",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "arguments": {
+            "name": "deploy"
+          },
+          "call_id": "call-1",
+          "iteration": 0,
+          "run_id": "attempt-1",
+          "tool_name": "get_config"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 3
+      },
+      "event_sha256": "f3cb3123a9da8ac22e39c04f61f125e2e1b75595f99183f2cdd2d3ed110201df"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-c",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-bfe7d0441319e9cf61419af3de7b0f28d870cbba846e10d45d076ab17aacbefb",
+        "event_type": "tool.started",
+        "operation": {
+          "operation_id": "operation-bfe7d0441319e9cf61419af3de7b0f28d870cbba846e10d45d076ab17aacbefb",
+          "payload_sha256": "66502972322228476c1f1837255e1c60bedc08224fdfdede97ee60b6d0e954e4",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "call_id": "call-1",
+          "execution_subject": {
+            "approval_receipt_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "approval_request_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "approval_state": "approved",
+            "effective_arguments_sha256": "e073292a2775c10218f568e875ddd7c4186add05c69259a3dd435a680b6d2946",
+            "execution_fence": {
+              "execution_id": "execution-chat-c",
+              "fencing_sequence": 1,
+              "owner_id": "owner-1"
+            },
+            "intent_cursor": {
+              "event_id": "event-83235359d735b9e07f6e7b2b16bdbce33aeb9dfa4377d3f4d59c627df4dca866",
+              "schema": "unchain.event_cursor.v1",
+              "store_seq": 3
+            },
+            "original_arguments_sha256": "e073292a2775c10218f568e875ddd7c4186add05c69259a3dd435a680b6d2946",
+            "route_kind": "normal",
+            "route_manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "schema": "unchain.durable_tool_execution_subject.v1",
+            "terminal_handler_manifest_sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+          },
+          "execution_subject_sha256": "5d14a6dbe78b6a5df1d1a66af56423720920773b3a0d55a5400759933da216de",
+          "iteration": 0,
+          "run_id": "attempt-1",
+          "tool_name": "get_config"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 4
+      },
+      "event_sha256": "ce399e2c19beacc8fc95b9b072975e06ad525bc72afbdfd485156e5d74214779"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-c",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-5af029edb5d15c85c23d629dabc767b6c63e5383751a57341055552837a72852",
+        "event_type": "tool_result",
+        "operation": {
+          "operation_id": "operation-5af029edb5d15c85c23d629dabc767b6c63e5383751a57341055552837a72852",
+          "payload_sha256": "b7d36dbfbd80fd1a47749e4428ab47d31374157f6b1227814d3445d15d94600e",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "call_id": "call-1",
+          "execution_subject": {
+            "approval_receipt_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "approval_request_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "approval_state": "approved",
+            "effective_arguments_sha256": "e073292a2775c10218f568e875ddd7c4186add05c69259a3dd435a680b6d2946",
+            "execution_fence": {
+              "execution_id": "execution-chat-c",
+              "fencing_sequence": 1,
+              "owner_id": "owner-1"
+            },
+            "intent_cursor": {
+              "event_id": "event-83235359d735b9e07f6e7b2b16bdbce33aeb9dfa4377d3f4d59c627df4dca866",
+              "schema": "unchain.event_cursor.v1",
+              "store_seq": 3
+            },
+            "original_arguments_sha256": "e073292a2775c10218f568e875ddd7c4186add05c69259a3dd435a680b6d2946",
+            "route_kind": "normal",
+            "route_manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "schema": "unchain.durable_tool_execution_subject.v1",
+            "terminal_handler_manifest_sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+          },
+          "execution_subject_sha256": "5d14a6dbe78b6a5df1d1a66af56423720920773b3a0d55a5400759933da216de",
+          "full_output_ref": {
+            "fragment": "",
+            "id": "artifact-c89216a3e976839b46643bf71aabed79bc8721048a174c30366655ba0be706c7",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          },
+          "iteration": 0,
+          "preview": "{\"credential_handle\":{\"handle_id\":\"vault-handle-0042\",\"label\":\"production db password\",\"schema\":\"unchain.opaque_secret_handle.v1\",\"scope\":\"chat-c\"},\"padding\":\"ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+          "preview_truncated": true,
+          "result": {
+            "content_bytes": 17161,
+            "content_sha256": "183423596c801947a40132b3f5e18bca538e6f2a5f11a5952b8e28991523cc57",
+            "full_output_ref": {
+              "fragment": "",
+              "id": "artifact-c89216a3e976839b46643bf71aabed79bc8721048a174c30366655ba0be706c7",
+              "kind": "artifact",
+              "revision": 1,
+              "schema": "unchain.resource_ref.v1"
+            },
+            "preview": "{\"credential_handle\":{\"handle_id\":\"vault-handle-0042\",\"label\":\"production db password\",\"schema\":\"unchain.opaque_secret_handle.v1\",\"scope\":\"chat-c\"},\"padding\":\"ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+          },
+          "result_bytes": 17161,
+          "result_sha256": "183423596c801947a40132b3f5e18bca538e6f2a5f11a5952b8e28991523cc57",
+          "run_id": "attempt-1",
+          "tool_name": "get_config"
+        },
+        "resource_refs": [
+          {
+            "fragment": "",
+            "id": "artifact-c89216a3e976839b46643bf71aabed79bc8721048a174c30366655ba0be706c7",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          }
+        ],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 5
+      },
+      "event_sha256": "c5302b1f244ca391663fcf6d3ead21a688c538aeed3e1361291b314f9d6a8e4d"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-c",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-c5462a67d99e480c2cf8e7c612592f1f2cfb6f5078c03519b642eca42a64472f",
+        "event_type": "tool_call",
+        "operation": {
+          "operation_id": "operation-c5462a67d99e480c2cf8e7c612592f1f2cfb6f5078c03519b642eca42a64472f",
+          "payload_sha256": "19f2751c274890af2206b4d921c0da1112c00c2f2bd9286d4150c270062161b7",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "arguments": {
+            "since": "2026-12-01"
+          },
+          "call_id": "call-2",
+          "iteration": 0,
+          "run_id": "attempt-1",
+          "tool_name": "get_audit_log"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 6
+      },
+      "event_sha256": "26ce42ca114af57e3eb7bb4b2c0e3b56a7538876eb725f6f4ac316121324ffd7"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-c",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-060f826d90718d4ca53704f489876d5a5a6025a0e3c8b6c9c54da45893b77330",
+        "event_type": "tool.started",
+        "operation": {
+          "operation_id": "operation-060f826d90718d4ca53704f489876d5a5a6025a0e3c8b6c9c54da45893b77330",
+          "payload_sha256": "70ab7d0986e1fca7f0a3b059197714eca46a0821d5a8d043ce285839e8ac7294",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "call_id": "call-2",
+          "execution_subject": {
+            "approval_receipt_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "approval_request_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "approval_state": "approved",
+            "effective_arguments_sha256": "797ea468a7d07347356c7d68e58838b40f0326df620ef0eb90391a2164f7ed74",
+            "execution_fence": {
+              "execution_id": "execution-chat-c",
+              "fencing_sequence": 1,
+              "owner_id": "owner-1"
+            },
+            "intent_cursor": {
+              "event_id": "event-c5462a67d99e480c2cf8e7c612592f1f2cfb6f5078c03519b642eca42a64472f",
+              "schema": "unchain.event_cursor.v1",
+              "store_seq": 6
+            },
+            "original_arguments_sha256": "797ea468a7d07347356c7d68e58838b40f0326df620ef0eb90391a2164f7ed74",
+            "route_kind": "normal",
+            "route_manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "schema": "unchain.durable_tool_execution_subject.v1",
+            "terminal_handler_manifest_sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+          },
+          "execution_subject_sha256": "ba60b584a27a3de7b3fbd1123ca545206202dc3397f770c44ef89c3d3d5615f7",
+          "iteration": 0,
+          "run_id": "attempt-1",
+          "tool_name": "get_audit_log"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 7
+      },
+      "event_sha256": "e5a578f268df0a36571af4ad240cbbc0433163a7006b687ea64ca3cede26df32"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-c",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-71ff41ecafc9fa3bc3f58c00563ec869fd0cf81eb3f68f6c1a3d0a87075d5d38",
+        "event_type": "tool_result",
+        "operation": {
+          "operation_id": "operation-71ff41ecafc9fa3bc3f58c00563ec869fd0cf81eb3f68f6c1a3d0a87075d5d38",
+          "payload_sha256": "34b9c13f06d1678d90f8c7f88da66f8d7fd9c5fe0fb8246c5dad5635b64acfae",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "call_id": "call-2",
+          "execution_subject": {
+            "approval_receipt_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "approval_request_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "approval_state": "approved",
+            "effective_arguments_sha256": "797ea468a7d07347356c7d68e58838b40f0326df620ef0eb90391a2164f7ed74",
+            "execution_fence": {
+              "execution_id": "execution-chat-c",
+              "fencing_sequence": 1,
+              "owner_id": "owner-1"
+            },
+            "intent_cursor": {
+              "event_id": "event-c5462a67d99e480c2cf8e7c612592f1f2cfb6f5078c03519b642eca42a64472f",
+              "schema": "unchain.event_cursor.v1",
+              "store_seq": 6
+            },
+            "original_arguments_sha256": "797ea468a7d07347356c7d68e58838b40f0326df620ef0eb90391a2164f7ed74",
+            "route_kind": "normal",
+            "route_manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "schema": "unchain.durable_tool_execution_subject.v1",
+            "terminal_handler_manifest_sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+          },
+          "execution_subject_sha256": "ba60b584a27a3de7b3fbd1123ca545206202dc3397f770c44ef89c3d3d5615f7",
+          "full_output_ref": {
+            "fragment": "",
+            "id": "artifact-3c2ecb8832e7db3652da6644a6aa0a36b584dabcc2820120eb7e5cb085239295",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          },
+          "iteration": 0,
+          "preview": "{\"a\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"b\":{\"handle_id\":\"vault-handle-0042\",\"label\":\"production db",
+          "preview_truncated": true,
+          "result": {
+            "content_bytes": 18279,
+            "content_sha256": "54ee40d79e2d3fcd3ee02546af5d0a353cc4314506368887a1a1a9516c5fd1f8",
+            "full_output_ref": {
+              "fragment": "",
+              "id": "artifact-3c2ecb8832e7db3652da6644a6aa0a36b584dabcc2820120eb7e5cb085239295",
+              "kind": "artifact",
+              "revision": 1,
+              "schema": "unchain.resource_ref.v1"
+            },
+            "preview": "{\"a\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"b\":{\"handle_id\":\"vault-handle-0042\",\"label\":\"production db"
+          },
+          "result_bytes": 18279,
+          "result_sha256": "54ee40d79e2d3fcd3ee02546af5d0a353cc4314506368887a1a1a9516c5fd1f8",
+          "run_id": "attempt-1",
+          "tool_name": "get_audit_log"
+        },
+        "resource_refs": [
+          {
+            "fragment": "",
+            "id": "artifact-3c2ecb8832e7db3652da6644a6aa0a36b584dabcc2820120eb7e5cb085239295",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          }
+        ],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 8
+      },
+      "event_sha256": "c3f86aee94d06df6ba4987fd4149f3582aa5138390e123e5e030654d35ef4d07"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-c",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-d026cb6b41c9d9259f2024e324576914f81376b78a9880c04eea9f61f0dbedae",
+        "event_type": "final_message",
+        "operation": {
+          "operation_id": "operation-d026cb6b41c9d9259f2024e324576914f81376b78a9880c04eea9f61f0dbedae",
+          "payload_sha256": "01b2feba5aed328e3daae251737bba56d4f8f278e131871a64e92affe27c6213",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "content": "The config and the audit log are attached.",
+          "run_id": "attempt-1"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 9
+      },
+      "event_sha256": "686c03b480a57eccf400c008de5f379fc62dce32eb0d73101170e97a41a7d7f9"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-c",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-3c5283c1e08f1c04940d022d0c20a611d5a05fed75787176ec30f990b4cb3d2e",
+        "event_type": "run_completed",
+        "operation": {
+          "operation_id": "operation-3c5283c1e08f1c04940d022d0c20a611d5a05fed75787176ec30f990b4cb3d2e",
+          "payload_sha256": "be96c11dc62ab373d21fa4ec80ff4c4f7df63eb88f56570dc93011ed7b0d4a68",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "run_id": "attempt-1",
+          "status": "completed"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 10
+      },
+      "event_sha256": "d342edee0a1afcce5913a74e4599af3b14e06c5864b611be5f9ad99b87786d06"
+    }
+  ],
+  "execution_id": "execution-chat-c",
+  "producer": {
+    "commit": "9fa24966c26937cb47ff45838935c105408d8b08",
+    "event_digest": "unchain.context.checkpoints.checkpoint_event_sha256",
+    "event_schema": "unchain.journal_event.v1",
+    "name": "unchain"
+  },
+  "schema": "openbox.handoff.source.v1",
+  "watermark": {
+    "event_id": "event-3c5283c1e08f1c04940d022d0c20a611d5a05fed75787176ec30f990b4cb3d2e",
+    "store_seq": 10
+  }
+}

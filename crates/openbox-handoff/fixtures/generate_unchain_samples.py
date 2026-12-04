@@ -117,11 +117,28 @@ def main() -> int:
         return content.replace(b"sk-live-0000-example", b"[REDACTED]")
 
     class Chat:
-        def __init__(self, execution_id: str) -> None:
+        def __init__(self, execution_id: str, repository=None) -> None:
             self.execution_id = execution_id
-            self.journal = Journal(execution_id)
-            self.artifacts = ArtifactService(Artifacts(execution_id), sanitizer=redact)
+            # `repository`: Unchain's own SQLite store bound to the execution,
+            # serving as both journal and artifact repository. Without it the
+            # in-memory doubles above are used (samples chat-a and chat-b).
+            self.journal = repository if repository is not None else Journal(execution_id)
+            self.artifacts = ArtifactService(
+                repository if repository is not None else Artifacts(execution_id),
+                sanitizer=redact,
+            )
             self.turn = 0
+
+        def events(self):
+            if isinstance(self.journal, Journal):
+                return list(self.journal.events)
+            out, cursor = [], None
+            while True:
+                page = self.journal.read(after=cursor, limit=100)
+                out.extend(page.events)
+                cursor = page.next_cursor
+                if not page.has_more:
+                    return out
 
         def begin(self):
             self.turn += 1
@@ -159,7 +176,7 @@ def main() -> int:
             self.sink({"type": event_type, "run_id": self.attempt.attempt_id, **fields})
 
     def export(chat: Chat, name: str, chat_id: str) -> None:
-        events = [e.to_dict() for e in chat.journal.events]
+        events = [e.to_dict() for e in chat.events()]
         envelope = {
             "schema": "openbox.handoff.source.v1",
             "producer": {"name": "unchain", "commit": PRODUCER_COMMIT,
@@ -176,6 +193,9 @@ def main() -> int:
         print(path, len(events))
 
     out.mkdir(parents=True, exist_ok=True)
+
+    from unchain.persistence.sqlite_v2 import SQLiteContextV2Store
+    import tempfile
 
     # Sample 1: tool exchange, user correction, Unknown outcome and recorded unfinished work.
     chat = Chat("execution-chat-a")
@@ -216,6 +236,36 @@ def main() -> int:
     chat.event("final_message", content="Codex performs the independent acceptance.")
     chat.event("run_completed", status="completed")
     export(chat, "chat-b", "chat-b")
+
+    # Sample 3: results above Unchain's 16,000-byte inline limit, which the
+    # producer replaces with {preview, full_output_ref, content_bytes,
+    # content_sha256}; the preview is the first 1,200 bytes of the canonical
+    # JSON and may contain (or cut through) an opaque secret handle. Produced
+    # through Unchain's real SQLite store.
+    handle = {"schema": "unchain.opaque_secret_handle.v1", "handle_id": "vault-handle-0042",
+              "label": "production db password", "scope": "chat-c"}
+    with tempfile.TemporaryDirectory() as root:
+        store = SQLiteContextV2Store(database_path=Path(root) / "journal.sqlite3",
+                                     object_directory=Path(root) / "objects")
+        chat = Chat("execution-chat-c", store.bind_execution("execution-chat-c"))
+        chat.begin()
+        chat.event("run_started")
+        chat.user("Fetch the deployment config and the audit log.")
+        # Handle near the beginning of the producer preview.
+        args = {"name": "deploy"}
+        intent = chat.call("get_config", "call-1", args)
+        auth = chat.start(intent, "get_config", "call-1", args)
+        chat.result(auth, {"credential_handle": handle, "padding": "p" * 17_000})
+        # The 1,200-byte preview cut falls inside the handle object, after its
+        # handle_id and label but before its schema key.
+        lead = 1_200 - len('{"a":"') - len('","b":{"handle_id":"vault-handle-0042","label":"production db')
+        args = {"since": "2026-12-01"}
+        intent = chat.call("get_audit_log", "call-2", args)
+        auth = chat.start(intent, "get_audit_log", "call-2", args)
+        chat.result(auth, {"a": "x" * lead, "b": handle, "c": "q" * 17_000})
+        chat.event("final_message", content="The config and the audit log are attached.")
+        chat.event("run_completed", status="completed")
+        export(chat, "chat-c", "chat-c")
     return 0
 
 

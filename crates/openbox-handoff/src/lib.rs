@@ -567,6 +567,10 @@ struct Item {
     refs: Vec<u64>,
     text: String,
     truncated: bool,
+    /// False when the source itself carried only part of the content (a
+    /// producer reference to an out-of-line result). `truncated` is only
+    /// about clipping done by this projection.
+    source_complete: bool,
     evidence: Option<Value>,
 }
 
@@ -582,6 +586,47 @@ struct Withheld {
     seq: u64,
     field: String,
     reason: &'static str,
+}
+
+/// Unchain's inline limit (`MAX_INLINE_TOOL_RESULT_BYTES` at the pinned
+/// producer): larger results are replaced by an out-of-line reference.
+const MAX_INLINE_RESULT_BYTES: u64 = 16_000;
+
+enum ResultShape {
+    /// `result` is the complete (producer-sanitized) result.
+    Inline,
+    /// `result` is the producer's `{preview, full_output_ref, content_bytes,
+    /// content_sha256}` wrapper bound to the payload's own reference.
+    OutOfLine,
+}
+
+fn result_shape(p: &ToolResultPayload) -> std::result::Result<ResultShape, &'static str> {
+    if p.result_bytes <= MAX_INLINE_RESULT_BYTES {
+        return Ok(ResultShape::Inline);
+    }
+    let wrapper = p
+        .result
+        .as_object()
+        .ok_or("out-of-line result is not an object")?;
+    let keys: Vec<&str> = wrapper.keys().map(String::as_str).collect();
+    let mut sorted = keys.clone();
+    sorted.sort_unstable();
+    if sorted
+        != [
+            "content_bytes",
+            "content_sha256",
+            "full_output_ref",
+            "preview",
+        ]
+        || !wrapper["preview"].is_string()
+        || wrapper["content_bytes"].as_u64() != Some(p.result_bytes)
+        || wrapper["content_sha256"].as_str() != Some(p.result_sha256.as_str())
+        || wrapper["full_output_ref"]["kind"] != "artifact"
+        || wrapper["full_output_ref"]["id"].as_str() != Some(p.full_output_ref.id.as_str())
+    {
+        return Err("out-of-line result does not match its evidence reference");
+    }
+    Ok(ResultShape::OutOfLine)
 }
 
 /// User and assistant text is never cut: a correction's tail can be the part
@@ -767,6 +812,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                         refs: vec![seq],
                         text,
                         truncated,
+                        source_complete: true,
                         evidence: None,
                     },
                 ));
@@ -799,6 +845,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                         refs: vec![seq],
                         text,
                         truncated,
+                        source_complete: true,
                         evidence: None,
                     },
                 ));
@@ -875,9 +922,13 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                         "tool_result does not match its call",
                     ));
                 }
+                // The artifact ID is assigned by the producer's repository
+                // (Unchain's SQLite store derives it from the operation), so
+                // only its kind and identifier shape are checked here; the
+                // content is bound by `result_sha256`.
                 if p.full_output_ref.kind != "artifact"
+                    || !identifier(&p.full_output_ref.id)
                     || !is_sha256(&p.result_sha256)
-                    || p.full_output_ref.id != p.result_sha256
                 {
                     return Err(ProjectionError::at(
                         "schema_invalid",
@@ -885,6 +936,8 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                         "tool result evidence reference",
                     ));
                 }
+                result_shape(&p)
+                    .map_err(|detail| ProjectionError::at("schema_invalid", seq, detail))?;
                 call.refs.push(seq);
                 withheld.push(Withheld {
                     seq,
@@ -963,8 +1016,32 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
         if let Some((_, p)) = &call.result {
             need(target, "tool_exchange", call.call_seq)?;
             let result_seq = refs[refs.len() - 1];
-            let visible = withhold_secrets(&p.result, result_seq, "result", &mut withheld);
-            let (res, res_cut) = bounded(&canonical_text(&visible), MAX_RESULT_BYTES);
+            let (res, res_cut, complete) = match result_shape(p).expect("checked") {
+                ResultShape::Inline => {
+                    let visible = withhold_secrets(&p.result, result_seq, "result", &mut withheld);
+                    let (res, cut) = bounded(&canonical_text(&visible), MAX_RESULT_BYTES);
+                    (res, cut, true)
+                }
+                ResultShape::OutOfLine => {
+                    // The producer's preview is a byte prefix of the canonical
+                    // result and can cut through a secret handle (or carry one
+                    // as plain text). It is never parsed or forwarded.
+                    need(target, "tool_result_out_of_line", result_seq)?;
+                    withheld.push(Withheld {
+                        seq: result_seq,
+                        field: "result.preview".into(),
+                        reason: "unverifiable_partial_preview",
+                    });
+                    (
+                        format!(
+                            "[{} bytes stored out of line as artifact {} (sha256 {}); the producer's partial preview is withheld because it cannot be checked for secret handles]",
+                            p.result_bytes, p.full_output_ref.id, p.result_sha256
+                        ),
+                        false,
+                        false,
+                    )
+                }
+            };
             items.push((
                 call.call_seq,
                 Item {
@@ -976,6 +1053,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                         call.tool_name
                     ),
                     truncated: args_cut || res_cut,
+                    source_complete: complete,
                     evidence: Some(json!({
                         "arguments_sha256": args_sha,
                         "artifact_id": p.full_output_ref.id,
@@ -1018,6 +1096,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                         call.tool_name
                     ),
                     truncated: args_cut || outcome_cut,
+                    source_complete: true,
                     evidence: Some(json!({"arguments_sha256": args_sha})),
                 },
             ));
@@ -1034,6 +1113,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                         call.tool_name
                     ),
                     truncated: args_cut || outcome_cut,
+                    source_complete: true,
                     evidence: Some(json!({"arguments_sha256": args_sha})),
                 },
             ));
@@ -1050,6 +1130,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                     refs: vec![t.seq],
                     text: format!("the run ended without completing ({})", t.outcome),
                     truncated: t.cut,
+                    source_complete: true,
                     evidence: None,
                 },
             ));
@@ -1088,6 +1169,12 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
         .iter()
         .map(|(_, i)| i.kind)
         .chain(["framing_text"])
+        .chain(
+            items
+                .iter()
+                .any(|(_, i)| !i.source_complete)
+                .then_some("tool_result_out_of_line"),
+        )
         .collect();
     let event_digests: Vec<&[u8]> = selected.iter().map(|e| e.sha.as_bytes()).collect();
     Ok(json!({
@@ -1112,6 +1199,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
             "refs": i.refs.iter().map(ref_json).collect::<Vec<_>>(),
             "text": i.text,
             "truncated": i.truncated,
+            "source_complete": i.source_complete,
             "evidence": i.evidence,
         })).collect::<Vec<_>>(),
         "withheld": withheld.iter().map(|w| json!({"store_seq": w.seq, "field": w.field, "reason": w.reason})).collect::<Vec<_>>(),

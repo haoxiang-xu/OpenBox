@@ -15,7 +15,7 @@ cargo run -p openbox-handoff --bin openbox-handoff-preview -- --matrix
 
 | Path | Content |
 | --- | --- |
-| `fixtures/unchain-9fa2496/` | Fixed producer samples (`openbox.handoff.source.v1`) |
+| `fixtures/unchain-9fa2496/` | Fixed producer samples (`openbox.handoff.source.v1`); chat-c is written through Unchain's SQLite store and has results above the 16,000-byte inline limit |
 | `fixtures/generate_unchain_samples.py` | Regenerates them from a clean Unchain checkout at 9fa2496 |
 | `fixtures/requests/`, `fixtures/expected/` | Preview requests and golden previews per target |
 | `fixtures/capability-matrix.json` | Published capability matrix |

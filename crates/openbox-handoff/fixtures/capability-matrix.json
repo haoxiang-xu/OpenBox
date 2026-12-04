@@ -17,6 +17,7 @@
         "native_tool_replay": "unsupported",
         "run_interrupted": "representable",
         "tool_exchange": "representable",
+        "tool_result_out_of_line": "representable",
         "tool_unfinished": "representable",
         "tool_unknown_outcome": "representable",
         "user_text": "representable"
@@ -35,6 +36,7 @@
         "native_tool_replay": "unsupported",
         "run_interrupted": "representable",
         "tool_exchange": "representable",
+        "tool_result_out_of_line": "representable",
         "tool_unfinished": "representable",
         "tool_unknown_outcome": "representable",
         "user_text": "representable"
@@ -53,6 +55,7 @@
         "native_tool_replay": "unsupported",
         "run_interrupted": "representable",
         "tool_exchange": "representable",
+        "tool_result_out_of_line": "representable",
         "tool_unfinished": "representable",
         "tool_unknown_outcome": "representable",
         "user_text": "representable"
