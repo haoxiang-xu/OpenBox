@@ -16,7 +16,7 @@ flowchart LR
     core[Invocation core<br/>policy, approval, cancel, receipt, Unknown]
     gw[MCP gateway<br/>per binding, versioned]
     store[(Invocation / receipt /<br/>interaction store #526)]
-    sup[Process supervisor<br/>process groups, limits]
+    sup[Process supervisor<br/>in-Host; children exit on stdin EOF<br/>if the Host dies]
     svc[Host services<br/>workspace, artifacts, credentials,<br/>interaction, process]
     cred[Credential service<br/>SecretRef resolution]
     acp[Goose adapter<br/>ACP client]

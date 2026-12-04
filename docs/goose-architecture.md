@@ -89,7 +89,7 @@ flowchart LR
     core[Invocation core<br/>policy, approval, cancel, receipt, Unknown]
     gw[MCP gateway<br/>per binding, versioned]
     store[(Invocation / receipt /<br/>interaction store #526)]
-    sup[Process supervisor<br/>process groups, limits]
+    sup[Process supervisor<br/>in-Host; children exit on stdin EOF<br/>if the Host dies]
     svc[Host services<br/>workspace, artifacts, credentials,<br/>interaction, process]
     cred[Credential service<br/>SecretRef resolution]
     acp[Goose adapter<br/>ACP client]
@@ -257,7 +257,9 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    ([#L175-L179](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/base.rs#L175-L179))
    or `SECURITY_*` key would override the generated config. Allowlist: `PATH` (fixed value), `HOME`
    (the Goose home), locale, `GOOSE_PATH_ROOT`, `GOOSE_DISABLE_KEYRING=1`, `GOOSE_TELEMETRY_OFF=1`,
-   `GOOSE_MODE=approve`, the provider selection keys and the one provider credential (item 2).
+   `GOOSE_MODE=approve`, the provider selection keys, the budget keys `GOOSE_MAX_TOKENS` and
+   `GOOSE_CONTEXT_LIMIT` taken from the binding (#550's projection maps the saved Agent's
+   `output_tokens` and `context_window` onto them), and the one provider credential (item 2).
    Goose also reads a system config at `/etc/goose/config.yaml` (Unix) or `%PROGRAMDATA%\goose\config.yaml`
    ([#L157-L173](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/base.rs#L157-L173));
    preflight refuses if that file exists.
@@ -326,7 +328,9 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    empty, [declarative_providers.rs#L22-L23](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/declarative_providers.rs#L22-L23),
    so no declarative provider with a command-based auth can shadow an allowlisted name),
    `no_system_config`, `no_plugins` (item 3), `no_skills` (item 1),
-   `no_slash_commands` (config key `slash_commands` absent, §9.1), `permission_store_empty`. The
+   `no_slash_commands` (config key `slash_commands` absent, §9.1), `budget_effective` (the output and
+   context limits the binding requires are the ones Goose applies; see ADR-0007 / recipe-compatibility
+   §4 for how this is verified), `permission_store_empty`. The
    extension and tool checks are repeated before **every** prompt, not only the first. The
    last matters because in `approve` mode a tool with a stored user permission `AlwaysAllow` is allowed
    without any prompt ([permission/permission_inspector.rs#L161-L170](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/permission/permission_inspector.rs#L161-L170)).
@@ -382,9 +386,32 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    invocations. Goose's tool future may drop before the worker finishes; the worker's outcome is
    still recorded (possibly `late`) and never re-dispatched. Register the run identity before any await
    ([GOOSE-005](https://github.com/haoxiang-xu/central-workspace/blob/2c4bb704d121294876b7d13b765daa717981efd3/data/projects/haoxiang-xu--central-workspace/research/agent-harnesses/repos/goose.md#case-goose-005)).
-10. **Goose exit or Host crash (NOT_RUN).** The supervisor kills the Goose process group. Open
-   invocations become `unknown` unless the worker answers `query`. Session restore and reconciliation
-   are #527; a restored session never re-dispatches an `unknown` call by itself.
+10. **Goose exit, Host shutdown and Host hard crash.** The supervisor runs inside the Host, so it can
+   only act while the Host is alive. Three cases, kept apart:
+   - *Orderly Host shutdown or Stop (NOT_RUN):* the supervisor signals the Goose and worker process
+     groups, waits, and records each group as `exited` only after it observed the exit.
+   - *Host hard crash (SIGKILL, panic abort, power loss):* nothing inside the Host runs. The lifecycle
+     contract that still holds is **stdin EOF**: the Host owns the write end of each child's stdin, and
+     the kernel closes it when the Host dies. `goose acp` serves ACP on stdin and its serve loop ends at
+     EOF ([acp/server.rs#L2705-L2723](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/acp/server.rs#L2705-L2723), **SRC**);
+     whether the process then exits promptly with a provider request or tool future in flight is
+     **NOT_RUN** and is a required #522 test. OpenBox's own Python and Rust workers must exit on stdin
+     EOF (worker protocol rule, §7.3) and kill their own invocation process groups first. Children
+     that left the group (`setsid`) or ignore EOF are not covered.
+   - *Next Host start (NOT_RUN):* before writing its own state the Host records, per binding
+     generation, each child's PID, process-group ID, start time and binary digest. On restart it looks
+     for those exact processes; any still running is signalled and its exit confirmed. If a process
+     cannot be found **or** cannot be confirmed gone, its termination is recorded as `unknown`, never
+     as `killed`, and every open invocation of that generation becomes `unknown` unless its worker
+     answers `query`. No `unknown` call is re-dispatched; session restore and reconciliation are #527.
+   No external watchdog is introduced in v0.2.1. If the EOF test fails for the packaged Goose binary,
+   #522 must add one (a minimal process outside the Host that holds the lease and kills the group) or
+   keep "Goose may outlive a crashed Host" as a declared limitation; it cannot claim the group was
+   killed.
+   Acceptance cases: Host SIGKILL with Goose idle, with Goose waiting on a provider response, with a
+   gateway call in flight, with a worker mid-`invoke` that has a running `shell` child, and with a
+   worker child that called `setsid`; each must end with the processes confirmed gone or recorded
+   `unknown`, never assumed killed.
 
 ## 7. Tool and environment contract (minimum, versioned)
 
@@ -431,6 +458,9 @@ Same protocol for Python and Rust workers. One worker process per environment pe
 | `outcome` | worker → Host | `invocation_id`, `status` `completed\|failed`, `result` or typed `error`, `result_sha256`, `artifact_refs` |
 | `cancel` | Host → worker | `invocation_id`; worker replies with a final `outcome` or `cancelled` |
 | `query` | Host → worker | `invocation_id`; reply: `running\|completed\|failed\|cancelled\|unknown_to_worker` |
+
+Lifecycle rule: a worker that reads EOF on stdin cancels its open invocations, kills their process
+groups and exits; the Host owns the write end of that pipe, so a dead Host closes it.
 
 Typed errors: `invalid_arguments`, `denied`, `unavailable`, `timeout`, `cancelled`, `host_service_failed`,
 `internal`. A worker that dies after `invoke` and before `outcome` leaves the invocation **Unknown**; the
@@ -546,8 +576,8 @@ before dispatch with a typed reason.
 | Plugin auto-update via git | [plugins/mod.rs#L131-L135](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/plugins/mod.rs#L131-L135) | No plugins installed |
 | Provider API traffic | provider config | The only intended egress; endpoint from the binding |
 
-Process descendants: Goose runs in its own process group; Stop and Host shutdown kill the group and
-the supervisor confirms exit. A Goose child seen by the supervisor's process scan fails the run;
+Process descendants: Goose runs in its own process group; Stop and orderly Host shutdown kill the
+group and the supervisor confirms exit; after a Host hard crash see §6.10. A Goose child seen by the supervisor's process scan fails the run;
 this is detection with blind spots (short-lived and `setsid` children), not prevention (§6.2). Tool
 workers have their own groups; `shell` children join the invocation's group
 ([GOOSE-006](https://github.com/haoxiang-xu/central-workspace/blob/2c4bb704d121294876b7d13b765daa717981efd3/data/projects/haoxiang-xu--central-workspace/research/agent-harnesses/repos/goose.md#case-goose-006),
@@ -572,7 +602,7 @@ binary is admitted. OS-level containment and egress enforcement are #520.
 | Worker died after dispatch | `unknown`; downstream steps that depend on it pause; no automatic retry |
 | Goose returns an error or Unknown | Shown as such; **never** re-run through Unchain. A legacy route is a user choice made before admission |
 | Engine/environment/policy change | New binding generation; open approvals invalid; active runs do not switch engine in place |
-| Host crash | Goose group killed; invocations reconciled by query or left `unknown`; no re-dispatch (#527) |
+| Host crash | In-Host supervisor cannot act; children rely on stdin EOF; next start confirms or records termination `unknown` (§6.10); invocations reconciled by query or left `unknown`; no re-dispatch (#527) |
 
 ## 11. Environments versus OS isolation
 
@@ -645,7 +675,8 @@ Evidence required (each item tied to the exact artifacts above):
 2. Preflight readback output (§6.5) and the refusal cases in the readiness checklist.
 3. Invocation records: two approved, one denied, outcomes and digests; Goose transcript showing the
    two tool results it actually received.
-4. Process evidence: Goose and worker process groups gone after Stop and after normal end.
+4. Process evidence: Goose and worker process groups gone after Stop and after normal end; the
+   Host hard-crash cases of §6.10 confirmed gone or recorded `unknown`.
 5. Negative cases: §9 routes each attempted once (default `developer` builtin left enabled, bundled
    builtin requested, plugin in the start dir or Goose home, `/etc/goose/config.yaml` present, an
    inherited `GOOSE_MODE=auto` or `GOOSE_ADDITIONAL_CONFIG_FILES`, a non-allowlisted provider such as
@@ -653,6 +684,10 @@ Evidence required (each item tied to the exact artifacts above):
    `slash_commands` config entry, user prompts `/grind`, `/clear` and `!echo x`, recipe with `retry`, a permission request
    for a non-gateway tool, an ambiguous duplicate call that must still run under its OpenBox
    invocation ID, an unexpected child process of Goose).
+
+This slice is the **first #522 checkpoint**, not the v0.2.1 release outcome. #527 (also v0.2.1)
+still owes Goose session restore after disconnect/restart plus invocation reconciliation; the
+checkpoint only has to show that a restart leaves open calls `unknown` and never re-dispatches them.
 
 Checkpoint order:
 
@@ -680,10 +715,11 @@ Step C does not start until A and B pass on the same artifacts. A changed artifa
 Recommendations are marked; work proceeds on the recommendation unless told otherwise.
 
 1. **Default agent on Goose in v0.2.1.** The built-in Default attaches the Explore subagent pool; Goose
-   delegation is #533 (v0.2.3). Two views, open for you: (a) Claude: Default keeps its current route in
-   v0.2.1 and Goose is offered for Agents without a subagent pool; (b) internal reviewer: ship an opt-in
-   "Default (Goose)" without Explore so v0.2.1 has a usable Goose chat, while legacy Default stays the
-   default. Either way Default on the legacy route is a #553 cutover blocker until #533 lands.
+   delegation is #533 (v0.2.3). **Planned first path, pending your confirmation:** keep the legacy
+   Default unchanged as the default, and add an opt-in "Default (Goose)" without Explore as the first
+   Goose chat path (the coordinator's and internal reviewer's recommendation; Claude's earlier
+   proposal was legacy-only). The #522 gate treats this as open until you confirm. Default on the
+   legacy route stays a #553 cutover blocker until #533 lands.
 2. **Goose mode in the first path.** *Recommended:* `approve` with Host auto-answers (§6.7), user approval
    at the OpenBox core. Alternative `auto` relies on the extension readback alone.
 3. **Real-model checkpoint (§13 step C).** Needs a named provider, model and budget from you.
