@@ -1,0 +1,62 @@
+"""Single-point mutations of the H18 archive Tool; each must fail a test.
+Usage: python3 crates/openbox-native/scripts/archive_mutation_check.py
+"""
+
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1] / "src"
+MUTATIONS = [
+    ("archive_tool.rs", "expired vs out-of-scope not distinguished",
+     "if issued.contains(&arguments.archive_id) {", "if true {"),
+    ("archive_tool.rs", "late result after cancellation delivered",
+     "    if cancel.is_cancelled() {\n        // A result", "    if false {\n        // A result"),
+    ("archive_tool.rs", "unknown argument fields accepted",
+     "#[serde(deny_unknown_fields)]\nstruct Arguments", "struct Arguments"),
+    ("archive_tool.rs", "unknown source mapped to a generic error",
+     'ContextError::UnknownSource => "source_out_of_scope"', 'ContextError::UnknownSource => "archive_unavailable"'),
+    ("archive_tool.rs", "grant not replaced (old archive stays readable)",
+     "    let mut policy = Policy::default();\n    if let Some(id) = archive_id {",
+     "    if archive_id.is_none() { return; }\n    let mut policy = Policy::default();\n    if let Some(id) = archive_id {"),
+    ("lib.rs", "reader accepted without an archive snapshot",
+     "            if snapshot.is_none() {", "            if false {"),
+    ("lib.rs", "per-run read bound dropped",
+     "if evidence.archive_reads.len() >= archive_tool::MAX_READS_PER_RUN {", "if false {"),
+    ("lib.rs", "repeated call ID accepted for reads",
+     "            if !context::settled(\n", "            if false && !context::settled(\n"),
+    ("lib.rs", "settled read not kept in the transcript",
+     "                    evidence.transcript = transcript.clone();\n                }\n            }\n        };",
+     "                }\n            }\n        };"),
+]
+
+
+def main() -> int:
+    survivors = 0
+    for name, desc, old, new in MUTATIONS:
+        path = ROOT / name
+        original = path.read_text()
+        if original.count(old) != 1:
+            print(f"pattern not found exactly once: {desc}", file=sys.stderr)
+            return 2
+        try:
+            path.write_text(original.replace(old, new))
+            run = subprocess.run(
+                ["cargo", "test", "-q", "--offline", "-j", "4", "-p", "openbox-native",
+                 "--lib", "--test", "archive_tool", "--", "--test-threads=1"],
+                capture_output=True, text=True,
+            )
+        finally:
+            path.write_text(original)
+        if "error[" in run.stderr:
+            print(f"does not compile: {desc}", file=sys.stderr)
+            return 2
+        caught = run.returncode != 0
+        survivors += not caught
+        print(f"{'caught' if caught else 'SURVIVED'}  {desc}")
+    print(f"{len(MUTATIONS) - survivors}/{len(MUTATIONS)} caught")
+    return 1 if survivors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

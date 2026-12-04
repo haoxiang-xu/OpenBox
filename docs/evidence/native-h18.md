@@ -1,0 +1,52 @@
+# H18 原生模型/工具循环中的 context_archive_read
+
+2026-12-04，macOS arm64（用户本机），离线 fixture，无模型请求、无下载。用户本次同意了离线编译与测试
+（`cargo fmt/clippy/test --workspace`，串行，`-j 4`）。基线 `226f566`（H17 合并点），工单 haoxiang-xu/PuPu#511。
+合同见 contracts.md 的 BC-047 / SEQ-043 / AC-104。
+
+## 做法
+
+- `crates/openbox-native/src/archive_tool.rs`：只读 Tool `context_archive_read`。参数封闭：`archive_id`（schema 只枚举
+  当前归档）、`source_id`、`offset`、`limit`（1–4096 字符）。返回 `openbox-context` 既有的
+  `unchain.compression_read_page.v1` 分页，并附 `call_id`。
+- **作用域**：只有本次请求的视图被 Trim 归档时才提供该 Tool；先按只含 `sha256_text` 的开销规划，出现归档后把读取 Tool
+  的定义计入固定开销重新规划。每次查找都经共用 `Execution` 提交，模型只对“当前快照的归档 ID”这一资源有 `Allow`；
+  换视图时 `replace_policy`，旧归档立即失效。进入 SHA-256 效果阶段时授权整体替换，不再可读。
+- **快照寿命**：查找从规划时拥有的转写副本确定性重建同一归档（同一预算与开销），不借用正在增长的转写。
+- **拒绝**以配对的 Tool 结果返回（`openbox.context_archive_read.error.v1`），模型可以纠正：`invalid_arguments`、
+  `archive_out_of_scope`（本 run 未发放，含其他 run 的归档）、`archive_expired`（本 run 发放过但已被替换）、
+  `source_out_of_scope`、`invalid_page`、`call_id_conflict`。不提供时调用读取 Tool、或调用 ID 重复，按既有规则以
+  `ModelOutput` 失败，零审批。
+- **有界**：每 run 最多 4 次读取，之后仍须提出唯一一个 `sha256_text` 调用（既有审批门不变）。
+- **迟到/取消**：查找持有派发许可时若已取消，按 `Stopped` 结算为 `Cancelled`，结果丢弃，run 以 `Cancelled` 结束，
+  返回的转写不含这个读取调用。已结算的读取往返写入 `RunReport.transcript`，后续失败也保留；`RunReport.archive_reads`
+  记录每次查找（含拒绝）的调用 ID、请求的归档与来源、结算结果、拒绝码和原文摘要。
+
+## 结果
+
+| 用例 | 结果 |
+| --- | --- |
+| 脚本模型从实际请求的归档标记取 ID，读取被裁掉的首条消息，从配对结果取出暗号并调用 `sha256_text`，最终答案 | `BOX-<sha256(PELICAN-7)>`，3 次请求；首个请求的视图中不含暗号 |
+| 错 source、越界分页、他人归档三次拒绝后纠正 | 拒绝码依次正确，第 4 次读取成功并完成任务，6 次请求 |
+| 连续 5 次读取 | 第 5 次以 `too many archive reads` 失败；4 个已结算读取都成对保留 |
+| 无归档时调用读取 Tool | 未提供该 Tool；`ModelOutput` 失败，零审批、零查找，转写不变 |
+| 上一 run 的归档 ID 在下一 run 使用 | `archive_out_of_scope` |
+| 读取提案返回后取消 | `Cancelled`，转写等于输入历史，无迟到结果 |
+| 读取复用历史调用 ID | `ModelOutput`，零查找，转写不变 |
+| 单元：授权替换后旧归档 `archive_expired`；同 ID 不同参数 `call_id_conflict`；10 种参数/来源/分页拒绝；取消后结果丢弃 | 通过 |
+
+`scripts/archive_mutation_check.py` 对 9 处校验做单点变异（区分过期与越权、取消后丢弃、封闭参数、来源错误码、
+授权替换、无快照拒绝、每 run 上限、调用 ID 重复、已结算读取保留），9/9 被测试抓住。
+
+H17 既有用例（包括逐字节的线上请求断言）不改即通过：没有归档时请求只带 `sha256_text`，与改前相同。
+`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、
+`cargo test --workspace --locked` 全部通过。
+
+## 剩余限制
+
+- 只在当前 run 与当前快照内有效；不声称持久归档、Summary、Memory 或真实模型的使用质量。
+- 读取 Tool 定义计入预算，但估算仍是 Unchain P0 字符/字节规则。
+- run 仍要求以一个 `sha256_text` 提案结束；读取后直接文字作答会被拒绝（H17 的既有约束）。
+- Host 与 OpenTUI 仍是单次 `run`，空历史永远不会归档，因此该 Tool 目前只在 `run_turn` 接续长历史时出现。
+- GitNexus MCP 本次连不上，改动前的上游影响按源码人工核对：`complete` 只被 `run_turn` 调用，
+  `RunReport` 新增字段，Host 只按字段名读取，不受影响。

@@ -47,8 +47,11 @@ const _: () = assert!(
 // A SHA-256 hex digest is the only tool result this run produces.
 const DIGEST_HEX_LEN: usize = 64;
 
+pub mod archive_tool;
 mod context;
 mod transport;
+
+pub use archive_tool::ArchiveRead;
 
 // Bound the response retained by our protocol after genai decodes HTTP JSON.
 struct ResponseBudget {
@@ -110,6 +113,8 @@ pub struct RunReport {
     pub model_requests: u8,
     pub turns: Vec<ModelTurn>,
     pub tool: Option<ToolRecord>,
+    /// `context_archive_read` lookups in call order, including refusals (H18).
+    pub archive_reads: Vec<ArchiveRead>,
     /// Canonical transcript: the input history plus every message this run
     /// settled (prompt, tool call and result, final answer). A failed request adds
     /// nothing for itself, so the caller can continue from what is certain.
@@ -122,6 +127,7 @@ struct Evidence {
     model_requests: u8,
     turns: Vec<ModelTurn>,
     tool: Option<ToolRecord>,
+    archive_reads: Vec<ArchiveRead>,
     transcript: Vec<Value>,
 }
 
@@ -296,6 +302,7 @@ impl NativeModel {
             model_requests: evidence.model_requests,
             turns: evidence.turns,
             tool: evidence.tool,
+            archive_reads: evidence.archive_reads,
             transcript: evidence.transcript,
             result,
         }
@@ -350,22 +357,113 @@ impl NativeModel {
             "required": ["text"],
             "additionalProperties": false
         });
-        let overhead = context::tool_overhead(&[json!({
+        let sha_definition = json!({
             "type": "function",
             "function": {"name": sha256::NAME, "description": DESCRIPTION, "parameters": schema},
-        })])?;
+        });
+        let sha_overhead = context::tool_overhead(std::slice::from_ref(&sha_definition))?;
         let tool = Tool::new(sha256::NAME)
             .with_description(DESCRIPTION)
             .with_schema(schema);
-        let (messages, estimate, archive) = self.plan(&transcript, overhead)?;
-        let proposal = self
-            .request(
-                ChatRequest::new(messages).with_tools([tool]),
-                (estimate, archive),
+
+        // One execution core for the whole run. Archive reads are granted per
+        // snapshot (H18); the SHA-256 effect keeps its approval gate below.
+        let run_scope = format!("native-run-{}", next_run_scope());
+        let mut execution = Execution::new(Policy::default());
+        let mut issued: Vec<String> = Vec::new();
+        let proposal = loop {
+            // Plan without the archive Tool first. Only when Trim archives
+            // history is `context_archive_read` offered, and the view is then
+            // re-planned with that Tool's definition in the budget.
+            let (mut messages, mut estimate, mut archive) = self.plan(&transcript, sha_overhead)?;
+            let mut snapshot = None;
+            let mut tools = vec![tool.clone()];
+            if archive.is_some() {
+                let both = context::tool_overhead(&[
+                    sha_definition.clone(),
+                    archive_tool::definition(&"0".repeat(64)),
+                ])?;
+                (messages, estimate, archive) = self.plan(&transcript, both)?;
+                if let Some(id) = &archive {
+                    tools.push(
+                        Tool::new(archive_tool::NAME)
+                            .with_description(archive_tool::DESCRIPTION)
+                            .with_schema(archive_tool::schema(id)),
+                    );
+                    snapshot = Some(archive_tool::Snapshot {
+                        archive_id: id.clone(),
+                        transcript: transcript.clone(),
+                        input_budget: context::input_budget(&self.budget),
+                        overhead: both,
+                    });
+                    if !issued.contains(id) {
+                        issued.push(id.clone());
+                    }
+                }
+            }
+            archive_tool::grant(&mut execution, MODEL_ACTOR, archive.as_deref());
+            let response = self
+                .request(
+                    ChatRequest::new(messages).with_tools(tools),
+                    (estimate, archive),
+                    cancel,
+                    evidence,
+                )
+                .await?;
+            let calls = response.tool_calls();
+            let [call] = calls.as_slice() else {
+                return Err(RunError::ModelOutput("expected one tool proposal"));
+            };
+            if call.fn_name != archive_tool::NAME {
+                break response;
+            }
+            if call.call_id.is_empty() || call.call_id.len() > 256 {
+                return Err(RunError::ModelOutput("unexpected tool or call identity"));
+            }
+            if snapshot.is_none() {
+                // Not offered: there is no archive for this view.
+                return Err(RunError::ModelOutput("unexpected tool or call identity"));
+            }
+            if evidence.archive_reads.len() >= archive_tool::MAX_READS_PER_RUN {
+                return Err(RunError::ModelOutput("too many archive reads"));
+            }
+            transcript.push(context::assistant(
+                response.first_text().unwrap_or_default(),
+                &calls,
+            ));
+            if !context::settled(
+                &[
+                    transcript.as_slice(),
+                    &[context::tool_result(&call.call_id, "")],
+                ]
+                .concat(),
+            ) {
+                return Err(RunError::ModelOutput(
+                    "tool call identity repeats an earlier call",
+                ));
+            }
+            match archive_tool::lookup(
+                &mut execution,
+                MODEL_ACTOR,
+                &run_scope,
+                &call.call_id,
+                &call.fn_arguments,
+                snapshot.as_ref(),
+                &issued,
                 cancel,
-                evidence,
-            )
-            .await?;
+            ) {
+                archive_tool::Lookup::Cancelled(record) => {
+                    evidence.archive_reads.push(record);
+                    return Err(RunError::Cancelled);
+                }
+                archive_tool::Lookup::Result { content, record } => {
+                    evidence.archive_reads.push(record);
+                    transcript.push(context::tool_result(&call.call_id, &content));
+                    // The read exchange is settled; keep it if a later step fails.
+                    evidence.transcript = transcript.clone();
+                }
+            }
+        };
         let calls = proposal.tool_calls();
         let [call] = calls.as_slice() else {
             return Err(RunError::ModelOutput("expected one tool proposal"));
@@ -394,7 +492,9 @@ impl NativeModel {
         self.plan(&transcript, 0)?;
         transcript.pop();
 
-        let mut execution = Execution::new(
+        // The SHA-256 grant replaces any archive grant: no archive is readable
+        // once the run moves to the effect.
+        execution.replace_policy(
             Policy::default()
                 .with_grant(
                     Actor::Caller(MODEL_ACTOR.into()),
@@ -408,7 +508,7 @@ impl NativeModel {
             &mut execution,
             Source::Callable {
                 actor: MODEL_ACTOR.into(),
-                scope: "first-model-turn".into(),
+                scope: run_scope.clone(),
                 call_id: call.call_id.clone(),
             },
             &call.fn_arguments.to_string(),
@@ -631,4 +731,10 @@ fn check_window(show: &Value, window: u32) -> Result<(), RunError> {
         ));
     }
     Ok(())
+}
+
+fn next_run_scope() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }

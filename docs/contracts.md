@@ -156,6 +156,22 @@ genai 0.7.6 的 Ollama adapter 不发送 `num_ctx`，`extra_body` 亦被忽略�
 另验跨轮并行调用、未结算调用、无合法切点、错误引用、派生输入和 Unicode 分页。
 见 [M3 验收](evidence/native-m3.md)。
 
+BC-047 / SEQ-043 / AC-104（H18，haoxiang-xu/PuPu#511；编号与 Host 线共用账本，H08-B0 占用 BC-046 / SEQ-042 / AC-066）：
+`context_archive_read` 作为只读 Tool 进入原生模型/工具循环。只有 Trim 为当前请求产生归档时才提供，
+参数封闭（`archive_id` 仅枚举当前归档、`source_id`、`offset`、`limit` 1–4096 字符）。每次查找经共用
+`Execution` 提交：模型只对当前快照的归档资源获 `Allow`，换视图即 `replace_policy`，旧归档失效。
+SEQ-043：规划（无归档时不提供读取 Tool，有归档时把其定义计入固定开销后重规划）→ 请求 → 读取调用 →
+重复 ID 检查 → 提交并认领 → 从拥有的快照确定性重建归档并分页 → 若已取消，按 Stopped 结算为 Cancelled
+并丢弃迟到结果，run 以 Cancelled 结束且转写不含该调用 → 否则成功页或拒绝码作为配对结果写入转写 →
+再规划。每次 run 最多 4 次读取；之后仍须提出一个 `sha256_text` 调用（既有审批门不变）。
+拒绝码：`invalid_arguments`、`archive_out_of_scope`（本 run 从未发放，含其他 run 的归档）、
+`archive_expired`（本 run 发放过但已被替换）、`source_out_of_scope`、`invalid_page`、`call_id_conflict`。
+AC-104（离线脚本模型）：脚本模型从实际请求的归档标记取 ID，调用真实 Tool 取回被裁掉的首条消息，
+从配对结果中读出暗号并哈希，最终答案等于该暗号的 SHA-256；错 source、越界分页、他人归档三次拒绝后
+可纠正并完成；超过 4 次读取失败且已结算的读取仍配对保留；无归档时不提供且调用即失败、零审批；
+上一 run 的归档在下一 run 被拒；读取提案后取消不写入调用或迟到结果。`scripts/archive_mutation_check.py` 的 9 个单点变异全部被测试抓住；证据见 `docs/evidence/native-h18.md`。不声称持久归档、Summary、Memory
+或真实模型保真度。
+
 AC-010（NOT_RUN）：至少三轮压缩夹新证据、用户改口、失败工具及重启；验证工具配对、native metadata、
 未完成事项、原文回取、实际任务产物和模型请求/费用。单独核取消后迟到摘要、双 writer、模型/config 变更。
 
