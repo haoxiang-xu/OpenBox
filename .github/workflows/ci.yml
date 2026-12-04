@@ -58,6 +58,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
+      - if: runner.os == 'Linux'
+        name: Evidence verifier negative tests
+        run: python3 -B -m unittest discover -s .github/ci -p 'test_*.py' -v
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p openbox-lab -- --active --headless --deny
@@ -81,11 +84,24 @@ jobs:
       # later pushes go back to a single pass even if the label stays on.
       STRESS: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:stress' }}
       ARTIFACT: openbox-host-evidence-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || github.event.pull_request.head.sha || github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
+    # The commit actually checked out, resolved once here, so verify-evidence
+    # checks the same source even if a branch ref moves during the run.
+    outputs:
+      sha: ${{ steps.src.outputs.sha }}
+      repeat: ${{ steps.src.outputs.repeat }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.HEAD_SHA }}
           persist-credentials: false
+      - id: src
+        name: Record the checked-out commit and requested repetitions
+        env:
+          REPEAT: ${{ env.NIGHTLY == 'true' && (inputs.repeat || '8') || env.STRESS == 'true' && '3' || '1' }}
+        run: |
+          case "$REPEAT" in ''|*[!0-9]*) echo "repeat must be a positive integer: $REPEAT" >&2; exit 1;; esac
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "repeat=$REPEAT" >> "$GITHUB_OUTPUT"
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install && rustc -V
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -110,7 +126,7 @@ jobs:
           # (~45 min); the rest of the suite once.
           # Nightly: the same subset 8x by default (a 5% flake shows up with
           # ~34% probability per night per test, ~95% within a week).
-          OPENBOX_REPEAT: ${{ env.NIGHTLY == 'true' && (inputs.repeat || '8') || env.STRESS == 'true' && '3' || '1' }}
+          OPENBOX_REPEAT: ${{ steps.src.outputs.repeat }}
           OPENBOX_REPEAT_MATCH: cold_recovery|cold_resume
           OPENBOX_ARTIFACT: ${{ env.ARTIFACT }}
         run: python3 -B .github/ci/run_host_evidence.py "$RUNNER_TEMP/evidence"
@@ -137,7 +153,7 @@ jobs:
       # The same commit host-macos built, to recompute the source digests.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (inputs.ref || 'claude/openbox-c1-host-baseline')) || github.sha }}
+          ref: ${{ needs.host-macos.outputs.sha || github.event.pull_request.head.sha || github.sha }}
           path: src
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -145,6 +161,8 @@ jobs:
           name: openbox-host-evidence-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || github.event.pull_request.head.sha || github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
           path: bundle
       - name: Check manifest, commit, source and binary digests, results, platform
+        env:
+          OPENBOX_EXPECTED_REPEAT: ${{ needs.host-macos.outputs.repeat }}
         run: |
           python3 -B src/.github/ci/verify_evidence.py bundle src \
-            "${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '' || github.event.pull_request.head.sha || github.sha }}"
+            "${{ needs.host-macos.outputs.sha || github.event.pull_request.head.sha || github.sha }}"
