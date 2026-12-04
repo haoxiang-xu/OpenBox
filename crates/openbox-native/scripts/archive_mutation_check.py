@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "src"
+# Each entry: (file, description, old, new) or (file, description, [(old, new), ...]).
 MUTATIONS = [
     ("archive_tool.rs", "expired vs out-of-scope not distinguished",
      "if issued.contains(&arguments.archive_id) {", "if true {"),
@@ -26,24 +27,46 @@ MUTATIONS = [
     ("lib.rs", "repeated call ID accepted for reads",
      "            if !context::settled(\n", "            if false && !context::settled(\n"),
     ("lib.rs", "settled read not kept in the transcript",
-     "                    evidence.transcript = transcript.clone();\n                }\n            }\n        };",
-     "                }\n            }\n        };"),
+     "            // The read exchange is settled; keep it if a later step fails.\n            evidence.transcript = transcript.clone();\n",
+     ""),
+    ("lib.rs", "reader definition not counted in the budget (review X1)", [
+        ("(messages, estimate, archive) = self.plan(&transcript, both)?;",
+         "(messages, estimate, archive) = self.plan(&transcript, sha_overhead)?;"),
+        ("overhead: both,", "overhead: sha_overhead,"),
+    ]),
+    ("lib.rs", "cancelled lookup not recorded (review X2)",
+     "            evidence.archive_reads.push(record);\n            Err(RunError::Cancelled)",
+     "            Err(RunError::Cancelled)"),
+    ("lib.rs", "issued archives not remembered, expired reported as out of scope (review X6)",
+     "                        issued.push(id.clone());", ""),
+    ("lib.rs", "read call ID length unbounded (review X3)",
+     "            if call.call_id.is_empty() || call.call_id.len() > 256 {",
+     "            if call.call_id.is_empty() {"),
+    ("archive_tool.rs", "page appended without a budget check (review M1)",
+     "Ok((content, _, _)) if !fits(&content.to_string()) => {",
+     "Ok((content, _, _)) if false && !fits(&content.to_string()) => {"),
 ]
 
 
 def main() -> int:
     survivors = 0
-    for name, desc, old, new in MUTATIONS:
+    for entry in MUTATIONS:
+        name, desc = entry[0], entry[1]
+        pairs = entry[2] if len(entry) == 3 else [(entry[2], entry[3])]
         path = ROOT / name
         original = path.read_text()
-        if original.count(old) != 1:
-            print(f"pattern not found exactly once: {desc}", file=sys.stderr)
-            return 2
+        mutated = original
+        for old, new in pairs:
+            if mutated.count(old) != 1:
+                print(f"pattern not found exactly once: {desc}", file=sys.stderr)
+                return 2
+            mutated = mutated.replace(old, new)
         try:
-            path.write_text(original.replace(old, new))
+            path.write_text(mutated)
             run = subprocess.run(
-                ["cargo", "test", "-q", "--offline", "-j", "4", "-p", "openbox-native",
-                 "--lib", "--test", "archive_tool", "--", "--test-threads=1"],
+                ["cargo", "test", "-q", "--locked", "-j", "4", "-p", "openbox-native",
+                 "--lib", "--test", "archive_tool", "--test", "context_chain",
+                 "--test", "ollama_roundtrip", "--", "--test-threads=1"],
                 capture_output=True, text=True,
             )
         finally:

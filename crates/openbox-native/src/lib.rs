@@ -350,21 +350,11 @@ impl NativeModel {
         let mut transcript = evidence.transcript.clone();
         transcript.push(context::user(prompt));
 
-        const DESCRIPTION: &str = "Return the lowercase SHA-256 digest of UTF-8 text.";
-        let schema = json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"],
-            "additionalProperties": false
-        });
-        let sha_definition = json!({
-            "type": "function",
-            "function": {"name": sha256::NAME, "description": DESCRIPTION, "parameters": schema},
-        });
+        let sha_definition = sha256_definition();
         let sha_overhead = context::tool_overhead(std::slice::from_ref(&sha_definition))?;
         let tool = Tool::new(sha256::NAME)
-            .with_description(DESCRIPTION)
-            .with_schema(schema);
+            .with_description(SHA256_DESCRIPTION)
+            .with_schema(sha_definition["function"]["parameters"].clone());
 
         // One execution core for the whole run. Archive reads are granted per
         // snapshot (H18); the SHA-256 effect keeps its approval gate below.
@@ -442,7 +432,17 @@ impl NativeModel {
                     "tool call identity repeats an earlier call",
                 ));
             }
-            match archive_tool::lookup(
+            // A page is only returned if the next request, plus room for the
+            // required SHA-256 exchange, still fits the window. Otherwise the
+            // model gets a paired `page_too_large` refusal it can act on.
+            let overhead = snapshot.as_ref().map_or(sha_overhead, |s| s.overhead);
+            let fits = |content: &str| {
+                let mut trial = transcript.clone();
+                trial.push(context::tool_result(&call.call_id, content));
+                trial.extend(context::effect_reserve());
+                self.plan(&trial, overhead).is_ok()
+            };
+            let lookup = archive_tool::lookup(
                 &mut execution,
                 MODEL_ACTOR,
                 &run_scope,
@@ -451,18 +451,9 @@ impl NativeModel {
                 snapshot.as_ref(),
                 &issued,
                 cancel,
-            ) {
-                archive_tool::Lookup::Cancelled(record) => {
-                    evidence.archive_reads.push(record);
-                    return Err(RunError::Cancelled);
-                }
-                archive_tool::Lookup::Result { content, record } => {
-                    evidence.archive_reads.push(record);
-                    transcript.push(context::tool_result(&call.call_id, &content));
-                    // The read exchange is settled; keep it if a later step fails.
-                    evidence.transcript = transcript.clone();
-                }
-            }
+                fits,
+            );
+            settle_read(evidence, &mut transcript, &call.call_id, lookup)?;
         };
         let calls = proposal.tool_calls();
         let [call] = calls.as_slice() else {
@@ -733,8 +724,117 @@ fn check_window(show: &Value, window: u32) -> Result<(), RunError> {
     Ok(())
 }
 
+const SHA256_DESCRIPTION: &str = "Return the lowercase SHA-256 digest of UTF-8 text.";
+
+/// The `sha256_text` definition every run offers, as counted in the budget.
+pub fn sha256_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": sha256::NAME,
+            "description": SHA256_DESCRIPTION,
+            "parameters": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+                "additionalProperties": false
+            },
+        },
+    })
+}
+
+/// Records one lookup and, unless it was cancelled, pairs its result with the
+/// call in the transcript. A cancelled lookup is recorded but its late result
+/// never reaches the transcript.
+fn settle_read(
+    evidence: &mut Evidence,
+    transcript: &mut Vec<Value>,
+    call_id: &str,
+    lookup: archive_tool::Lookup,
+) -> Result<(), RunError> {
+    match lookup {
+        archive_tool::Lookup::Cancelled(record) => {
+            evidence.archive_reads.push(record);
+            Err(RunError::Cancelled)
+        }
+        archive_tool::Lookup::Result { content, record } => {
+            evidence.archive_reads.push(record);
+            transcript.push(context::tool_result(call_id, &content));
+            // The read exchange is settled; keep it if a later step fails.
+            evidence.transcript = transcript.clone();
+            Ok(())
+        }
+    }
+}
+
+/// The scope string names the run's call namespace inside its own
+/// `Execution`. Isolation between runs comes from each run creating a new
+/// `Execution`, not from this counter.
 fn next_run_scope() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+    use openbox_execution::Outcome;
+
+    fn record(outcome: Outcome) -> ArchiveRead {
+        ArchiveRead {
+            call_id: "r".into(),
+            requested_archive_id: None,
+            source_id: None,
+            outcome,
+            error: None,
+            source_sha256: None,
+            offset: None,
+            next_offset: None,
+        }
+    }
+
+    #[test]
+    fn a_cancelled_lookup_is_recorded_but_never_paired() {
+        let mut evidence = Evidence {
+            transcript: vec![json!({"role": "user", "content": "x"})],
+            ..Evidence::default()
+        };
+        let mut transcript = vec![
+            json!({"role": "user", "content": "x"}),
+            json!({"role": "assistant", "content": "", "tool_calls": []}),
+        ];
+        let result = settle_read(
+            &mut evidence,
+            &mut transcript,
+            "r",
+            archive_tool::Lookup::Cancelled(record(Outcome::Cancelled)),
+        );
+        assert!(matches!(result, Err(RunError::Cancelled)));
+        assert_eq!(evidence.archive_reads, [record(Outcome::Cancelled)]);
+        assert_eq!(
+            evidence.transcript,
+            [json!({"role": "user", "content": "x"})]
+        );
+        assert_eq!(transcript.len(), 2);
+    }
+
+    #[test]
+    fn a_settled_lookup_is_recorded_and_paired() {
+        let mut evidence = Evidence::default();
+        let mut transcript = Vec::new();
+        settle_read(
+            &mut evidence,
+            &mut transcript,
+            "r",
+            archive_tool::Lookup::Result {
+                content: "{}".into(),
+                record: record(Outcome::Completed),
+            },
+        )
+        .unwrap();
+        assert_eq!(evidence.archive_reads, [record(Outcome::Completed)]);
+        assert_eq!(transcript, [context::tool_result("r", "{}")]);
+        assert_eq!(evidence.transcript, transcript);
+    }
 }

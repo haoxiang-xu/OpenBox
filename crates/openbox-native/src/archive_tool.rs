@@ -110,6 +110,7 @@ pub(crate) fn lookup(
     current: Option<&Snapshot>,
     issued: &[String],
     cancel: &CancellationToken,
+    fits: impl Fn(&str) -> bool,
 ) -> Lookup {
     let mut record = ArchiveRead {
         call_id: call_id.into(),
@@ -174,13 +175,22 @@ pub(crate) fn lookup(
     )
     .and_then(|view| {
         let archive = view.archive().ok_or(ContextError::UnknownSource)?;
-        debug_assert_eq!(archive.id(), snapshot.archive_id);
+        if archive.id() != snapshot.archive_id {
+            // Last guard of the scope: the rebuilt archive must be the
+            // granted one. Trim is deterministic, so this should not happen.
+            return Err(ContextError::InvalidHistory);
+        }
         if arguments.limit > MAX_PAGE_CHARS {
             return Err(ContextError::InvalidPage);
         }
         let offset = usize::try_from(arguments.offset).map_err(|_| ContextError::InvalidPage)?;
         let page = archive.page(&arguments.source_id, offset, arguments.limit as usize)?;
         let mut content = serde_json::to_value(&page).map_err(|_| ContextError::InvalidPage)?;
+        // `message` repeats a whole-message page as an object; the text
+        // already carries it, so drop it to keep the result small.
+        if let Some(object) = content.as_object_mut() {
+            object.remove("message");
+        }
         content["call_id"] = json!(call_id);
         Ok((content, page.sha256.clone(), page.next_offset))
     });
@@ -193,6 +203,11 @@ pub(crate) fn lookup(
         return Lookup::Cancelled(record);
     }
     match page {
+        Ok((content, _, _)) if !fits(&content.to_string()) => {
+            let _ = execution.record_receipt(&permit, EffectReceipt::Failed);
+            record.outcome = settled(execution, id);
+            refuse(record, "page_too_large")
+        }
         Ok((content, sha, next)) => {
             let content = content.to_string();
             let _ = execution.record_receipt(
@@ -279,6 +294,7 @@ mod tests {
             s,
             issued,
             cancel,
+            |_| true,
         )
     }
 

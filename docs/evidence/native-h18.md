@@ -35,8 +35,22 @@
 | 读取复用历史调用 ID | `ModelOutput`，零查找，转写不变 |
 | 单元：授权替换后旧归档 `archive_expired`；同 ID 不同参数 `call_id_conflict`；10 种参数/来源/分页拒绝；取消后结果丢弃 | 通过 |
 
-`scripts/archive_mutation_check.py` 对 9 处校验做单点变异（区分过期与越权、取消后丢弃、封闭参数、来源错误码、
-授权替换、无快照拒绝、每 run 上限、调用 ID 重复、已结算读取保留），9/9 被测试抓住。
+`scripts/archive_mutation_check.py` 对 14 处校验做单点变异（区分过期与越权、取消后丢弃、封闭参数、来源错误码、
+授权替换、无快照拒绝、每 run 上限、调用 ID 重复与长度、已结算读取保留、读取 Tool 定义计入预算、取消记录、
+已发放归档记录、读取结果的预算检查），14/14 被测试抓住，并作为 CI 的 `archive-mutation` 任务运行。
+
+## 协调方验收（a0e4482）后的修正
+
+| 发现 | 修正 | 回归 |
+| --- | --- | --- |
+| M1 读取结果不做预算检查，合法读取让 run 以 `BudgetExceeded` 失败 | 成功页先试规划“下一次请求 + SHA-256 往返占位”，放不下改为配对拒绝 `page_too_large`；页里去掉重复的 `message` 对象（S5） | 8192 窗口 4 次、4096 窗口 4 次整页读取都完成任务，4096 时出现 `page_too_large`，每次请求估算都不超预算 |
+| M2 读取 Tool 定义计入预算无测试 | 抽出 `sha256_definition()`，测试按“视图 + 两个定义”独立算出首个请求的估算并比对 | 变异“不计读取 Tool 定义”被抓 |
+| M3 取消的查找记录无测试 | 抽出 `settle_read`，单元测试断言取消时恰好一条 `Cancelled` 记录且结果不入转写；集成测试不再是空集恒真 | 变异“取消不记录”被抓 |
+| M4 同 run 内过期归档无集成测试 | 6144 窗口下一次读取让视图换出新归档，再用旧 ID 调用 | 返回 `archive_expired` 后继续完成任务 |
+| S1 | 重建归档 ID 不一致改为硬检查，返回 `archive_unavailable` | — |
+| S2 | `archive_unavailable`、`page_too_large` 写入合同 | — |
+| S3 | 读取调用 ID 超过 256 字节的集成测试 | 变异被抓 |
+| S4 | 注释与合同写明 run 隔离来自独立 `Execution` | — |
 
 H17 既有用例（包括逐字节的线上请求断言）不改即通过：没有归档时请求只带 `sha256_text`，与改前相同。
 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、

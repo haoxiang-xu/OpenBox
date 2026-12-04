@@ -45,6 +45,20 @@ pub(crate) fn tool_result(call_id: &str, content: &str) -> Value {
     json!({"role": "tool", "tool_call_id": call_id, "content": content})
 }
 
+/// Placeholder for the SHA-256 exchange every run must still make after its
+/// archive reads: one call with a 256-byte argument and its 64-hex result.
+/// Used only to check that a read page leaves room for it.
+pub(crate) fn effect_reserve() -> [Value; 2] {
+    const ID: &str = "openbox-effect-reserve";
+    [
+        json!({"role": "assistant", "content": "", "tool_calls": [{
+            "id": ID, "type": "function",
+            "function": {"name": openbox_execution::sha256::NAME, "arguments": {"text": "x".repeat(256)}},
+        }]}),
+        tool_result(ID, &"0".repeat(64)),
+    ]
+}
+
 /// Estimated tokens for the tool definitions that ride along with a request but
 /// are not messages. Same heuristic as message text (Unchain P0 rule).
 pub(crate) fn tool_overhead(definitions: &[Value]) -> Result<u64, ContextError> {

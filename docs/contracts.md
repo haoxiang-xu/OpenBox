@@ -162,14 +162,14 @@ BC-047 / SEQ-043 / AC-104（H18，haoxiang-xu/PuPu#511；编号与 Host 线共�
 `Execution` 提交：模型只对当前快照的归档资源获 `Allow`，换视图即 `replace_policy`，旧归档失效。
 SEQ-043：规划（无归档时不提供读取 Tool，有归档时把其定义计入固定开销后重规划）→ 请求 → 读取调用 →
 重复 ID 检查 → 提交并认领 → 从拥有的快照确定性重建归档并分页 → 若已取消，按 Stopped 结算为 Cancelled
-并丢弃迟到结果，run 以 Cancelled 结束且转写不含该调用 → 否则成功页或拒绝码作为配对结果写入转写 →
+并丢弃迟到结果，run 以 Cancelled 结束且转写不含该调用 → 成功页先试规划“下一次请求 + 必需的 SHA-256 往返占位（256 字节参数、64 位摘要）”，放不下则改为 `page_too_large` 拒绝 → 成功页或拒绝码作为配对结果写入转写（页中不再附带重复的整条 `message` 对象）→
 再规划。每次 run 最多 4 次读取；之后仍须提出一个 `sha256_text` 调用（既有审批门不变）。
 拒绝码：`invalid_arguments`、`archive_out_of_scope`（本 run 从未发放，含其他 run 的归档）、
-`archive_expired`（本 run 发放过但已被替换）、`source_out_of_scope`、`invalid_page`、`call_id_conflict`。
+`archive_expired`（本 run 发放过但已被替换）、`source_out_of_scope`、`invalid_page`、`page_too_large`（该页会让后续请求超出窗口）、`call_id_conflict`、`archive_unavailable`（重建的归档与授权的不一致，trim 确定时不会发生）。run 之间的隔离来自每个 run 新建的 `Execution`，`run_scope` 字符串只是该 Execution 内的调用命名空间。
 AC-104（离线脚本模型）：脚本模型从实际请求的归档标记取 ID，调用真实 Tool 取回被裁掉的首条消息，
 从配对结果中读出暗号并哈希，最终答案等于该暗号的 SHA-256；错 source、越界分页、他人归档三次拒绝后
 可纠正并完成；超过 4 次读取失败且已结算的读取仍配对保留；无归档时不提供且调用即失败、零审批；
-上一 run 的归档在下一 run 被拒；读取提案后取消不写入调用或迟到结果。`scripts/archive_mutation_check.py` 的 9 个单点变异全部被测试抓住；证据见 `docs/evidence/native-h18.md`。不声称持久归档、Summary、Memory
+上一 run 的归档在下一 run 被拒；读取提案后取消不写入调用或迟到结果。验收后补：合法读取不再因预算让 run 失败（8192 窗口 4 次、4096 窗口 4 次整页读取都完成任务，4096 时出现 `page_too_large` 后改小页继续）；请求估算等于“视图 + 两个 Tool 定义”；同一 run 内被替换的归档报 `archive_expired`；取消的查找恰好留一条记录（`settle_read` 单元测试）。`scripts/archive_mutation_check.py` 的 14 个单点变异全部被测试抓住，CI 中单独运行；证据见 `docs/evidence/native-h18.md`。不声称持久归档、Summary、Memory
 或真实模型保真度。
 
 AC-010（NOT_RUN）：至少三轮压缩夹新证据、用户改口、失败工具及重启；验证工具配对、native metadata、
