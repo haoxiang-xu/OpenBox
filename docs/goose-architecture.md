@@ -284,7 +284,8 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    that is **after-the-fact detection with blind spots** on macOS: it misses short-lived children and
    children that leave the process group with `setsid`, and any child it does catch already holds
    the provider key. The key never appears in arguments, results, recipes, logs or the Goose home.
-   The provider credential path is delivered by #523 (v0.2.1); offline steps A and B in §13 use a
+   The provider credential path has no ticket today; this document proposes adding it to #523
+   (v0.2.1), which needs Codex's agreement (§12). Offline steps A and B in §13 use a
    loopback fixture provider and do not need it, step C and every real Goose run do. Tool
    credentials (`mcp.*` and similar, §7.6) are a separate, later delivery.
 3. **Plugins and hooks (SRC).** Hooks are loaded **once per Goose process**, from the process's
@@ -321,7 +322,10 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    `developer_absent` and `extensions_equal_gateway` (`_goose/unstable/session/extensions/list`),
    `tools_all_gateway` (`_goose/unstable/tools/list`), `config_matches_generated`
    (`_goose/unstable/config/read-all`), `mode_is_approve` (ACP session mode state),
-   `provider_allowlisted`, `no_system_config`, `no_plugins` (item 3), `no_skills` (item 1),
+   `provider_allowlisted`, `no_custom_providers` (the Goose home's `custom_providers` directory is
+   empty, [declarative_providers.rs#L22-L23](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/declarative_providers.rs#L22-L23),
+   so no declarative provider with a command-based auth can shadow an allowlisted name),
+   `no_system_config`, `no_plugins` (item 3), `no_skills` (item 1),
    `no_slash_commands` (config key `slash_commands` absent, §9.1), `permission_store_empty`. The
    extension and tool checks are repeated before **every** prompt, not only the first. The
    last matters because in `approve` mode a tool with a stored user permission `AlwaysAllow` is allowed
@@ -345,10 +349,16 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    The gateway URL and its bearer token travel in the recipe or in `enabledExtensions` and are
    persisted in Goose's session store under the Goose home; the token is per binding generation and
    is revoked by the Host when that generation ends, so a stored copy grants nothing afterwards.
-6. **User text starting with `/` or `!` (SRC + NOT_RUN).** Goose treats a prompt starting with `/` as
-   a command and one starting with `!` as a direct `shell` call (§9.1). The Host refuses such a prompt
-   on the Goose route with `goose_command_prefix` and tells the user; the v0.2.1 allowlist of
-   permitted commands is empty (a later release may allow named ones such as `/compact`).
+6. **User text starting with `/` or `!` (SRC + NOT_RUN).** `/`: Goose trims the text, strips the
+   `/`, lowercases the first word and runs a command only if one answers to that name; otherwise the
+   text goes to the model unchanged ([oi-kit slash_command.rs#L68-L83](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-agent/src/slash_command.rs#L68-L83)).
+   The Host therefore refuses (`goose_command_prefix`) only when that first word matches a command
+   or alias Goose advertises in its ACP available-commands update for the session; any other text,
+   such as "/usr/bin/python is missing", passes through. The v0.2.1 allowlist of permitted commands
+   is empty. `!`: the bang check fires on any `!` followed by text, even after leading whitespace
+   ([bang_command.rs#L14-L21](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-agent/src/bang_command.rs#L14-L21)), so the Host
+   refuses every such message. The cost is that an ordinary message starting with "!" (for example
+   "!important: …") is refused on the Goose route and the user has to rephrase it.
 7. **Permission answers (SRC; option mapping UPS).** With mode `approve`
    ([GooseMode](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-provider-types/src/goose_mode.rs#L22-L34),
    read from config for new ACP sessions, [new_session.rs#L54](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/acp/server/new_session.rs#L54)),
@@ -582,7 +592,7 @@ other tickets. "Retain" keeps scope; "rewrite" names the scope change.
 | #512 baseline | 0.2.1 | retain | Must confirm §1 pins and §8 inventory against the packaged consumer |
 | #519 tool environments | 0.2.1 | rewrite | Adopt §7.1 environment record and §7.3 worker protocol as the starting contract |
 | #522 Goose chat + basic Builder | 0.2.1 | retain, gated | First slice in §13; Builder subset in ADR-0007 §4 |
-| #523 providers via Goose | 0.2.1 | retain | Provider config is part of the binding; provider built-in tools declared (§9) |
+| #523 providers via Goose | 0.2.1 | **rewrite (proposed, needs Codex's agreement)** | Add the provider credential path: OpenBox credential service resolves the binding's SecretRef and passes it into the Goose process environment (§6.2). Provider config is part of the binding; provider built-in tools declared (§9) |
 | #525 MCP gateway | 0.2.1 | rewrite | Gateway is the only harness door; add the Goose correlation rule (§6.8) and the §9 inventory as its non-MCP companion |
 | #526 invocation facts | 0.2.1 | retain | Store shape from §5; no Goose message copies |
 | #527 recovery | 0.2.1 | retain | Goose `session/load` + invocation query; never re-dispatch Unknown |
