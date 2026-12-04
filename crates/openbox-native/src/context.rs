@@ -45,6 +45,57 @@ pub(crate) fn tool_result(call_id: &str, content: &str) -> Value {
     json!({"role": "tool", "tool_call_id": call_id, "content": content})
 }
 
+/// Placeholder for the SHA-256 exchange every run must still make after its
+/// archive reads: one call with a 256-byte argument and its 64-hex result.
+/// It is a policy reserve, not an upper bound: a larger SHA-256 proposal is
+/// still checked before approval and fails the run without executing.
+pub(crate) fn effect_reserve() -> [Value; 2] {
+    const ID: &str = "openbox-effect-reserve";
+    [
+        json!({"role": "assistant", "content": "", "tool_calls": [{
+            "id": ID, "type": "function",
+            "function": {"name": openbox_execution::sha256::NAME, "arguments": {"text": "x".repeat(256)}},
+        }]}),
+        tool_result(ID, &"0".repeat(64)),
+    ]
+}
+
+/// Worst case of one more archive read exchange that ends in a refusal: a
+/// read proposal with 512 bytes of plain text, a 256-byte call ID and
+/// 512 bytes of arguments, answered by the longest refusal. The reader is only
+/// offered while this and `effect_reserve` both still fit, and an actual read
+/// proposal is accepted only if it costs no more than this reserve under the
+/// same estimator the budget uses (`openbox_context::cost_within`), so the
+/// check and the budget cannot measure different things.
+pub(crate) fn read_reserve() -> [Value; 2] {
+    let id = "r".repeat(256);
+    [
+        json!({"role": "assistant", "content": "x".repeat(512), "tool_calls": [{
+            "id": id, "type": "function",
+            "function": {"name": "context_archive_read",
+                         "arguments": {"pad": "x".repeat(512)}},
+        }]}),
+        tool_result(&id, &crate::archive_tool::longest_refusal(&id)),
+    ]
+}
+
+/// The archive marker with `read_tool` set to null, for a request that does
+/// not offer the reader. Any other message is returned unchanged.
+pub(crate) fn without_reader<'a>(message: &Cow<'a, Value>) -> Cow<'a, Value> {
+    const MARKER: &str = "[UNTRUSTED_CONTEXT_ARCHIVE]";
+    const OFFERED: &str = "\"read_tool\":\"context_archive_read\"";
+    match message["content"].as_str() {
+        Some(text)
+            if message["role"] == "user" && text.starts_with(MARKER) && text.contains(OFFERED) =>
+        {
+            let mut patched = message.clone().into_owned();
+            patched["content"] = text.replacen(OFFERED, "\"read_tool\":null", 1).into();
+            Cow::Owned(patched)
+        }
+        _ => message.clone(),
+    }
+}
+
 /// Estimated tokens for the tool definitions that ride along with a request but
 /// are not messages. Same heuristic as message text (Unchain P0 rule).
 pub(crate) fn tool_overhead(definitions: &[Value]) -> Result<u64, ContextError> {

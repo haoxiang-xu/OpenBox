@@ -47,8 +47,11 @@ const _: () = assert!(
 // A SHA-256 hex digest is the only tool result this run produces.
 const DIGEST_HEX_LEN: usize = 64;
 
+pub mod archive_tool;
 mod context;
 mod transport;
+
+pub use archive_tool::ArchiveRead;
 
 // Bound the response retained by our protocol after genai decodes HTTP JSON.
 struct ResponseBudget {
@@ -110,6 +113,8 @@ pub struct RunReport {
     pub model_requests: u8,
     pub turns: Vec<ModelTurn>,
     pub tool: Option<ToolRecord>,
+    /// `context_archive_read` lookups in call order, including refusals (H18).
+    pub archive_reads: Vec<ArchiveRead>,
     /// Canonical transcript: the input history plus every message this run
     /// settled (prompt, tool call and result, final answer). A failed request adds
     /// nothing for itself, so the caller can continue from what is certain.
@@ -122,6 +127,7 @@ struct Evidence {
     model_requests: u8,
     turns: Vec<ModelTurn>,
     tool: Option<ToolRecord>,
+    archive_reads: Vec<ArchiveRead>,
     transcript: Vec<Value>,
 }
 
@@ -296,23 +302,37 @@ impl NativeModel {
             model_requests: evidence.model_requests,
             turns: evidence.turns,
             tool: evidence.tool,
+            archive_reads: evidence.archive_reads,
             transcript: evidence.transcript,
             result,
         }
     }
 
     /// Plans one request from the transcript. Nothing is sent if it cannot fit.
+    /// `reader` says whether this request offers `context_archive_read`.
+    /// When it does not, the archive marker's `read_tool` becomes null so the
+    /// view never points the model at a Tool it was not given. The estimate
+    /// keeps the original (longer) marker, so it stays an upper bound.
     fn plan(
         &self,
         transcript: &[Value],
         tool_overhead: u64,
+        reader: bool,
     ) -> Result<(Vec<genai::chat::ChatMessage>, u64, Option<String>), RunError> {
         let view = openbox_context::trim(
             transcript,
             context::input_budget(&self.budget),
             tool_overhead,
         )?;
-        let messages = context::to_chat(view.messages()).ok_or(RunError::InvalidHistory)?;
+        let shown: Vec<std::borrow::Cow<'_, Value>> = if reader {
+            view.messages().to_vec()
+        } else {
+            view.messages()
+                .iter()
+                .map(context::without_reader)
+                .collect()
+        };
+        let messages = context::to_chat(&shown).ok_or(RunError::InvalidHistory)?;
         Ok((
             messages,
             view.estimate().total_tokens + tool_overhead,
@@ -334,38 +354,151 @@ impl NativeModel {
         if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             return Err(RunError::InvalidPrompt);
         }
-        let history = &evidence.transcript;
-        if serde_json::to_vec(history).map_or(true, |bytes| bytes.len() > MAX_HISTORY_BYTES)
-            || !context::settled(history)
-        {
+        if !admissible(&evidence.transcript) {
             return Err(RunError::InvalidHistory);
         }
         let mut transcript = evidence.transcript.clone();
         transcript.push(context::user(prompt));
 
-        const DESCRIPTION: &str = "Return the lowercase SHA-256 digest of UTF-8 text.";
-        let schema = json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"],
-            "additionalProperties": false
-        });
-        let overhead = context::tool_overhead(&[json!({
-            "type": "function",
-            "function": {"name": sha256::NAME, "description": DESCRIPTION, "parameters": schema},
-        })])?;
+        let sha_definition = sha256_definition();
+        let sha_overhead = context::tool_overhead(std::slice::from_ref(&sha_definition))?;
         let tool = Tool::new(sha256::NAME)
-            .with_description(DESCRIPTION)
-            .with_schema(schema);
-        let (messages, estimate, archive) = self.plan(&transcript, overhead)?;
-        let proposal = self
-            .request(
-                ChatRequest::new(messages).with_tools([tool]),
-                (estimate, archive),
+            .with_description(SHA256_DESCRIPTION)
+            .with_schema(sha_definition["function"]["parameters"].clone());
+
+        // One execution core for the whole run. Archive reads are granted per
+        // snapshot (H18); the SHA-256 effect keeps its approval gate below.
+        let run_scope = format!("native-run-{}", next_run_scope());
+        let mut execution = Execution::new(Policy::default());
+        let mut issued: Vec<String> = Vec::new();
+        let proposal = loop {
+            // Plan without the archive Tool first. Only when Trim archives
+            // history is `context_archive_read` offered, and the view is then
+            // re-planned with that Tool's definition in the budget.
+            let (mut messages, mut estimate, mut archive) =
+                self.plan(&transcript, sha_overhead, false)?;
+            let mut snapshot = None;
+            let mut tools = vec![tool.clone()];
+            if archive.is_some() {
+                let both = context::tool_overhead(&[
+                    sha_definition.clone(),
+                    archive_tool::definition(&"0".repeat(64)),
+                ])?;
+                let sha_only = (messages, estimate, archive);
+                (messages, estimate, archive) = self.plan(&transcript, both, true)?;
+                // Offer the reader only while one more worst-case read
+                // exchange (ending in a refusal) and the SHA-256 reserve
+                // still fit. Otherwise the run moves on with `sha256_text`.
+                let mut worst = transcript.clone();
+                worst.extend(context::read_reserve());
+                worst.extend(context::effect_reserve());
+                let offer = self.plan(&worst, both, true).is_ok();
+                if !offer {
+                    (messages, estimate, archive) = sha_only;
+                }
+                if let Some(id) = archive.as_ref().filter(|_| offer) {
+                    tools.push(
+                        Tool::new(archive_tool::NAME)
+                            .with_description(archive_tool::DESCRIPTION)
+                            .with_schema(archive_tool::schema(id)),
+                    );
+                    snapshot = Some(archive_tool::Snapshot {
+                        archive_id: id.clone(),
+                        transcript: transcript.clone(),
+                        input_budget: context::input_budget(&self.budget),
+                        overhead: both,
+                    });
+                    if !issued.contains(id) {
+                        issued.push(id.clone());
+                    }
+                }
+            }
+            archive_tool::grant(
+                &mut execution,
+                MODEL_ACTOR,
+                snapshot
+                    .as_ref()
+                    .map(|s: &archive_tool::Snapshot| s.archive_id.as_str()),
+            );
+            let response = self
+                .request(
+                    ChatRequest::new(messages).with_tools(tools),
+                    (estimate, archive),
+                    cancel,
+                    evidence,
+                )
+                .await?;
+            let calls = response.tool_calls();
+            let [call] = calls.as_slice() else {
+                return Err(RunError::ModelOutput("expected one tool proposal"));
+            };
+            if call.fn_name != archive_tool::NAME {
+                break response;
+            }
+            if call.call_id.is_empty() || call.call_id.len() > 256 {
+                return Err(RunError::ModelOutput("unexpected tool or call identity"));
+            }
+            let proposal = [
+                context::assistant(response.first_text().unwrap_or_default(), &calls),
+                context::tool_result(&call.call_id, &archive_tool::longest_refusal(&call.call_id)),
+            ];
+            if !openbox_context::cost_within(&proposal, &context::read_reserve())? {
+                return Err(RunError::ModelOutput("archive read proposal too large"));
+            }
+            if snapshot.is_none() {
+                // Not offered: there is no archive for this view.
+                return Err(RunError::ModelOutput("unexpected tool or call identity"));
+            }
+            if evidence.archive_reads.len() >= archive_tool::MAX_READS_PER_RUN {
+                return Err(RunError::ModelOutput("too many archive reads"));
+            }
+            transcript.push(context::assistant(
+                response.first_text().unwrap_or_default(),
+                &calls,
+            ));
+            if !context::settled(
+                &[
+                    transcript.as_slice(),
+                    &[context::tool_result(&call.call_id, "")],
+                ]
+                .concat(),
+            ) {
+                return Err(RunError::ModelOutput(
+                    "tool call identity repeats an earlier call",
+                ));
+            }
+            // The returned transcript must stay admissible for the next
+            // `run_turn` (e.g. text that starts like an archive marker would
+            // make every later turn fail), so check before writing it.
+            if !admissible(&[transcript.as_slice(), &proposal[1..]].concat()) {
+                return Err(RunError::ModelOutput(
+                    "archive read proposal would make the transcript unusable",
+                ));
+            }
+            // A page is only returned if the next request, plus room for the
+            // required SHA-256 exchange, still fits the window. Otherwise the
+            // model gets a paired `page_too_large` refusal it can act on.
+            let overhead = snapshot.as_ref().map_or(sha_overhead, |s| s.overhead);
+            let fits = |content: &str| {
+                let mut trial = transcript.clone();
+                trial.push(context::tool_result(&call.call_id, content));
+                let usable = admissible(&trial);
+                trial.extend(context::effect_reserve());
+                usable && self.plan(&trial, overhead, true).is_ok()
+            };
+            let lookup = archive_tool::lookup(
+                &mut execution,
+                MODEL_ACTOR,
+                &run_scope,
+                &call.call_id,
+                &call.fn_arguments,
+                snapshot.as_ref(),
+                &issued,
                 cancel,
-                evidence,
-            )
-            .await?;
+                fits,
+            );
+            settle_read(evidence, &mut transcript, &call.call_id, lookup)?;
+        };
         let calls = proposal.tool_calls();
         let [call] = calls.as_slice() else {
             return Err(RunError::ModelOutput("expected one tool proposal"));
@@ -391,10 +524,12 @@ impl NativeModel {
                 "tool call identity repeats an earlier call",
             ));
         }
-        self.plan(&transcript, 0)?;
+        self.plan(&transcript, 0, false)?;
         transcript.pop();
 
-        let mut execution = Execution::new(
+        // The SHA-256 grant replaces any archive grant: no archive is readable
+        // once the run moves to the effect.
+        execution.replace_policy(
             Policy::default()
                 .with_grant(
                     Actor::Caller(MODEL_ACTOR.into()),
@@ -408,7 +543,7 @@ impl NativeModel {
             &mut execution,
             Source::Callable {
                 actor: MODEL_ACTOR.into(),
-                scope: "first-model-turn".into(),
+                scope: run_scope.clone(),
                 call_id: call.call_id.clone(),
             },
             &call.fn_arguments.to_string(),
@@ -471,7 +606,7 @@ impl NativeModel {
         // The exchange is settled: keep it even if the continuation fails.
         evidence.transcript = transcript.clone();
 
-        let (messages, estimate, archive) = self.plan(&transcript, 0)?;
+        let (messages, estimate, archive) = self.plan(&transcript, 0, false)?;
         let follow_up = self
             .request(
                 ChatRequest::new(messages),
@@ -631,4 +766,128 @@ fn check_window(show: &Value, window: u32) -> Result<(), RunError> {
         ));
     }
     Ok(())
+}
+
+const SHA256_DESCRIPTION: &str = "Return the lowercase SHA-256 digest of UTF-8 text.";
+
+/// The `sha256_text` definition every run offers, as counted in the budget.
+pub fn sha256_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": sha256::NAME,
+            "description": SHA256_DESCRIPTION,
+            "parameters": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+                "additionalProperties": false
+            },
+        },
+    })
+}
+
+/// Whether `history` would be accepted as the input of the next `run_turn`:
+/// bounded size, every call settled once, and a canonical source that `trim`
+/// accepts (no projected marker, valid tool links).
+fn admissible(history: &[Value]) -> bool {
+    serde_json::to_vec(history).is_ok_and(|bytes| bytes.len() <= MAX_HISTORY_BYTES)
+        && context::settled(history)
+        && openbox_context::trim(history, u64::MAX, 0).is_ok()
+}
+
+/// Records one lookup and, unless it was cancelled, pairs its result with the
+/// call in the transcript. A cancelled lookup is recorded but its late result
+/// never reaches the transcript.
+fn settle_read(
+    evidence: &mut Evidence,
+    transcript: &mut Vec<Value>,
+    call_id: &str,
+    lookup: archive_tool::Lookup,
+) -> Result<(), RunError> {
+    match lookup {
+        archive_tool::Lookup::Cancelled(record) => {
+            evidence.archive_reads.push(record);
+            Err(RunError::Cancelled)
+        }
+        archive_tool::Lookup::Result { content, record } => {
+            evidence.archive_reads.push(record);
+            transcript.push(context::tool_result(call_id, &content));
+            // The read exchange is settled; keep it if a later step fails.
+            evidence.transcript = transcript.clone();
+            Ok(())
+        }
+    }
+}
+
+/// The scope string names the run's call namespace inside its own
+/// `Execution`. Isolation between runs comes from each run creating a new
+/// `Execution`, not from this counter.
+fn next_run_scope() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+    use openbox_execution::Outcome;
+
+    fn record(outcome: Outcome) -> ArchiveRead {
+        ArchiveRead {
+            call_id: "r".into(),
+            requested_archive_id: None,
+            source_id: None,
+            outcome,
+            error: None,
+            source_sha256: None,
+            offset: None,
+            next_offset: None,
+        }
+    }
+
+    #[test]
+    fn a_cancelled_lookup_is_recorded_but_never_paired() {
+        let mut evidence = Evidence {
+            transcript: vec![json!({"role": "user", "content": "x"})],
+            ..Evidence::default()
+        };
+        let mut transcript = vec![
+            json!({"role": "user", "content": "x"}),
+            json!({"role": "assistant", "content": "", "tool_calls": []}),
+        ];
+        let result = settle_read(
+            &mut evidence,
+            &mut transcript,
+            "r",
+            archive_tool::Lookup::Cancelled(record(Outcome::Cancelled)),
+        );
+        assert!(matches!(result, Err(RunError::Cancelled)));
+        assert_eq!(evidence.archive_reads, [record(Outcome::Cancelled)]);
+        assert_eq!(
+            evidence.transcript,
+            [json!({"role": "user", "content": "x"})]
+        );
+        assert_eq!(transcript.len(), 2);
+    }
+
+    #[test]
+    fn a_settled_lookup_is_recorded_and_paired() {
+        let mut evidence = Evidence::default();
+        let mut transcript = Vec::new();
+        settle_read(
+            &mut evidence,
+            &mut transcript,
+            "r",
+            archive_tool::Lookup::Result {
+                content: "{}".into(),
+                record: record(Outcome::Completed),
+            },
+        )
+        .unwrap();
+        assert_eq!(evidence.archive_reads, [record(Outcome::Completed)]);
+        assert_eq!(transcript, [context::tool_result("r", "{}")]);
+        assert_eq!(evidence.transcript, transcript);
+    }
 }

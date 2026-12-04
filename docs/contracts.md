@@ -156,6 +156,22 @@ genai 0.7.6 的 Ollama adapter 不发送 `num_ctx`，`extra_body` 亦被忽略�
 另验跨轮并行调用、未结算调用、无合法切点、错误引用、派生输入和 Unicode 分页。
 见 [M3 验收](evidence/native-m3.md)。
 
+BC-047 / SEQ-043 / AC-104（H18，haoxiang-xu/PuPu#511；编号与 Host 线共用账本，H08-B0 占用 BC-046 / SEQ-042 / AC-066）：
+`context_archive_read` 作为只读 Tool 进入原生模型/工具循环。只有 Trim 为当前请求产生归档时才提供，
+参数封闭（`archive_id` 仅枚举当前归档、`source_id`、`offset`、`limit` 1–4096 字符）。每次查找经共用
+`Execution` 提交：模型只对当前快照的归档资源获 `Allow`，换视图即 `replace_policy`，旧归档失效。
+SEQ-043：规划（无归档时不提供读取 Tool，有归档时把其定义计入固定开销后重规划；只有“当前转写 + 一次最坏情况的读取往返 + SHA-256 占位”仍放得下时才提供读取 Tool，否则本次只提供 `sha256_text`，且视图里归档标记的 `read_tool` 改为 null；最坏往返是 512 字节纯文本、256 字节调用 ID、512 字节参数的读取提案加最长的拒绝结果）→ 实际读取提案（连同它可能得到的最长拒绝）用预算所用的同一估算器与最坏往返逐项比较（`openbox_context::cost_within`：消息数、字符数、序列化字节数、媒体），超出即以 `ModelOutput` 失败、不进转写；写入前再检查“当前转写 + 该提案 + 最长拒绝”（以及成功页）仍能被下一次 `run_turn` 接纳（大小、调用配对、`trim` 接受的规范来源，例如正文不能以归档标记开头），否则以 `ModelOutput` 拒绝，因此上限与预算不会按不同口径计量，引号、控制字符或多字节文字转义后的膨胀都计入→ 请求 → 读取调用 →
+重复 ID 检查 → 提交并认领 → 从拥有的快照确定性重建归档并分页 → 若已取消，按 Stopped 结算为 Cancelled
+并丢弃迟到结果，run 以 Cancelled 结束且转写不含该调用 → 成功页先试规划“下一次请求 + 必需的 SHA-256 往返占位（256 字节参数、64 位摘要）”，放不下则改为 `page_too_large` 拒绝（拒绝本身已由下一条预留覆盖）→ 成功页或拒绝码作为配对结果写入转写（页中 `message` 恒为 null，保留 v1 键但不重复整条消息）→
+再规划。每次 run 最多 4 次读取；之后仍须提出一个 `sha256_text` 调用（既有审批门不变）。
+拒绝码：`invalid_arguments`、`archive_out_of_scope`（本 run 从未发放，含其他 run 的归档）、
+`archive_expired`（本 run 发放过但已被替换）、`source_out_of_scope`、`invalid_page`、`page_too_large`（该页会让后续请求超出窗口）、`call_id_conflict`、`archive_unavailable`（重建的归档与授权的不一致，trim 确定时不会发生）。SHA-256 占位是一条策略余量而非上界：更大的 SHA-256 提案仍在审批前试规划，放不下即以 `Context` 失败，不会执行。run 之间的隔离来自每个 run 新建的 `Execution`，`run_scope` 字符串只是该 Execution 内的调用命名空间。
+AC-104（离线脚本模型）：脚本模型从实际请求的归档标记取 ID，调用真实 Tool 取回被裁掉的首条消息，
+从配对结果中读出暗号并哈希，最终答案等于该暗号的 SHA-256；错 source、越界分页、他人归档三次拒绝后
+可纠正并完成；超过 4 次读取失败且已结算的读取仍配对保留；无归档时不提供且调用即失败、零审批；
+上一 run 的归档在下一 run 被拒；读取提案后取消不写入调用或迟到结果。验收后补：合法读取不再因预算让 run 失败（8192 窗口 4 次、4096 窗口 4 次整页读取都完成任务，4096 时出现 `page_too_large` 后改小页继续）；请求估算等于“视图 + 两个 Tool 定义”；同一 run 内被替换的归档报 `archive_expired`；取消的查找恰好留一条记录（`settle_read` 单元测试）。第二轮后补：读取 Tool 只在最坏情况读取往返仍放得下时提供，验收给出的 4 组输入（3629/3666 ASCII、3111/4406 汉字，减半重试）都完成任务；3 种内容 × 3000–9993（步长 37）× 1 或 4 次读取的扫描全部完成（`m1b_no_read_sequence_exceeds_the_window`，CI 中以 `--ignored` 运行）。第三轮后补：读取提案按估算器口径比较（M1c），2 种归档内容 × 4 种填满上限的提案字符（`a`、`"`、U+0001、汉字）× 190 个窗口的扫描无一以预算错误结束（`m1c_escaped_read_proposals_never_exceed_the_window`）。第四轮后补：会让转写无法接续的读取提案（正文以归档标记开头）被拒绝且转写不变，下一轮照常接续。`scripts/archive_mutation_check.py` 的 19 个单点变异全部被测试抓住，CI 中单独运行；证据见 `docs/evidence/native-h18.md`。不声称持久归档、Summary、Memory
+或真实模型保真度。
+
 AC-010（NOT_RUN）：至少三轮压缩夹新证据、用户改口、失败工具及重启；验证工具配对、native metadata、
 未完成事项、原文回取、实际任务产物和模型请求/费用。单独核取消后迟到摘要、双 writer、模型/config 变更。
 

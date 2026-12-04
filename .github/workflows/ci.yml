@@ -17,3 +17,12 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p openbox-lab -- --active --headless --deny
+  archive-mutation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Every listed H18 check is caught by the tests
+        run: python3 crates/openbox-native/scripts/archive_mutation_check.py
+      - name: No archive read sequence or proposal exceeds the window (sweeps)
+        run: cargo test --locked -p openbox-native --test archive_tool -- --ignored

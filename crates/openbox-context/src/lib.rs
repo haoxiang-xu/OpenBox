@@ -9,7 +9,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 pub use budget::{
-    ContextBudget, ContextTokenEstimate, estimate_context_tokens, resolve_context_budget,
+    ContextBudget, ContextTokenEstimate, cost_within, estimate_context_tokens,
+    resolve_context_budget,
 };
 
 use budget::Cost;
