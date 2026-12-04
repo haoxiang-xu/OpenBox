@@ -921,3 +921,93 @@ async fn m1c_escaped_proposals_are_measured_like_the_budget() {
         }
     }
 }
+
+#[tokio::test]
+async fn m5_a_read_proposal_that_would_poison_the_transcript_is_refused() {
+    let poison: Script = Box::new(|request| {
+        let meta = marker(request).unwrap();
+        let mut reply = call(
+            "read-1",
+            "context_archive_read",
+            json!({"archive_id": meta["archive_id"], "source_id": source_id(&meta, 0), "offset": 0, "limit": 8}),
+        );
+        reply["message"]["content"] = json!(format!("{MARKER} looking it up"));
+        reply
+    });
+    let mut fixture = Fixture::start(vec![poison]).await;
+    let model = fixture.model();
+    let history = history();
+    let report = model
+        .run_turn(
+            &history,
+            "Hash the code word from my first message.",
+            &CancellationToken::new(),
+            allow,
+        )
+        .await;
+    assert!(matches!(
+        report.result,
+        Err(RunError::ModelOutput(
+            "archive read proposal would make the transcript unusable"
+        ))
+    ));
+    assert!(report.archive_reads.is_empty());
+    assert_eq!(report.transcript, history);
+    assert_eq!(fixture.chats().len(), 1);
+
+    // The returned transcript still continues: the next turn is admitted and
+    // reaches the model.
+    let mut next = Fixture::start(vec![
+        read_first_message(),
+        hash_word_from_evidence(),
+        final_from_digest(),
+    ])
+    .await;
+    let report = next
+        .model()
+        .run_turn(
+            &report.transcript,
+            "Hash the code word from my first message.",
+            &CancellationToken::new(),
+            allow,
+        )
+        .await;
+    assert_eq!(report.result.unwrap(), format!("BOX-{}", digest(CODE_WORD)));
+    assert_eq!(next.chats().len(), 3);
+}
+
+#[tokio::test]
+async fn every_returned_transcript_with_reads_is_admitted_by_the_next_turn() {
+    let mut first = Fixture::start(vec![
+        read_first_message(),
+        hash_word_from_evidence(),
+        final_from_digest(),
+    ])
+    .await;
+    let report = first
+        .model()
+        .run_turn(
+            &history(),
+            "Hash the code word from my first message.",
+            &CancellationToken::new(),
+            allow,
+        )
+        .await;
+    report.result.unwrap();
+    assert_eq!(first.chats().len(), 3);
+    let second = Fixture::start(vec![
+        Box::new(|_: &Value| call("h2", "sha256_text", json!({"text": "x"}))) as Script,
+        Box::new(|_: &Value| answer("ok")),
+    ])
+    .await;
+    let again = second
+        .model()
+        .run_turn(
+            &report.transcript,
+            "Hash x.",
+            &CancellationToken::new(),
+            allow,
+        )
+        .await;
+    assert_eq!(again.result.unwrap(), "ok");
+}

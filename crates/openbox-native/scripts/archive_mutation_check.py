@@ -55,6 +55,9 @@ MUTATIONS = [
     ("context.rs", "marker still names a withdrawn reader",
      "if message[\"role\"] == \"user\" && text.starts_with(MARKER)",
      "if false && message[\"role\"] == \"user\" && text.starts_with(MARKER)"),
+    ("lib.rs", "read proposal not checked for next-turn admissibility (review M5)",
+     "if !admissible(&[transcript.as_slice(), &proposal[1..]].concat()) {",
+     "if false && !admissible(&[transcript.as_slice(), &proposal[1..]].concat()) {"),
 ]
 
 

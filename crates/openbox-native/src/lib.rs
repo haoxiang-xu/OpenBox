@@ -354,10 +354,7 @@ impl NativeModel {
         if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             return Err(RunError::InvalidPrompt);
         }
-        let history = &evidence.transcript;
-        if serde_json::to_vec(history).map_or(true, |bytes| bytes.len() > MAX_HISTORY_BYTES)
-            || !context::settled(history)
-        {
+        if !admissible(&evidence.transcript) {
             return Err(RunError::InvalidHistory);
         }
         let mut transcript = evidence.transcript.clone();
@@ -470,6 +467,14 @@ impl NativeModel {
                     "tool call identity repeats an earlier call",
                 ));
             }
+            // The returned transcript must stay admissible for the next
+            // `run_turn` (e.g. text that starts like an archive marker would
+            // make every later turn fail), so check before writing it.
+            if !admissible(&[transcript.as_slice(), &proposal[1..]].concat()) {
+                return Err(RunError::ModelOutput(
+                    "archive read proposal would make the transcript unusable",
+                ));
+            }
             // A page is only returned if the next request, plus room for the
             // required SHA-256 exchange, still fits the window. Otherwise the
             // model gets a paired `page_too_large` refusal it can act on.
@@ -477,8 +482,9 @@ impl NativeModel {
             let fits = |content: &str| {
                 let mut trial = transcript.clone();
                 trial.push(context::tool_result(&call.call_id, content));
+                let usable = admissible(&trial);
                 trial.extend(context::effect_reserve());
-                self.plan(&trial, overhead, true).is_ok()
+                usable && self.plan(&trial, overhead, true).is_ok()
             };
             let lookup = archive_tool::lookup(
                 &mut execution,
@@ -779,6 +785,15 @@ pub fn sha256_definition() -> Value {
             },
         },
     })
+}
+
+/// Whether `history` would be accepted as the input of the next `run_turn`:
+/// bounded size, every call settled once, and a canonical source that `trim`
+/// accepts (no projected marker, valid tool links).
+fn admissible(history: &[Value]) -> bool {
+    serde_json::to_vec(history).is_ok_and(|bytes| bytes.len() <= MAX_HISTORY_BYTES)
+        && context::settled(history)
+        && openbox_context::trim(history, u64::MAX, 0).is_ok()
 }
 
 /// Records one lookup and, unless it was cancelled, pairs its result with the
