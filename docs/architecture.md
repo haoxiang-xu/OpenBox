@@ -1,5 +1,7 @@
 # OpenBox 原生 Harness：两种能力模式，一个执行与结算核心
 
+> **2026-12-03 update (haoxiang-xu/PuPu#549):** this page describes the native Rust harness, which is no longer being extended. The current architecture is [goose-architecture.md](goose-architecture.md). The shared invocation core idea carries over as the OpenBox invocation core described there.
+
 **范围更新（2026-10-30）：** 本页与现有 SVG 描述原生 Rust harness 内部，不是整个多 harness Box 平台。
 外层 [平台架构与总图](platform-architecture.md)定义 PuPu/OpenTUI、Box Host、环境与外部 harness adapter；
 外部 harness 保留自己的 loop，不必实现下面的 AgentRuntime/Observer。新 TUI 已选 [OpenTUI 独立前端](tui-integration.md)。
