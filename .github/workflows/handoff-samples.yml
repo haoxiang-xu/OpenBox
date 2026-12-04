@@ -29,9 +29,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install the producer's locked dependencies
+        working-directory: unchain-producer
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check "uv==0.13.12"
+          uv sync --frozen --no-dev --no-install-project
       - name: Regenerate and compare
         run: |
           set -euo pipefail
           out=$(mktemp -d)
-          python3 -I crates/openbox-handoff/fixtures/generate_unchain_samples.py unchain-producer "$out"
+          unchain-producer/.venv/bin/python -I crates/openbox-handoff/fixtures/generate_unchain_samples.py unchain-producer "$out"
           diff -r "$out" crates/openbox-handoff/fixtures/unchain-9fa2496
