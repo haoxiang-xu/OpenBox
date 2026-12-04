@@ -30,8 +30,8 @@ MUTATIONS = [
      "            // The read exchange is settled; keep it if a later step fails.\n            evidence.transcript = transcript.clone();\n",
      ""),
     ("lib.rs", "reader definition not counted in the budget (review X1)", [
-        ("(messages, estimate, archive) = self.plan(&transcript, both)?;",
-         "(messages, estimate, archive) = self.plan(&transcript, sha_overhead)?;"),
+        ("(messages, estimate, archive) = self.plan(&transcript, both, true)?;",
+         "(messages, estimate, archive) = self.plan(&transcript, sha_overhead, true)?;"),
         ("overhead: both,", "overhead: sha_overhead,"),
     ]),
     ("lib.rs", "cancelled lookup not recorded (review X2)",
@@ -46,9 +46,15 @@ MUTATIONS = [
      "Ok((content, _, _)) if !fits(&content.to_string()) => {",
      "Ok((content, _, _)) if false && !fits(&content.to_string()) => {"),
     ("lib.rs", "reader offered without reserving a worst-case read exchange (review M1b)",
-     "let offer = self.plan(&worst, both).is_ok();", "let offer = true;"),
+     "let offer = self.plan(&worst, both, true).is_ok();", "let offer = true;"),
     ("lib.rs", "oversized read proposals accepted (review S9)",
      "return Err(RunError::ModelOutput(\"archive read proposal too large\"));", "{}"),
+    ("lib.rs", "read proposal measured in raw bytes, not by the budget estimator (review M1c)",
+     "if !openbox_context::cost_within(&proposal, &context::read_reserve())? {",
+     "if response.first_text().unwrap_or_default().len() > 512\n                || call.fn_arguments.to_string().len() > 512\n            {"),
+    ("context.rs", "marker still names a withdrawn reader",
+     "if message[\"role\"] == \"user\" && text.starts_with(MARKER)",
+     "if false && message[\"role\"] == \"user\" && text.starts_with(MARKER)"),
 ]
 
 

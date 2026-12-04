@@ -547,7 +547,17 @@ fn long_history(filler: &str) -> Vec<Value> {
 /// and it has reads left, starting at `limit` and dividing it by `shrink`
 /// after each `page_too_large`; then it hashes the code word and answers with
 /// the digest it is given.
-fn adaptive(max_reads: usize, limit: u64, shrink: u64) -> Vec<Script> {
+/// `pad` fills every read proposal up to the raw caps: 512 bytes of assistant
+/// text and a 256-byte call ID (the acceptance pass 3 probe).
+fn fill(prefix: &str, pad: char, bytes: usize) -> String {
+    let mut out = prefix.to_owned();
+    while out.len() + pad.len_utf8() <= bytes {
+        out.push(pad);
+    }
+    out
+}
+
+fn adaptive_padded(max_reads: usize, limit: u64, shrink: u64, pad: Option<char>) -> Vec<Script> {
     (0..max_reads + 2)
         .map(|_| -> Script {
             Box::new(move |request| {
@@ -564,12 +574,17 @@ fn adaptive(max_reads: usize, limit: u64, shrink: u64) -> Vec<Script> {
                 let refusals = pages.iter().filter(|p| p["error"] == "page_too_large").count() as u32;
                 if offered(request).contains(&"context_archive_read".to_owned()) && pages.len() < max_reads {
                     let meta = marker(request).unwrap();
-                    return call(
-                        &format!("read-{}", pages.len()),
+                    let id = format!("read-{}-", pages.len());
+                    let mut reply = call(
+                        &pad.map_or(id.clone(), |c| fill(&id, c, 256)),
                         "context_archive_read",
                         json!({"archive_id": meta["archive_id"], "source_id": source_id(&meta, 0), "offset": 0,
                                "limit": (limit / shrink.pow(refusals)).max(1)}),
                     );
+                    if let Some(c) = pad {
+                        reply["message"]["content"] = json!(fill("", c, 512));
+                    }
+                    return reply;
                 }
                 call("hash-1", "sha256_text", json!({"text": CODE_WORD}))
             })
@@ -583,7 +598,17 @@ async fn adaptive_run(
     max_reads: usize,
     shrink: u64,
 ) -> openbox_native::RunReport {
-    let fixture = Fixture::start(adaptive(max_reads, 4_096, shrink)).await;
+    padded_run(window, filler, max_reads, shrink, None).await
+}
+
+async fn padded_run(
+    window: u32,
+    filler: &str,
+    max_reads: usize,
+    shrink: u64,
+    pad: Option<char>,
+) -> openbox_native::RunReport {
+    let mut fixture = Fixture::start(adaptive_padded(max_reads, 4_096, shrink, pad)).await;
     let report = fixture
         .model_with(window)
         .run_turn(
@@ -605,6 +630,18 @@ async fn adaptive_run(
             .iter()
             .all(|t| t.estimated_input_tokens <= budget)
     );
+    // The marker names the reader only when the reader is offered.
+    for chat in fixture.chats() {
+        if let Some(meta) = marker(&chat) {
+            let offered = offered(&chat).contains(&"context_archive_read".to_owned());
+            let expected = if offered {
+                json!("context_archive_read")
+            } else {
+                Value::Null
+            };
+            assert_eq!(meta["read_tool"], expected, "window {window}");
+        }
+    }
     report
 }
 
@@ -799,7 +836,7 @@ async fn an_oversized_read_proposal_is_refused_before_lookup() {
         call(
             "read-1",
             "context_archive_read",
-            json!({"archive_id": meta["archive_id"], "source_id": "s".repeat(600), "offset": 0, "limit": 8}),
+            json!({"archive_id": meta["archive_id"], "source_id": "s".repeat(2_000), "offset": 0, "limit": 8}),
         )
     });
     let mut fixture = Fixture::start(vec![big]).await;
@@ -820,4 +857,67 @@ async fn an_oversized_read_proposal_is_refused_before_lookup() {
     assert!(report.archive_reads.is_empty());
     assert_eq!(report.transcript, history);
     assert_eq!(fixture.chats().len(), 1);
+}
+
+/// Acceptance pass 3 (M1c): read proposals filled to the raw caps with plain,
+/// quote, control and multi-byte characters. A proposal is either accepted and
+/// the run completes, or (only when its escaped size exceeds the reserve) the
+/// run fails before the proposal enters the transcript. No run may end in a
+/// budget error. About two minutes; run with `--ignored`.
+#[tokio::test]
+#[ignore = "slow sweep; run explicitly"]
+async fn m1c_escaped_read_proposals_never_exceed_the_window() {
+    let expected = format!("BOX-{}", digest(CODE_WORD));
+    let fillers = ["z".repeat(3_900), "\u{1}".repeat(3_900)];
+    for filler in &fillers {
+        for pad in ['a', '"', '\u{1}', '记'] {
+            for window in (3_000u32..10_000).step_by(37) {
+                let report = padded_run(window, filler, 4, 2, Some(pad)).await;
+                match &report.result {
+                    Ok(answer) => assert_eq!(answer, &expected),
+                    Err(RunError::ModelOutput("archive read proposal too large")) if pad != 'a' => {
+                        assert!(report.transcript.len() <= long_history(filler).len() + 1 + 2 * 4);
+                    }
+                    other => panic!(
+                        "window {window} pad {pad:?}: {other:?} {:?}",
+                        report.archive_reads
+                    ),
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn m1c_escaped_proposals_are_measured_like_the_budget() {
+    // A quote-filled proposal at the raw caps escapes to more than the
+    // reserve and is refused before lookup; the same size in plain text runs.
+    let history = long_history(&"z".repeat(3_900));
+    for (pad, ok) in [('a', true), ('"', false), ('\u{1}', false)] {
+        let mut fixture = Fixture::start(adaptive_padded(1, 4_096, 2, Some(pad))).await;
+        let report = fixture
+            .model()
+            .run_turn(
+                &history,
+                "Hash the code word.",
+                &CancellationToken::new(),
+                allow,
+            )
+            .await;
+        if ok {
+            assert_eq!(report.result.unwrap(), format!("BOX-{}", digest(CODE_WORD)));
+        } else {
+            assert!(
+                matches!(
+                    report.result,
+                    Err(RunError::ModelOutput("archive read proposal too large"))
+                ),
+                "{pad:?}: {:?}",
+                report.result
+            );
+            assert!(report.archive_reads.is_empty());
+            assert_eq!(report.transcript, history);
+            assert_eq!(fixture.chats().len(), 1);
+        }
+    }
 }

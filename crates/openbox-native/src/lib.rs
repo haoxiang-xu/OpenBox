@@ -309,17 +309,30 @@ impl NativeModel {
     }
 
     /// Plans one request from the transcript. Nothing is sent if it cannot fit.
+    /// `reader` says whether this request offers `context_archive_read`.
+    /// When it does not, the archive marker's `read_tool` becomes null so the
+    /// view never points the model at a Tool it was not given. The estimate
+    /// keeps the original (longer) marker, so it stays an upper bound.
     fn plan(
         &self,
         transcript: &[Value],
         tool_overhead: u64,
+        reader: bool,
     ) -> Result<(Vec<genai::chat::ChatMessage>, u64, Option<String>), RunError> {
         let view = openbox_context::trim(
             transcript,
             context::input_budget(&self.budget),
             tool_overhead,
         )?;
-        let messages = context::to_chat(view.messages()).ok_or(RunError::InvalidHistory)?;
+        let shown: Vec<std::borrow::Cow<'_, Value>> = if reader {
+            view.messages().to_vec()
+        } else {
+            view.messages()
+                .iter()
+                .map(context::without_reader)
+                .collect()
+        };
+        let messages = context::to_chat(&shown).ok_or(RunError::InvalidHistory)?;
         Ok((
             messages,
             view.estimate().total_tokens + tool_overhead,
@@ -365,7 +378,8 @@ impl NativeModel {
             // Plan without the archive Tool first. Only when Trim archives
             // history is `context_archive_read` offered, and the view is then
             // re-planned with that Tool's definition in the budget.
-            let (mut messages, mut estimate, mut archive) = self.plan(&transcript, sha_overhead)?;
+            let (mut messages, mut estimate, mut archive) =
+                self.plan(&transcript, sha_overhead, false)?;
             let mut snapshot = None;
             let mut tools = vec![tool.clone()];
             if archive.is_some() {
@@ -374,14 +388,14 @@ impl NativeModel {
                     archive_tool::definition(&"0".repeat(64)),
                 ])?;
                 let sha_only = (messages, estimate, archive);
-                (messages, estimate, archive) = self.plan(&transcript, both)?;
+                (messages, estimate, archive) = self.plan(&transcript, both, true)?;
                 // Offer the reader only while one more worst-case read
                 // exchange (ending in a refusal) and the SHA-256 reserve
                 // still fit. Otherwise the run moves on with `sha256_text`.
                 let mut worst = transcript.clone();
                 worst.extend(context::read_reserve());
                 worst.extend(context::effect_reserve());
-                let offer = self.plan(&worst, both).is_ok();
+                let offer = self.plan(&worst, both, true).is_ok();
                 if !offer {
                     (messages, estimate, archive) = sha_only;
                 }
@@ -427,9 +441,11 @@ impl NativeModel {
             if call.call_id.is_empty() || call.call_id.len() > 256 {
                 return Err(RunError::ModelOutput("unexpected tool or call identity"));
             }
-            if response.first_text().unwrap_or_default().len() > context::MAX_READ_PROPOSAL_BYTES
-                || call.fn_arguments.to_string().len() > context::MAX_READ_PROPOSAL_BYTES
-            {
+            let proposal = [
+                context::assistant(response.first_text().unwrap_or_default(), &calls),
+                context::tool_result(&call.call_id, &archive_tool::longest_refusal(&call.call_id)),
+            ];
+            if !openbox_context::cost_within(&proposal, &context::read_reserve())? {
                 return Err(RunError::ModelOutput("archive read proposal too large"));
             }
             if snapshot.is_none() {
@@ -462,7 +478,7 @@ impl NativeModel {
                 let mut trial = transcript.clone();
                 trial.push(context::tool_result(&call.call_id, content));
                 trial.extend(context::effect_reserve());
-                self.plan(&trial, overhead).is_ok()
+                self.plan(&trial, overhead, true).is_ok()
             };
             let lookup = archive_tool::lookup(
                 &mut execution,
@@ -502,7 +518,7 @@ impl NativeModel {
                 "tool call identity repeats an earlier call",
             ));
         }
-        self.plan(&transcript, 0)?;
+        self.plan(&transcript, 0, false)?;
         transcript.pop();
 
         // The SHA-256 grant replaces any archive grant: no archive is readable
@@ -584,7 +600,7 @@ impl NativeModel {
         // The exchange is settled: keep it even if the continuation fails.
         evidence.transcript = transcript.clone();
 
-        let (messages, estimate, archive) = self.plan(&transcript, 0)?;
+        let (messages, estimate, archive) = self.plan(&transcript, 0, false)?;
         let follow_up = self
             .request(
                 ChatRequest::new(messages),

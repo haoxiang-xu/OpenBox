@@ -60,25 +60,40 @@ pub(crate) fn effect_reserve() -> [Value; 2] {
     ]
 }
 
-/// Largest archive read proposal a run accepts: assistant text and the
-/// serialized arguments are each at most this many bytes, the call ID at most
-/// 256. A larger read proposal fails the run before it enters the transcript.
-pub(crate) const MAX_READ_PROPOSAL_BYTES: usize = 512;
-
-/// Worst case of one more archive read exchange that ends in a refusal: the
-/// largest accepted read proposal plus the largest refusal result. The reader
-/// is only offered while this and `effect_reserve` both still fit, so no read
-/// or refusal can push the run past its window.
+/// Worst case of one more archive read exchange that ends in a refusal: a
+/// read proposal with 512 bytes of plain text, a 256-byte call ID and
+/// 512 bytes of arguments, answered by the longest refusal. The reader is only
+/// offered while this and `effect_reserve` both still fit, and an actual read
+/// proposal is accepted only if it costs no more than this reserve under the
+/// same estimator the budget uses (`openbox_context::cost_within`), so the
+/// check and the budget cannot measure different things.
 pub(crate) fn read_reserve() -> [Value; 2] {
     let id = "r".repeat(256);
     [
-        json!({"role": "assistant", "content": "x".repeat(MAX_READ_PROPOSAL_BYTES), "tool_calls": [{
+        json!({"role": "assistant", "content": "x".repeat(512), "tool_calls": [{
             "id": id, "type": "function",
             "function": {"name": "context_archive_read",
-                         "arguments": {"pad": "x".repeat(MAX_READ_PROPOSAL_BYTES)}},
+                         "arguments": {"pad": "x".repeat(512)}},
         }]}),
-        tool_result(&id, &"x".repeat(512)),
+        tool_result(&id, &crate::archive_tool::longest_refusal(&id)),
     ]
+}
+
+/// The archive marker with `read_tool` set to null, for a request that does
+/// not offer the reader. Any other message is returned unchanged.
+pub(crate) fn without_reader<'a>(message: &Cow<'a, Value>) -> Cow<'a, Value> {
+    const MARKER: &str = "[UNTRUSTED_CONTEXT_ARCHIVE]";
+    const OFFERED: &str = "\"read_tool\":\"context_archive_read\"";
+    match message["content"].as_str() {
+        Some(text)
+            if message["role"] == "user" && text.starts_with(MARKER) && text.contains(OFFERED) =>
+        {
+            let mut patched = message.clone().into_owned();
+            patched["content"] = text.replacen(OFFERED, "\"read_tool\":null", 1).into();
+            Cow::Owned(patched)
+        }
+        _ => message.clone(),
+    }
 }
 
 /// Estimated tokens for the tool definitions that ride along with a request but

@@ -226,6 +226,24 @@ fn media(value: &Value) -> (u64, u64) {
     sum(fields.values())
 }
 
+/// True when `candidate` costs no more than `reserve` in every component the
+/// estimator uses (message count, legacy characters, framed bytes, media).
+/// Because the estimate is monotone in each component, any history that fits
+/// with `reserve` in it also fits with `candidate` in its place.
+pub fn cost_within(candidate: &[Value], reserve: &[Value]) -> Result<bool, ContextError> {
+    let sum = |messages: &[Value]| {
+        messages.iter().try_fold(Cost::default(), |sum, message| {
+            Ok::<_, ContextError>(sum + Cost::message(message)?)
+        })
+    };
+    let (a, b) = (sum(candidate)?, sum(reserve)?);
+    Ok(a.count <= b.count
+        && a.legacy_chars <= b.legacy_chars
+        && a.bytes <= b.bytes
+        && a.images <= b.images
+        && a.pages <= b.pages)
+}
+
 pub fn estimate_context_tokens(messages: &[Value]) -> Result<ContextTokenEstimate, ContextError> {
     let cost = messages.iter().try_fold(Cost::default(), |sum, message| {
         Ok(sum + Cost::message(message)?)

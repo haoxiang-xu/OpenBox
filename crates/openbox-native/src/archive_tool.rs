@@ -96,6 +96,23 @@ pub(crate) fn grant(execution: &mut Execution, actor: &str, archive_id: Option<&
     execution.replace_policy(policy);
 }
 
+/// The largest refusal this Tool can return for `call_id`.
+pub(crate) fn longest_refusal(call_id: &str) -> String {
+    refusal(call_id, "archive_out_of_scope")
+}
+
+/// Every refusal code, for tests that pin `longest_refusal`.
+pub const REFUSAL_CODES: [&str; 8] = [
+    "invalid_arguments",
+    "archive_out_of_scope",
+    "archive_expired",
+    "source_out_of_scope",
+    "invalid_page",
+    "page_too_large",
+    "call_id_conflict",
+    "archive_unavailable",
+];
+
 fn refusal(call_id: &str, code: &'static str) -> String {
     json!({"schema": ERROR_SCHEMA, "call_id": call_id, "error": code}).to_string()
 }
@@ -436,6 +453,25 @@ mod tests {
             refused(run(&mut ex, Some(&s), &issued, "d", second, &token)),
             "call_id_conflict"
         );
+    }
+
+    #[test]
+    fn longest_refusal_bounds_every_refusal() {
+        for id in [
+            "r",
+            &"r".repeat(256),
+            &"\"".repeat(256),
+            &"\u{1}".repeat(64),
+        ] {
+            let longest = [crate::context::tool_result(id, &longest_refusal(id))];
+            for code in REFUSAL_CODES {
+                let one = [crate::context::tool_result(id, &refusal(id, code))];
+                assert!(
+                    openbox_context::cost_within(&one, &longest).unwrap(),
+                    "{code}"
+                );
+            }
+        }
     }
 
     #[test]
