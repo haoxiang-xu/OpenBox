@@ -342,7 +342,42 @@ fn is_sha256(s: &str) -> bool {
 }
 
 fn identifier(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 256 && s.trim() == s && !s.chars().any(char::is_control)
+    !s.is_empty()
+        && s.len() <= 256
+        && s.trim() == s
+        && !s.chars().any(|c| c.is_control() || line_or_bidi(c))
+}
+
+/// Characters that renderers or tokenizers may treat as a line break, or
+/// that reorder displayed text (bidi controls). They never appear raw in a
+/// rendered record or identifier.
+fn line_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0085}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// JSON string literal with line-breaking and bidi characters escaped too,
+/// which serde_json leaves raw. The literal still decodes to `text`.
+fn record_literal(text: &str) -> String {
+    let encoded = canonical_text(&Value::String(text.to_owned()));
+    let mut out = String::with_capacity(encoded.len());
+    for c in encoded.chars() {
+        if line_or_bidi(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(value: &Value, what: &str, seq: Option<u64>) -> Result<T> {
@@ -689,6 +724,13 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
     for ev in &selected {
         let seq = ev.seq;
         let kind = ev.kind.as_str();
+        if terminals.contains_key(&ev.attempt_id) {
+            return Err(ProjectionError::at(
+                "lifecycle_invalid",
+                seq,
+                "event after its run's terminal event",
+            ));
+        }
         match kind {
             "message.user" => {
                 let p: UserPayload = parse(&ev.payload, "message.user payload", Some(seq))?;
@@ -870,17 +912,13 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                     }
                 }
                 if INTERRUPTED.contains(&k) || k == "run_completed" {
-                    if terminals.contains_key(&ev.attempt_id) {
-                        return Err(ProjectionError::at(
-                            "duplicate_event",
-                            seq,
-                            "run has two terminal events",
-                        ));
-                    }
                     // As in Unchain's `_terminal_succeeded`, only
                     // `run_completed` with status `completed` is a success.
                     let succeeded = k == "run_completed"
-                        && map.get("status").and_then(Value::as_str) == Some("completed");
+                        && map
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.trim().to_lowercase() == "completed");
                     let reason = ["reason", "error", "status"]
                         .iter()
                         .find_map(|f| map.get(*f).and_then(Value::as_str))
@@ -1093,7 +1131,7 @@ fn render_line(item: &Item) -> String {
         refs.join(","),
         item.source_role,
         item.kind,
-        canonical_text(&Value::String(item.text.clone()))
+        record_literal(&item.text)
     )
 }
 

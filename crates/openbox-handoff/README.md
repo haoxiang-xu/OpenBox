@@ -30,7 +30,7 @@ python3 -I crates/openbox-handoff/fixtures/generate_unchain_samples.py /tmp/unch
 Error codes: `schema_version_unsupported`, `schema_invalid`, `producer_unsupported`,
 `target_unsupported`, `budget_invalid`, `source_missing`, `range_invalid`,
 `digest_mismatch`, `duplicate_event`, `watermark_mismatch`, `cross_scope`,
-`binding_revision_mismatch`, `incomplete_tool_pair`, `run_in_progress`,
+`binding_revision_mismatch`, `lifecycle_invalid`, `incomplete_tool_pair`, `run_in_progress`,
 `unsupported_content`, `content_too_large`, `over_budget`.
 
 Mutation check (every listed validation must be caught by the tests):
