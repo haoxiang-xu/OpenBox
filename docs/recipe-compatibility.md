@@ -223,7 +223,7 @@ cutover until resolved; a blocker can only be cleared by delivery or an explicit
 | Explore as a root Agent | yes | yes | n/a | G1 after `shell`/`lsp` are served | blocker until served | E1 |
 | Default (Explore in subagent pool) | yes | yes | n/a | **L** in v0.2.1, G3 | **blocker** until #533 | E2; decision D1 |
 | a1→a2 exact output | yes (textual `{{#a1.output#}}`) | yes (explicit binding, `output`→`message`, `context` hand-off) | n/a | G2 | blocker until #535 | E3 |
-| Kernel profile and auth (`kernel_profile_auth_v1`: `profile.provider/protocol/endpoint/model/credential_ref`, `context_window`, `output_limit`) | model string only | yes (after legacy upgrade; `kernel_draft` refused) | n/a | G1 for `openai`/`anthropic` with API key (credential path: proposed #523 scope change) | blocker for profiles whose provider is not allowlisted | `credential_ref` → OpenBox provider-credential path → Goose process env (architecture §6.2; proposed as a #523 scope change (v0.2.1), pending Codex's agreement; needed for any real Goose run, not for the offline steps); `protocol`/`endpoint` → Goose provider config; `context_window`/`output_limit` → Goose model config where supported, else shown as dropped; CLI/ACP-backed providers refused |
+| Kernel profile and auth (`kernel_profile_auth_v1`: `profile.provider/protocol/endpoint/model/credential_ref`, `context_window`, `output_limit`) | model string only | yes (after legacy upgrade; `kernel_draft` refused) | n/a | G1 for `openai`/`anthropic` with API key (credential path: proposed #523 scope change) | blocker for profiles whose provider is not allowlisted | `credential_ref` → OpenBox provider-credential path → Goose process env (architecture §6.2; proposed as a #523 scope change (v0.2.1), pending Codex's agreement; needed for any real Goose run, not for the offline steps); `protocol`/`endpoint` → Goose provider config; `output_tokens` → `GOOSE_MAX_TOKENS`, `context_window` → `GOOSE_CONTEXT_LIMIT`, `output_limit` checked against the model; effective values verified by wire capture or the run is refused (§4), never dropped; CLI/ACP-backed providers refused |
 | Structured output (`kernel.json_schema`, `structured_output_v1`) | no | yes | n/a | G1 | — | → Goose recipe `response.json_schema` (final-output tool); providers without support refused (Goose's own unsupported-message path) |
 | Typed required/default params | Start outputs only (`text/images/files`) | Start outputs | closed `input_schema` | G2 | blocker until #535 | Goose params are strings; not used |
 | Provider-free Start→End | no (needs ≥1 Agent) | no (needs Agent) | yes | G2, zero model requests | blocker until #535 | E4 |
@@ -238,7 +238,7 @@ cutover until resolved; a blocker can only be cleared by delivery or an explicit
 | Hooks pool | no | yes | forbidden | refused until #535 designs it | **blocker** until a design or an explicit owner decision (D5) | Phase hooks have no Goose equivalent we can govern; Goose plugin hooks are disabled |
 | Tool approval and deny | yes (kernel confirm) | yes (+ `approval_timeout_ms`) | yes | G1 for Agent tool calls, G2 for Tool Call nodes | — | Approval in OpenBox core; expires; never inherited |
 | Stop | yes | yes | yes | G1 | — | Stop admission → `session/cancel` → cancel invocations → record outcomes |
-| Checkpoint / recovery | Context V2 graph checkpoints | durable exclusive DAG v2, recovery envelopes ([recovery.py](https://github.com/haoxiang-xu/unchain/blob/4276d71a811c1229915843bed60c5b3273dd74a4/src/unchain/skeleton/recovery.py)) | same | G1 only "restart shows Unknown, no replay"; G2 per-node journal | blocker until #527/#535 | An Agent node in flight at crash becomes `outcome_unknown`; Goose `session/load` restores the conversation, not the effect |
+| Checkpoint / recovery | Context V2 graph checkpoints | durable exclusive DAG v2, recovery envelopes ([recovery.py](https://github.com/haoxiang-xu/unchain/blob/4276d71a811c1229915843bed60c5b3273dd74a4/src/unchain/skeleton/recovery.py)) | same | First #522 checkpoint: restart leaves open calls `unknown`, no replay. v0.2.1 release outcome (#527): Goose session restore plus invocation reconciliation. G2: per-node journal | blocker until #527/#535 | An Agent node in flight at crash becomes `outcome_unknown`; Goose `session/load` restores the conversation, not the effect |
 | FYI/BTW/queue during a run | chat only ([interject_router.py](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/interject_router.py)); recipe runs: — (#214) | — | — | G1 chat: **queue only**; btw/fyi refused with a reason | blocker for chat btw/fyi (D4) | Goose steer is `_goose/unstable/session/steer`; not used in the first path |
 | Unknown outcome | `outcome_unknown` | `outcome_unknown` | same | G1 | — | Never retried, never re-run on Unchain |
 | Arbitrary cycles | rejected | rejected | rejected | — | — | Not a requirement |
@@ -265,13 +265,33 @@ dependency until #551, and it validates the definition only, it does not execute
    `unsupported_node:<type>`, `multiple_agent_nodes`, `subagent_pool_unsupported`,
    `hooks_pool_unsupported`, `tool_unavailable:<names>`, `context_required` (a `context` binding with
    `missing: "error"`), `attachments_unsupported`, `provider_not_allowlisted`, `engine_binding_missing`,
-   `engine_binding_stale`, `kernel_not_upgraded` (the Agent node still has a `kernel_draft` instead of an
+   `engine_binding_stale`, `budget_unverifiable`, `budget_not_preservable`, `kernel_not_upgraded` (the Agent node still has a `kernel_draft` instead of an
    upgraded `kernel`), `goose_command_prefix`, and every goose-architecture.md §6.5 check (including
    `developer_absent`, `provider_allowlisted`, `no_custom_providers`, `no_skills`, `no_slash_commands`).
 4. **Run**: v1 `kernel` → projection (E1 shape; `kernel.profile` → provider/model, `credential_ref` →
-   credential service, `prompt` → instructions with bindings substituted, `max_iterations` →
-   `max_turns`, `json_schema` → `response.json_schema`) → `goose acp` session → gateway → invocation
-   core → Python/Rust workers → results to Goose → final message → End output `message`.
+   credential path, `prompt` → instructions with bindings substituted, `max_iterations` →
+   `max_turns` (a turn limit, not a token limit), `json_schema` → `response.json_schema`, and the
+   token budgets below) → `goose acp` session → gateway → invocation core → Python/Rust workers →
+   results to Goose → final message → End output `message`.
+
+   **Token budgets are preserved or the run is refused.** Unchain validates `output_tokens ≤
+   output_limit` and `output_tokens < context_window`
+   ([kernel_config.py#L59-L69](https://github.com/haoxiang-xu/unchain/blob/4276d71a811c1229915843bed60c5b3273dd74a4/src/unchain/skeleton/kernel_config.py#L59-L69)) and sends
+   `output_tokens` as the provider's output cap; E3's input has `context_window: 8192`,
+   `output_limit: 2048`, `output_tokens: 512`. On Goose:
+   - `output_tokens` → `GOOSE_MAX_TOKENS` (read by Goose's model config,
+     [model_config.rs#L108](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/model_config.rs#L108); [config/base.rs#L1388-L1397](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/base.rs#L1388-L1397));
+   - `context_window` → `GOOSE_CONTEXT_LIMIT` ([config/base.rs#L1377-L1386](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/base.rs#L1377-L1386));
+   - `output_limit` is the profile's ceiling; it is checked against the provider's model, not sent.
+   Goose names these "default" values and then applies canonical per-model limits
+   ([model_config.rs#L83-L91](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/model_config.rs#L83-L91)), so which value wins is
+   not settled by source reading. **Effective-value verification:** the offline step A of the #522
+   slice runs against a loopback fixture provider and captures the actual request; the
+   `max_tokens`/`max_output_tokens` field on the wire must equal `output_tokens`. Until a binary has
+   passed that capture, preflight refuses with `budget_unverifiable`; a provider/model whose
+   canonical limits are lower than the saved values refuses with `budget_not_preservable`. The keys
+   are process-wide, so one Goose process serves only bindings with the same budgets (in v0.2.2 the
+   Flow executor starts one Goose process per distinct Agent-node budget).
 5. **Approve / deny**: in the existing approval UI, backed by the OpenBox core.
 6. **Complete**: End output recorded; run summary links the invocation receipts and the Goose session.
 7. **Legacy route stays usable**: a document without a Goose binding, or one refused by preflight,

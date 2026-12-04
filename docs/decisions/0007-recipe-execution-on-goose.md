@@ -30,7 +30,9 @@ It has no graph, no typed ports, no deterministic branch and no revision pin.
    `goose acp` at session creation. On the ACP path a recipe's extensions are **added to** Goose's
    default `developer` builtin, so the projection alone is not gateway-only: the Host's generated
    Goose config disables `developer` and the preflight reads back `developer_absent`
-   (goose-architecture.md §6.4–§6.5). The projection is derived data with its own digest; it is never
+   (goose-architecture.md §6.4–§6.5). The saved Agent's token budgets (`output_tokens`,
+   `context_window`) are carried into Goose's configuration and verified effective, or the run is
+   refused (recipe-compatibility.md §4); `max_turns` is not a token limit. The projection is derived data with its own digest; it is never
    saved as a Goose recipe file and never edited by users.
 3. **Deterministic structure runs in a new OpenBox Flow executor, not in Goose and not in a model.**
    Start/End bindings, sequential Agent→Agent hand-off, If/Else, Switch, Code, Tool Call, Skill Read and

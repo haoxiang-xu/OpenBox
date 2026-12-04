@@ -20,18 +20,20 @@ runtime evidence is NOT_RUN until #522 produces it.
 | 4 | Approval authority in the OpenBox core at the gateway; Host answers Goose prompts `allow_once`/`reject_once` only, as a guard | OpenBox | arch §6.7–§6.8, §10; Goose option mapping (UPS); `AlwaysAllow` bypass (SRC, permission_inspector.rs#L161-L170) | Agent tool calls | none: pairing Goose's call ID to the gateway call is evidence only; if it fails, the invocation runs under its OpenBox ID with `goose_call_id: unknown` | BC-048, BC-050, AC-069 | foreign approval; expired approval; reuse across policy revision; ambiguous duplicate call still governed by its own invocation; `*_always` never chosen; `permission_store_empty` | #514 |
 | 5 | Python and Rust tools in separately pinned environments, one worker protocol | OpenBox | arch §7 | `core.read`, `core.write` (Python), `file_sha256` (Rust) | none for the checkpoint; `shell`/`lsp` need the process service | BC-049, AC-068 | changed lock/binary refused; worker killed after invoke → Unknown, not resent; no Unchain Agent/kernel construction in the worker | #519, #543 |
 | 6 | Retained tools get host services; transitional `unchain` toolkit import allowed in the Python worker until #543, no kernel objects | OpenBox | arch §7.4, §8 | workspace, interaction | none | BC-049 | import audit | #543 |
-| 7 | Cancel / disconnect / Unknown / late / crash rules | OpenBox | arch §6.9–§6.10, §10 | first path | Goose `session/load` reconciliation is #527, so v0.2.1 restart shows Unknown and does not resume tool effects | SEQ-044, SEQ-046 | cancel during approval; cancel during execution; Host SIGKILL; late result | #527 |
+| 7 | Cancel / disconnect / Unknown / late / crash rules | OpenBox | arch §6.9–§6.10, §10 | first path | the first #522 checkpoint only proves restart leaves calls `unknown` without replay; #527 still owes the v0.2.1 outcome (Goose session restore plus invocation reconciliation). Host hard crash relies on child stdin EOF and next-start confirmation, recorded `unknown` when unconfirmed (arch §6.10) | SEQ-044, SEQ-046 | cancel during approval; cancel during execution; Host SIGKILL; late result | #527 |
 | 8 | Skeleton stays the source of truth; Agent nodes project to an ephemeral Goose recipe | PuPu (definition), OpenBox (projection) | ADR-0007 §1–§2, compat E1 | single Agent node | final-message boundary for `message` output must be observed | BC-051 | projection contains no `retry`, `sub_recipes`, non-gateway `extensions`, `parameters` | #535 |
 | 9 | Deterministic structure runs in the OpenBox Flow executor | OpenBox | ADR-0007 §3, compat E3–E5 | none in v0.2.1 (refused) | none for v0.2.1 | BC-052 | — | #535 (v0.2.2) |
 | 10 | v0.2.1 keeps `schema_version: 1` plus a PuPu-store engine binding record; `schema_version: 2` (scoped redesign of the Agent node) is #535 with a validator owner outside Unchain | PuPu (store record, #522); OpenBox (preflight); #535 (v2) | ADR-0007 §4, compat §4–§5; store validates via `unchain.skeleton` (SRC) | create/save/reopen v1 single-Agent with Goose binding | none for v0.2.1; v2 validator owner must be named by #535 | BC-051 | stale or missing engine binding refused; document byte-identical after binding written | #522, #535 |
 | 11 | Basic Builder loop: create/save/reopen/run → approve/deny → Python/Rust results → completion | PuPu + OpenBox | compat §4, arch §13 | as listed | none in design; all runtime NOT_RUN. The provider credential path (proposed #523 scope change, needs Codex's agreement) is required for step C and any real run, not for offline steps A/B; built-ins need the legacy upgrade first (`kernel_not_upgraded`) | AC-067, AC-070 | each preflight refusal code in compat §4 | #522 |
 | 12 | No silent legacy fallback; no engine change for active runs; no inherited approvals or credentials | OpenBox | ADR-0007 §6, arch §10 | all | none | BC-050 | Goose error does not start a legacy run; binding change invalidates open approvals | #553 |
+| 13 | Token budgets of the saved Agent are preserved (`output_tokens` → `GOOSE_MAX_TOKENS`, `context_window` → `GOOSE_CONTEXT_LIMIT`) or the run is refused | OpenBox (projection), #522 (wire capture) | compat §4; Unchain kernel_config.py; Goose model_config.rs (SRC) | single Agent node | which value wins between the configured default and Goose's canonical model limits is not settled by source; `budget_unverifiable` until the step-A wire capture passes | BC-051, AC-070 | captured request cap ≠ `output_tokens`; model whose canonical limit is below the saved value (`budget_not_preservable`) | #522 |
+| 14 | Provider-credential delivery (OpenBox credential path → Goose process environment) has an owning ticket | Codex / schedule PM | arch §6.2, §12 | needed for step C and any real run | **open: proposed as a #523 scope change; needs agreement and a ticket record** | BC-048 | — | #523 (proposed) |
 
 ## Decisions that belong to HAOXIANG (work proceeds on the recommendation)
 
 | # | Question | Recommendation | Alternative | Affects |
 | --- | --- | --- | --- | --- |
-| D1 | Built-in Default on Goose in v0.2.1, given its Explore subagent pool | Two views: Claude: Default stays on its current route; Goose offered for Agents without subagent pools. Internal reviewer: add an opt-in "Default (Goose)" without Explore so v0.2.1 has a usable Goose chat; legacy Default stays the default | — | user-visible default agent; either way Default-on-legacy is a #553 cutover blocker until #533 |
+| D1 | Built-in Default on Goose in v0.2.1, given its Explore subagent pool | **Planned first path:** legacy Default unchanged as the default, plus an opt-in "Default (Goose)" without Explore (coordinator and internal reviewer recommendation; Claude first proposed legacy-only) | legacy-only | **open until HAOXIANG confirms**; Default-on-legacy is a #553 cutover blocker until #533 |
 | D2 | Goose mode in the first path | `approve` + Host auto-answers + user approval at the OpenBox core | `auto`, relying on extension readback alone | defense in depth |
 | D3 | Real-model checkpoint (arch §13 step C) | One bounded run after offline steps pass | — | needs provider, model and budget named by you |
 | D4 | Mid-run chat input on Goose in v0.2.1 | queue only; btw/fyi shown as unsupported | use Goose's unstable `steer` for fyi | chat behavior |
@@ -39,10 +41,10 @@ runtime evidence is NOT_RUN until #522 produces it.
 
 ## Readiness verdict proposed for review
 
-No row carries an unresolved blocker that changes ownership or the permission model. Row 3 is
-answered from source (builtin selection, config lever, hook load timing, provider and environment
-routes) and row 4 no longer depends on pairing. What remains are runtime confirmations on the exact
-Goose artifact, written as required negative tests; a failure blocks #522 acceptance, not the start of
-implementation. #553 cutover blockers (Default on legacy, delegation, hooks pool, memory, Flow
-executor cases) are listed in recipe-compatibility.md §3. D1–D5 are product choices
-with a recommended default. Codex records the independent verdict.
+Design items answered from source: rows 3 and 4. Open before the #522 gate can pass: D1 (planned
+path recorded, owner confirmation pending), row 14 (owner for the provider-credential path), and the
+runtime confirmations each row lists (EOF exit after a Host crash, budget wire capture, readback on
+the packaged binary), which are required #522 tests rather than resolved facts. #527's v0.2.1
+recovery outcome is not reduced by the first checkpoint (row 7). #553 cutover blockers (Default on
+legacy, delegation, hooks pool, memory, Flow executor cases) are listed in recipe-compatibility.md
+§3. Codex records the independent verdict.
