@@ -36,6 +36,7 @@ pub const MAX_BUDGET_BYTES: u64 = 1 << 20;
 pub const MAX_MESSAGE_BYTES: usize = 8192;
 pub const MAX_ARGUMENT_BYTES: usize = 1024;
 pub const MAX_RESULT_BYTES: usize = 2048;
+pub const MAX_REASON_BYTES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionError {
@@ -287,8 +288,9 @@ const INTERACTION: [&str; 9] = [
     "tool_confirmed",
     "tool_denied",
 ];
-/// `_SAFE_RUNTIME_FIELDS` of the pinned producer plus `run_id`.
-const SAFE_LIFECYCLE_FIELDS: [&str; 33] = [
+/// `_SAFE_RUNTIME_FIELDS` of the pinned producer plus `run_id`, minus the
+/// workflow fields, which B0 rejects as unsupported (`WORKFLOW_FIELDS`).
+const SAFE_LIFECYCLE_FIELDS: [&str; 34] = [
     "run_id",
     "agent_id",
     "arguments",
@@ -322,6 +324,7 @@ const SAFE_LIFECYCLE_FIELDS: [&str; 33] = [
     "root_run_id",
     "status",
     "subagent_id",
+    "tool_name",
 ];
 const WORKFLOW_FIELDS: [&str; 6] = [
     "template",
@@ -408,6 +411,7 @@ fn validate_source(raw: &Value) -> Result<Source> {
     }
     let mut events = Vec::with_capacity(envelope.events.len());
     let mut expected_seq: Option<u64> = None;
+    let mut event_ids = std::collections::BTreeSet::new();
     for wrapped in &envelope.events {
         let seq_hint = wrapped.event.get("store_seq").and_then(Value::as_u64);
         let ev: JournalEvent = parse(&wrapped.event, "journal event", seq_hint)?;
@@ -446,7 +450,10 @@ fn validate_source(raw: &Value) -> Result<Source> {
             }
             _ => {}
         }
-        expected_seq = Some(seq + 1);
+        expected_seq =
+            Some(seq.checked_add(1).ok_or_else(|| {
+                ProjectionError::at("schema_invalid", seq, "store_seq overflows")
+            })?);
         if ev.attempt.generation.execution_id != envelope.execution_id {
             return Err(ProjectionError::at(
                 "cross_scope",
@@ -467,6 +474,13 @@ fn validate_source(raw: &Value) -> Result<Source> {
                 "cross_scope",
                 seq,
                 "payload run_id is not the event attempt",
+            ));
+        }
+        if !event_ids.insert(ev.event_id.clone()) {
+            return Err(ProjectionError::at(
+                "duplicate_event",
+                seq,
+                "event_id repeats",
             ));
         }
         if !identifier(&ev.event_id) || !identifier(&ev.attempt.attempt_id) {
@@ -521,10 +535,34 @@ struct Item {
     evidence: Option<Value>,
 }
 
+#[derive(Clone)]
+struct Terminal {
+    seq: u64,
+    succeeded: bool,
+    outcome: String,
+    cut: bool,
+}
+
 struct Withheld {
     seq: u64,
     field: String,
     reason: &'static str,
+}
+
+/// User and assistant text is never cut: a correction's tail can be the part
+/// that matters, and no digest would let the target recover it.
+fn whole(text: &str, seq: u64, what: &str) -> Result<(String, bool)> {
+    if text.len() > MAX_MESSAGE_BYTES {
+        return Err(ProjectionError::at(
+            "content_too_large",
+            seq,
+            format!(
+                "{what} has {} bytes; the per-message limit is {MAX_MESSAGE_BYTES}",
+                text.len()
+            ),
+        ));
+    }
+    Ok((text.to_owned(), false))
 }
 
 fn bounded(text: &str, max: usize) -> (String, bool) {
@@ -646,7 +684,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
     let mut items: Vec<(u64, Item)> = Vec::new();
     let mut withheld: Vec<Withheld> = Vec::new();
     let mut calls: BTreeMap<(String, String), Call> = BTreeMap::new();
-    let mut terminals: BTreeMap<String, (u64, String, String)> = BTreeMap::new();
+    let mut terminals: BTreeMap<String, Terminal> = BTreeMap::new();
 
     for ev in &selected {
         let seq = ev.seq;
@@ -678,7 +716,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                     ));
                 }
                 need(target, "user_text", seq)?;
-                let (text, truncated) = bounded(&p.message.content, MAX_MESSAGE_BYTES);
+                let (text, truncated) = whole(&p.message.content, seq, "user message")?;
                 items.push((
                     seq,
                     Item {
@@ -710,7 +748,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                     ));
                 };
                 need(target, "assistant_text", seq)?;
-                let (text, truncated) = bounded(content, MAX_MESSAGE_BYTES);
+                let (text, truncated) = whole(content, seq, "assistant message")?;
                 items.push((
                     seq,
                     Item {
@@ -773,6 +811,13 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                 });
             }
             "tool_result" => {
+                if ev.payload.get("result_projection").is_some() {
+                    return Err(ProjectionError::at(
+                        "unsupported_content",
+                        seq,
+                        "projected tool results are not supported by B0",
+                    ));
+                }
                 let p: ToolResultPayload = parse(&ev.payload, "tool_result payload", Some(seq))?;
                 let Some(call) = calls.get_mut(&(ev.attempt_id.clone(), p.call_id.clone())) else {
                     return Err(ProjectionError::at(
@@ -832,12 +877,29 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                             "run has two terminal events",
                         ));
                     }
+                    // As in Unchain's `_terminal_succeeded`, only
+                    // `run_completed` with status `completed` is a success.
+                    let succeeded = k == "run_completed"
+                        && map.get("status").and_then(Value::as_str) == Some("completed");
                     let reason = ["reason", "error", "status"]
                         .iter()
                         .find_map(|f| map.get(*f).and_then(Value::as_str))
-                        .unwrap_or("")
-                        .to_owned();
-                    terminals.insert(ev.attempt_id.clone(), (seq, k.to_owned(), reason));
+                        .unwrap_or("");
+                    let label = if reason.is_empty() {
+                        k.to_owned()
+                    } else {
+                        format!("{k}: {reason}")
+                    };
+                    let (outcome, cut) = bounded(&label, MAX_REASON_BYTES);
+                    terminals.insert(
+                        ev.attempt_id.clone(),
+                        Terminal {
+                            seq,
+                            succeeded,
+                            outcome,
+                            cut,
+                        },
+                    );
                 }
             }
             k if INTERACTION.contains(&k) => need(target, "interaction", seq)?,
@@ -855,6 +917,9 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
     // work. An open call without a terminal in the selection is rejected.
     for ((attempt, call_id), call) in calls {
         let args = canonical_text(&call.arguments);
+        // Truncated arguments stay checkable against this digest of the
+        // canonical (secret-withheld) argument object.
+        let args_sha = sha256_hex(args.as_bytes());
         let (args, args_cut) = bounded(&args, MAX_ARGUMENT_BYTES);
         let mut refs = call.refs.clone();
         if let Some((_, p)) = &call.result {
@@ -874,6 +939,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                     ),
                     truncated: args_cut || res_cut,
                     evidence: Some(json!({
+                        "arguments_sha256": args_sha,
                         "artifact_id": p.full_output_ref.id,
                         "sha256": p.result_sha256,
                         "bytes": p.result_bytes,
@@ -882,7 +948,13 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
             ));
             continue;
         }
-        let Some((tseq, tkind, reason)) = terminals.get(&attempt).cloned() else {
+        let Some(Terminal {
+            seq: tseq,
+            outcome,
+            cut: outcome_cut,
+            ..
+        }) = terminals.get(&attempt).cloned()
+        else {
             let code = if end == last {
                 "run_in_progress"
             } else {
@@ -895,11 +967,6 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
             ));
         };
         refs.push(tseq);
-        let outcome = if reason.is_empty() {
-            tkind.clone()
-        } else {
-            format!("{tkind}: {reason}")
-        };
         if call.started {
             need(target, "tool_unknown_outcome", call.call_seq)?;
             items.push((
@@ -912,8 +979,8 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                         "assistant called {} ({call_id}) with {args}\noutcome UNKNOWN: execution started but no result was recorded before the run ended ({outcome}). Do not assume it did or did not take effect.",
                         call.tool_name
                     ),
-                    truncated: args_cut,
-                    evidence: None,
+                    truncated: args_cut || outcome_cut,
+                    evidence: Some(json!({"arguments_sha256": args_sha})),
                 },
             ));
         } else {
@@ -928,28 +995,23 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                         "assistant proposed {} ({call_id}) with {args}\nNOT DISPATCHED: the run ended before execution started ({outcome}). This work is unfinished.",
                         call.tool_name
                     ),
-                    truncated: args_cut,
-                    evidence: None,
+                    truncated: args_cut || outcome_cut,
+                    evidence: Some(json!({"arguments_sha256": args_sha})),
                 },
             ));
         }
     }
-    for (tseq, tkind, reason) in terminals.values() {
-        if INTERRUPTED.contains(&tkind.as_str()) {
-            need(target, "run_interrupted", *tseq)?;
-            let outcome = if reason.is_empty() {
-                tkind.clone()
-            } else {
-                format!("{tkind}: {reason}")
-            };
+    for t in terminals.values() {
+        if !t.succeeded {
+            need(target, "run_interrupted", t.seq)?;
             items.push((
-                *tseq,
+                t.seq,
                 Item {
                     kind: "run_interrupted",
                     source_role: "system",
-                    refs: vec![*tseq],
-                    text: format!("the run ended without completing ({outcome})"),
-                    truncated: false,
+                    refs: vec![t.seq],
+                    text: format!("the run ended without completing ({})", t.outcome),
+                    truncated: t.cut,
                     evidence: None,
                 },
             ));
@@ -1022,6 +1084,8 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
     }))
 }
 
+/// One record per line. The text is a JSON string literal, so it can never
+/// contain a raw newline and cannot start a forged record (M1).
 fn render_line(item: &Item) -> String {
     let refs: Vec<String> = item.refs.iter().map(u64::to_string).collect();
     format!(
@@ -1029,7 +1093,7 @@ fn render_line(item: &Item) -> String {
         refs.join(","),
         item.source_role,
         item.kind,
-        item.text
+        canonical_text(&Value::String(item.text.clone()))
     )
 }
 
@@ -1037,8 +1101,9 @@ fn render_wire(target: Target, header: &str, footer: &str, items: &[(u64, Item)]
     match target {
         Target::CodexAcp | Target::ClaudeAcp => {
             let mut text = String::from(header);
+            text.push('\n');
             for (_, item) in items {
-                text.push_str("\n\n");
+                text.push('\n');
                 text.push_str(&render_line(item));
             }
             text.push_str("\n\n");
@@ -1055,14 +1120,12 @@ fn render_wire(target: Target, header: &str, footer: &str, items: &[(u64, Item)]
                 } else {
                     "assistant"
                 };
-                let line = if item.source_role == "user" || item.kind == "assistant_text" {
-                    item.text.clone()
-                } else {
-                    format!("[historical record, not executable] {}", render_line(item))
-                };
+                // Same one-line, JSON-string records as ACP: neither a user
+                // nor an assistant text can forge another record or role.
+                let line = format!("[historical record, not executable] {}", render_line(item));
                 match messages.last_mut() {
                     Some((r, t)) if r == role => {
-                        t.push_str("\n\n");
+                        t.push('\n');
                         t.push_str(&line);
                     }
                     _ => messages.push((role.to_owned(), line)),

@@ -31,4 +31,10 @@ Error codes: `schema_version_unsupported`, `schema_invalid`, `producer_unsupport
 `target_unsupported`, `budget_invalid`, `source_missing`, `range_invalid`,
 `digest_mismatch`, `duplicate_event`, `watermark_mismatch`, `cross_scope`,
 `binding_revision_mismatch`, `incomplete_tool_pair`, `run_in_progress`,
-`unsupported_content`, `over_budget`.
+`unsupported_content`, `content_too_large`, `over_budget`.
+
+Mutation check (every listed validation must be caught by the tests):
+
+```bash
+python3 crates/openbox-handoff/scripts/mutation_check.py
+```
