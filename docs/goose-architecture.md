@@ -243,7 +243,11 @@ Labels per item. **SRC** items were read at `66a0e6c`; none was observed on a pa
 G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906`.
 
 1. **Process start (SRC).** The Host starts `goose acp` with: working directory = an empty,
-   Host-owned directory (not the user's workspace; see item 3); `GOOSE_PATH_ROOT` = a Host-owned Goose
+   Host-owned directory (not the user's workspace; see item 3), which is also the `cwd` the Host sends
+   in every ACP `session/new`. Goose loads skills from `<session working_dir>/.agents/skills` and
+   `~/.agents/skills` ([ops_skills.rs#L10-L21](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/agents/state_machine/ops_skills.rs#L10-L21)), and `HOME` is the Goose home, so with both
+   directories empty no workspace or user skill enters Goose's context. The start directory and the
+   Goose home are outside the gateway's workspace roots, so no gateway tool can write into them; `GOOSE_PATH_ROOT` = a Host-owned Goose
    home per binding generation ([paths.rs#L40-L41](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/paths.rs#L40-L41));
    no `--with-builtin` and no `--enable-scheduler`; its own process group under the supervisor; and
    an **allowlisted environment only**. Goose reads every config key from an environment variable of
@@ -257,8 +261,11 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    Goose also reads a system config at `/etc/goose/config.yaml` (Unix) or `%PROGRAMDATA%\goose\config.yaml`
    ([#L157-L173](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/base.rs#L157-L173));
    preflight refuses if that file exists.
-2. **Provider and credential (SRC).** The provider comes from the binding and must be on an
-   allowlist of plain HTTP API providers. Agent-CLI and ACP-backed providers are refused:
+2. **Provider and credential (SRC).** The provider comes from the binding and must be on a
+   **named allowlist**. For v0.2.1 it is `openai` and `anthropic`, each with an API key only. Any
+   provider whose auth uses a CLI, OAuth or a device flow is excluded; for example `azure` runs the
+   `az` CLI to get a token ([providers/azureauth.rs#L156-L157](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/providers/azureauth.rs#L156-L157)).
+   Adding a provider to the list is a reviewed change with its own auth check. Agent-CLI and ACP-backed providers are refused:
    `claude_code` spawns the `claude` CLI and can pass `--dangerously-skip-permissions`
    ([providers/claude_code.rs#L334-L362](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/providers/claude_code.rs#L334-L362)),
    and `codex`, `cursor_agent`, `gemini_cli`, `claude_acp`, `codex_acp`, `copilot_acp`, `amp_acp`,
@@ -271,9 +278,15 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    process-scoped environment variable** of the Goose process, which Goose reads before its keyring
    or secrets file (base.rs#L88-L92). `GOOSE_DISABLE_KEYRING=1` keeps Goose away from the user's
    system keychain, which `GOOSE_PATH_ROOT` does not isolate; no `secrets.yaml` is written. Every child
-   of Goose would inherit that variable; in the first path Goose has no children (the gateway is
-   HTTP), and any child seen by the supervisor fails the run. The key never appears in arguments,
-   results, recipes, logs or the Goose home.
+   of Goose would inherit that variable. Prevention is disabling every route that spawns children
+   (this section and §9); in the first path Goose should have none, since the gateway is HTTP. The
+   supervisor additionally scans the process table and fails the run if it sees a Goose child, but
+   that is **after-the-fact detection with blind spots** on macOS: it misses short-lived children and
+   children that leave the process group with `setsid`, and any child it does catch already holds
+   the provider key. The key never appears in arguments, results, recipes, logs or the Goose home.
+   The provider credential path is delivered by #523 (v0.2.1); offline steps A and B in §13 use a
+   loopback fixture provider and do not need it, step C and every real Goose run do. Tool
+   credentials (`mcp.*` and similar, §7.6) are a separate, later delivery.
 3. **Plugins and hooks (SRC).** Hooks are loaded **once per Goose process**, from the process's
    current directory, when the agent services are built
    ([agents/services.rs#L566-L567](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/agents/services.rs#L566-L567));
@@ -308,13 +321,35 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    `developer_absent` and `extensions_equal_gateway` (`_goose/unstable/session/extensions/list`),
    `tools_all_gateway` (`_goose/unstable/tools/list`), `config_matches_generated`
    (`_goose/unstable/config/read-all`), `mode_is_approve` (ACP session mode state),
-   `provider_allowlisted`, `no_system_config`, `no_plugins` (item 3), `permission_store_empty`. The
+   `provider_allowlisted`, `no_system_config`, `no_plugins` (item 3), `no_skills` (item 1),
+   `no_slash_commands` (config key `slash_commands` absent, §9.1), `permission_store_empty`. The
+   extension and tool checks are repeated before **every** prompt, not only the first. The
    last matters because in `approve` mode a tool with a stored user permission `AlwaysAllow` is allowed
    without any prompt ([permission/permission_inspector.rs#L161-L170](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/permission/permission_inspector.rs#L161-L170)).
    These methods are in Goose's `unstable` namespace
    ([custom_requests.rs](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose-acp-types/src/custom_requests.rs));
-   the Goose version is pinned per binding partly for that reason.
-6. **Permission answers (SRC; option mapping UPS).** With mode `approve`
+   the Goose version is pinned per binding partly for that reason. The generated config contains, in
+   the shape of upstream test #L2905:
+
+   ```yaml
+   GOOSE_MODE: approve
+   GOOSE_TELEMETRY_ENABLED: false
+   extensions:
+     developer:
+       enabled: false
+       type: builtin
+       name: developer
+   # no other extensions, no slash_commands, no plugins, no SECURITY_* keys
+   ```
+
+   The gateway URL and its bearer token travel in the recipe or in `enabledExtensions` and are
+   persisted in Goose's session store under the Goose home; the token is per binding generation and
+   is revoked by the Host when that generation ends, so a stored copy grants nothing afterwards.
+6. **User text starting with `/` or `!` (SRC + NOT_RUN).** Goose treats a prompt starting with `/` as
+   a command and one starting with `!` as a direct `shell` call (§9.1). The Host refuses such a prompt
+   on the Goose route with `goose_command_prefix` and tells the user; the v0.2.1 allowlist of
+   permitted commands is empty (a later release may allow named ones such as `/compact`).
+7. **Permission answers (SRC; option mapping UPS).** With mode `approve`
    ([GooseMode](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-provider-types/src/goose_mode.rs#L22-L34),
    read from config for new ACP sessions, [new_session.rs#L54](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/acp/server/new_session.rs#L54)),
    every tool Goose wants to run produces `session/request_permission` with options
@@ -325,7 +360,7 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    (those persist in Goose's permission store). The Host never calls `session/set_mode`. **This answer
    is a guard, not the approval.** The user's decision is taken by the OpenBox core when the call
    reaches the gateway, so the same rule covers non-Goose entries.
-7. **Correlation (NOT_RUN).** The gateway's MCP `tools/call` does not carry Goose's ACP `toolCallId`.
+8. **Correlation (NOT_RUN).** The gateway's MCP `tools/call` does not carry Goose's ACP `toolCallId`.
    The authority does not depend on pairing: the OpenBox invocation is created at the gateway with
    its own invocation ID, and the approval binds to that. Pairing `(goose session, tool name,
    canonical-arguments SHA-256)` is used only to show Goose's call ID next to the invocation in
@@ -333,11 +368,11 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    evidence records `goose_call_id: unknown`; nothing fails closed on pairing alone. A call arriving
    at the gateway that the Host did not `allow_once` (e.g. a stale permission) is still subject to
    OpenBox policy and approval.
-8. **Cancellation (SRC + NOT_RUN).** PuPu Stop → `session/cancel` and cancel of that session's open
+9. **Cancellation (SRC + NOT_RUN).** PuPu Stop → `session/cancel` and cancel of that session's open
    invocations. Goose's tool future may drop before the worker finishes; the worker's outcome is
    still recorded (possibly `late`) and never re-dispatched. Register the run identity before any await
    ([GOOSE-005](https://github.com/haoxiang-xu/central-workspace/blob/2c4bb704d121294876b7d13b765daa717981efd3/data/projects/haoxiang-xu--central-workspace/research/agent-harnesses/repos/goose.md#case-goose-005)).
-9. **Goose exit or Host crash (NOT_RUN).** The supervisor kills the Goose process group. Open
+10. **Goose exit or Host crash (NOT_RUN).** The supervisor kills the Goose process group. Open
    invocations become `unknown` unless the worker answers `query`. Session restore and reconciliation
    are #527; a restored session never re-dispatches an `unknown` call by itself.
 
@@ -483,7 +518,8 @@ before dispatch with a typed reason.
 | Bang command: a prompt starting with `!` calls a tool named `shell` | [oi-kit-agent bang_command.rs#L1-L30](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-agent/src/bang_command.rs#L1-L30), first operation in [state_machine_builder.rs#L141-L142](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/agents/state_machine_builder.rs#L141-L142) | whichever `shell` tool exists | With `developer` absent no unprefixed `shell` should exist (gateway tool naming NOT_RUN); a gateway call would still meet OpenBox policy. Negative case `!echo x` |
 | Direct ACP tool call `_goose/unstable/tools/call` | [custom_requests.rs#L100](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose-acp-types/src/custom_requests.rs#L100) | Goose | Only the Host holds the ACP connection and never sends it |
 | Persistent `AlwaysAllow` in the permission store bypasses the prompt in `approve` mode | [permission_inspector.rs#L161-L170](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/permission/permission_inspector.rs#L161-L170) | Goose | `*_always` never chosen; `permission_store_empty` |
-| Skills loaded every session (`SkillOperation(GooseSkillSource)`) | [state_machine_builder.rs#L135-L137](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/agents/state_machine_builder.rs#L135-L137) | Goose context (not execution) | A context route: Goose-discovered skills enter the prompt. First path: Goose home has no skills dir; workspace skills are not on the Goose path until #536 decides how PuPu Skills reach Goose |
+| Skills loaded every session from `<session cwd>/.agents/skills` and `~/.agents/skills` | [state_machine_builder.rs#L135-L137](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/agents/state_machine_builder.rs#L135-L137), [ops_skills.rs#L10-L21](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/agents/state_machine/ops_skills.rs#L10-L21) | Goose context (not execution) | Session cwd is the empty start dir and `HOME` the Goose home (§6.1); `no_skills`. PuPu Skills reach Goose only through #536 |
+| Slash commands: a prompt starting with `/` runs a command (`/clear`, `/compact`, `/goal`, `/grind`, `/status`, `/doctor`, `/prompt`, `/skills`, one per skill, one per configured recipe). A recipe command enables each of the recipe's extensions mid-session and sets the recipe on the session, after the one-time readback | oi-kit [compaction/mod.rs#L528-L531](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-agent/src/compaction/mod.rs#L528-L531), [skills/operation.rs#L277-L300](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-agent/src/skills/operation.rs#L277-L300), recipe commands from config key `slash_commands` ([recipe_slash_command.rs#L15-L37](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/slash_commands/recipe_slash_command.rs#L15-L37)), [ops_recipe.rs#L59-L118](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/agents/state_machine/ops_recipe.rs#L59-L118) | Goose process; recipe commands can add extensions and a recipe `retry` | Generated config has no `slash_commands` (`no_slash_commands`); Host refuses user text starting with `/` (§6.6); extensions readback repeated before every prompt. Negative cases `/grind`, `/clear`, a recipe command |
 | Provider-side built-in tools | final-output operation checks `supports_builtin_tools` | the model provider | Off in provider config or declared per model (#523) |
 | Goose compaction model calls | [state_machine_builder.rs#L142-L168](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/agents/state_machine_builder.rs#L142-L168) | provider | Allowed (Goose owns compaction); counted in usage (#539) |
 
@@ -501,7 +537,8 @@ before dispatch with a typed reason.
 | Provider API traffic | provider config | The only intended egress; endpoint from the binding |
 
 Process descendants: Goose runs in its own process group; Stop and Host shutdown kill the group and
-the supervisor confirms exit. Any child of Goose observed in the first path fails the run. Tool
+the supervisor confirms exit. A Goose child seen by the supervisor's process scan fails the run;
+this is detection with blind spots (short-lived and `setsid` children), not prevention (§6.2). Tool
 workers have their own groups; `shell` children join the invocation's group
 ([GOOSE-006](https://github.com/haoxiang-xu/central-workspace/blob/2c4bb704d121294876b7d13b765daa717981efd3/data/projects/haoxiang-xu--central-workspace/research/agent-harnesses/repos/goose.md#case-goose-006),
 [GOOSE-007](https://github.com/haoxiang-xu/central-workspace/blob/2c4bb704d121294876b7d13b765daa717981efd3/data/projects/haoxiang-xu--central-workspace/research/agent-harnesses/repos/goose.md#case-goose-007)).
@@ -546,7 +583,7 @@ other tickets. "Retain" keeps scope; "rewrite" names the scope change.
 | #519 tool environments | 0.2.1 | rewrite | Adopt §7.1 environment record and §7.3 worker protocol as the starting contract |
 | #522 Goose chat + basic Builder | 0.2.1 | retain, gated | First slice in §13; Builder subset in ADR-0007 §4 |
 | #523 providers via Goose | 0.2.1 | retain | Provider config is part of the binding; provider built-in tools declared (§9) |
-| #525 MCP gateway | 0.2.1 | rewrite | Gateway is the only harness door; add the Goose correlation rule (§6.7) and the §9 inventory as its non-MCP companion |
+| #525 MCP gateway | 0.2.1 | rewrite | Gateway is the only harness door; add the Goose correlation rule (§6.8) and the §9 inventory as its non-MCP companion |
 | #526 invocation facts | 0.2.1 | retain | Store shape from §5; no Goose message copies |
 | #527 recovery | 0.2.1 | retain | Goose `session/load` + invocation query; never re-dispatch Unknown |
 | #539 events/usage | 0.2.1 | retain | Include Goose compaction calls |
@@ -602,7 +639,8 @@ Evidence required (each item tied to the exact artifacts above):
 5. Negative cases: §9 routes each attempted once (default `developer` builtin left enabled, bundled
    builtin requested, plugin in the start dir or Goose home, `/etc/goose/config.yaml` present, an
    inherited `GOOSE_MODE=auto` or `GOOSE_ADDITIONAL_CONFIG_FILES`, a non-allowlisted provider such as
-   `claude_code`, a stored `AlwaysAllow` permission, recipe with `retry`, `!echo x`, a permission request
+   `claude_code` or `azure`, a stored `AlwaysAllow` permission, a skill in the start dir, a
+   `slash_commands` config entry, user prompts `/grind`, `/clear` and `!echo x`, recipe with `retry`, a permission request
    for a non-gateway tool, an ambiguous duplicate call that must still run under its OpenBox
    invocation ID, an unexpected child process of Goose).
 
@@ -636,7 +674,7 @@ Recommendations are marked; work proceeds on the recommendation unless told othe
    v0.2.1 and Goose is offered for Agents without a subagent pool; (b) internal reviewer: ship an opt-in
    "Default (Goose)" without Explore so v0.2.1 has a usable Goose chat, while legacy Default stays the
    default. Either way Default on the legacy route is a #553 cutover blocker until #533 lands.
-2. **Goose mode in the first path.** *Recommended:* `approve` with Host auto-answers (§6.6), user approval
+2. **Goose mode in the first path.** *Recommended:* `approve` with Host auto-answers (§6.7), user approval
    at the OpenBox core. Alternative `auto` relies on the extension readback alone.
 3. **Real-model checkpoint (§13 step C).** Needs a named provider, model and budget from you.
 
