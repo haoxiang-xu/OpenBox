@@ -283,13 +283,18 @@ dependency until #551, and it validates the definition only, it does not execute
      [model_config.rs#L108](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/model_config.rs#L108); [config/base.rs#L1388-L1397](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/base.rs#L1388-L1397));
    - `context_window` → `GOOSE_CONTEXT_LIMIT` ([config/base.rs#L1377-L1386](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/base.rs#L1377-L1386));
    - `output_limit` is the profile's ceiling; it is checked against the provider's model, not sent.
-   Goose names these "default" values and then applies canonical per-model limits
-   ([model_config.rs#L83-L91](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/model_config.rs#L83-L91)), so which value wins is
-   not settled by source reading. **Effective-value verification:** the offline step A of the #522
-   slice runs against a loopback fixture provider and captures the actual request; the
-   `max_tokens`/`max_output_tokens` field on the wire must equal `output_tokens`. Until a binary has
-   passed that capture, preflight refuses with `budget_unverifiable`; a provider/model whose
-   canonical limits are lower than the saved values refuses with `budget_not_preservable`. The keys
+   Precedence, read from source (**SRC**): `GOOSE_MAX_TOKENS` fills `max_tokens` first
+   ([model_config.rs#L108](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/model_config.rs#L108), [oi-kit model.rs#L225-L229](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-provider-types/src/model.rs#L225-L229)),
+   and the canonical per-model limits applied afterwards only fill a value that is still empty
+   ([model_config.rs#L83-L91](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/model_config.rs#L83-L91), [oi-kit model.rs#L174-L183](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-provider-types/src/model.rs#L174-L183)),
+   so the configured output cap wins. `GOOSE_CONTEXT_LIMIT` is passed as the override to the
+   provider's context-limit resolver ([context_limit.rs#L7-L10](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/context_limit.rs#L7-L10);
+   field [oi-kit model.rs#L44-L45](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-provider-types/src/model.rs#L44-L45)). The generated
+   config sets no per-model `max_tokens` that could fill the value earlier. **Runtime confirmation**
+   (AC-070): offline step A captures the actual request against a loopback fixture provider, and its
+   `max_tokens`/`max_output_tokens` field must equal `output_tokens`; until a binary has passed that
+   capture, preflight refuses with `budget_unverifiable`. `budget_not_preservable` means a saved value
+   above what the selected model allows (its canonical output or context limit). The keys
    are process-wide, so one Goose process serves only bindings with the same budgets (in v0.2.2 the
    Flow executor starts one Goose process per distinct Agent-node budget).
 5. **Approve / deny**: in the existing approval UI, backed by the OpenBox core.
