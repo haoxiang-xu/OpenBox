@@ -495,3 +495,19 @@ BC-050 (shared invocation core): every entry (Goose via gateway, direct call, Fl
 SEQ-046: admit → policy → (approval wait, bounded) → intent written → dispatch → outcome written → reply or `late`.
 
 AC-069: the same tool through a direct call and through Goose produces equivalent records; approval expiry, foreign approval, approval reuse across a policy revision, cancel during approval, cancel during execution and a late result are each refused or recorded as specified.
+
+### BC-051..052 / SEQ-047..048 / AC-070..071 — Recipe and Builder on Goose (planned, NOT_RUN)
+
+Tracked by haoxiang-xu/PuPu#550; decision in [ADR-0007](decisions/0007-recipe-execution-on-goose.md), mappings in [recipe-compatibility.md](recipe-compatibility.md). Nothing below is implemented or tested.
+
+BC-051 (Agent node projection and Builder preflight): a Skeleton `schema_version: 2` Agent document with one Agent node projects, per run, into an ephemeral Goose recipe with instructions (bindings already substituted), provider/model, optional `max_turns` and response schema, and `extensions` equal to the per-binding OpenBox gateway only; the projection never contains `retry`, `sub_recipes`, `parameters` or other extensions, has its own digest recorded with the run, and is never stored as a Goose recipe file. Preflight refuses before dispatch with the typed codes in recipe-compatibility.md §4. v1 documents are never rewritten.
+
+SEQ-047: load revision → validate schema version and digest → preflight refusals → resolve bindings → merge user-selected toolkits → freeze binding → project → SEQ-044.
+
+AC-070: golden projections for E1 (Explore) and a v2 single-Agent document; each refusal code once; a v1 document stays byte-identical after a v2 upgrade draft is created; a Goose recipe import with `retry`, `sub_recipes`, foreign extensions or `file` parameters is refused.
+
+BC-052 (Flow executor, v0.2.2): executes Skeleton v1/v2 graphs as an exclusive DAG; selected-only If/Switch; Code nodes in pinned Python environments; Tool Call nodes through the BC-050 core; Workflow Call only from the admitted frozen snapshot; each Agent node is one Goose session through BC-051; never calls a model itself; uncertain node outcomes are `outcome_unknown` and never replayed.
+
+SEQ-048: admit with frozen dependency snapshot → node loop (bind inputs → execute by node type → record outcome) → End output completes the root; Stop stops admission, cancels the current node and records outcomes.
+
+AC-071: E3 (a1→a2 exact text hand-off with two models), E4 (provider-free Workflow with zero model requests, each branch selected once, unselected nodes record nothing) and E5 (pinned revision after a newer publish); Stop and crash at each node type.

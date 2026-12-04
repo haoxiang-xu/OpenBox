@@ -1,0 +1,5 @@
+start start {"legacy_fields": {"outputs": [{"name": "text", "type": "string"}]}}
+a1 agent {"legacy_fields": {"outputs": [{"name": "output", "type": "string"}], "override": {"prompt": "first {{#start.text#}}"}}, "prompt": {"kind": "text", "text": "first {{#start.text#}}"}}
+a2 agent {"legacy_fields": {"outputs": [{"name": "output", "type": "string"}], "override": {"prompt": "{{#a1.output#}} second"}}, "prompt": {"kind": "text", "text": "{{#a1.output#}} second"}}
+end end {"legacy_fields": {}}
+diagnostics: []
