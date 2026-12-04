@@ -72,6 +72,12 @@ runs with the reduced set if the user edits the pool. "Treat shell as read-only"
 gateway still applies `shell`'s approval policy. `images`/`files` inputs map to Goose message content
 only if the provider supports them (#538); otherwise refused when non-empty.
 
+**Not runnable on Goose as stored.** The stored Explore and Default documents carry a `kernel_draft`
+(model `null`) and have not been through PuPu's legacy upgrade, while the projection reads an upgraded
+v1 `kernel` (profile, credential, prompt). Built-ins must first go through the legacy upgrade, which
+asks the user for a kernel choice per Agent node; until then preflight refuses with
+`kernel_not_upgraded`. The projection below shows the result after that upgrade.
+
 Lost or changed: per-tool history optimizers (Goose compacts), `max_iterations` vs Goose `max_turns`
 (turn counting differs), the `context` output (no Goose equivalent: `null` is supplied where a binding
 says `missing: "null"`, otherwise refused; see E3). The projection is only half of the gateway-only
@@ -113,7 +119,8 @@ run through both real producers on 2026-12-03, Python 3.11.7, macOS, no model, s
    keeps the prompt text and the legacy fields; `diagnose_skeleton_draft` reports no diagnostics.
 2. PuPu v0.2.0's real `SkeletonResourceStore.migrate_legacy` → `preview_legacy_upgrade` →
    `apply_legacy_upgrade` on a temporary store, with source trees from `git archive` of PuPu `d100f00`
-   and Unchain `4276d71`, and the kernel choices from PuPu's own upgrade test
+   and Unchain `4276d71`, and kernel choices we supplied as inputs (copied from PuPu's own upgrade test;
+   the upgrade requires the user to pick a kernel per Agent node)
    ([script](evidence/goose-550/upgrade_legacy_chain.py), [output](evidence/goose-550/upgrade_legacy_chain.out.txt)).
    The saved `schema_version: 1` document has, for `a2`:
 
@@ -216,7 +223,7 @@ cutover until resolved; a blocker can only be cleared by delivery or an explicit
 | Explore as a root Agent | yes | yes | n/a | G1 after `shell`/`lsp` are served | blocker until served | E1 |
 | Default (Explore in subagent pool) | yes | yes | n/a | **L** in v0.2.1, G3 | **blocker** until #533 | E2; decision D1 |
 | a1→a2 exact output | yes (textual `{{#a1.output#}}`) | yes (explicit binding, `output`→`message`, `context` hand-off) | n/a | G2 | blocker until #535 | E3 |
-| Kernel profile and auth (`kernel_profile_auth_v1`: `profile.provider/protocol/endpoint/model/credential_ref`, `context_window`, `output_limit`) | model string only | yes | n/a | G1 for allowlisted API providers | blocker for profiles whose provider is not allowlisted | `credential_ref` → OpenBox credential service → Goose process env (architecture §6.2); `protocol`/`endpoint` → Goose provider config; `context_window`/`output_limit` → Goose model config where supported, else shown as dropped; CLI/ACP-backed providers refused |
+| Kernel profile and auth (`kernel_profile_auth_v1`: `profile.provider/protocol/endpoint/model/credential_ref`, `context_window`, `output_limit`) | model string only | yes (after legacy upgrade; `kernel_draft` refused) | n/a | G1 for `openai`/`anthropic` with API key (#523) | blocker for profiles whose provider is not allowlisted | `credential_ref` → OpenBox provider-credential path → Goose process env (architecture §6.2; delivered by #523, v0.2.1; needed for any real Goose run, not for the offline steps); `protocol`/`endpoint` → Goose provider config; `context_window`/`output_limit` → Goose model config where supported, else shown as dropped; CLI/ACP-backed providers refused |
 | Structured output (`kernel.json_schema`, `structured_output_v1`) | no | yes | n/a | G1 | — | → Goose recipe `response.json_schema` (final-output tool); providers without support refused (Goose's own unsupported-message path) |
 | Typed required/default params | Start outputs only (`text/images/files`) | Start outputs | closed `input_schema` | G2 | blocker until #535 | Goose params are strings; not used |
 | Provider-free Start→End | no (needs ≥1 Agent) | no (needs Agent) | yes | G2, zero model requests | blocker until #535 | E4 |
@@ -242,7 +249,9 @@ cutover until resolved; a blocker can only be cleared by delivery or an explicit
 No schema change in v0.2.1. PuPu's store validates documents with `unchain.skeleton`
 ([skeleton_resource_store.py#L18-L30](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/skeleton_resource_store.py#L18-L30)),
 so a new schema version would need a validator owner outside Unchain first. v0.2.1 therefore keeps
-`schema_version: 1` documents unchanged and records the engine choice next to them.
+`schema_version: 1` documents unchanged and records the engine choice next to them. Validation in
+v0.2.1 still goes through `unchain.skeleton` inside PuPu's store; that is an allowed transitional
+dependency until #551, and it validates the definition only, it does not execute it.
 
 1. **Create**: Builder "New Agent" creates an ordinary v1 Agent draft (Start→Agent→End + toolkit pool,
    Agent node with its v1 `kernel`). Choosing "Goose" writes an **engine binding record** in the PuPu
@@ -256,7 +265,9 @@ so a new schema version would need a validator owner outside Unchain first. v0.2
    `unsupported_node:<type>`, `multiple_agent_nodes`, `subagent_pool_unsupported`,
    `hooks_pool_unsupported`, `tool_unavailable:<names>`, `context_required` (a `context` binding with
    `missing: "error"`), `attachments_unsupported`, `provider_not_allowlisted`, `engine_binding_missing`,
-   `engine_binding_stale`, and every goose-architecture.md §6.5 check.
+   `engine_binding_stale`, `kernel_not_upgraded` (the Agent node still has a `kernel_draft` instead of an
+   upgraded `kernel`), `goose_command_prefix`, and every goose-architecture.md §6.5 check (including
+   `developer_absent`, `provider_allowlisted`, `no_skills`, `no_slash_commands`).
 4. **Run**: v1 `kernel` → projection (E1 shape; `kernel.profile` → provider/model, `credential_ref` →
    credential service, `prompt` → instructions with bindings substituted, `max_iterations` →
    `max_turns`, `json_schema` → `response.json_schema`) → `goose acp` session → gateway → invocation
