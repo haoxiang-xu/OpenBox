@@ -1,0 +1,37 @@
+name: H08-B0 producer samples
+
+# Regenerates the fixed Unchain producer samples from the pinned public
+# Unchain commit and requires byte-identical output (haoxiang-xu/PuPu#510).
+on:
+  pull_request:
+    paths:
+      - .github/workflows/handoff-samples.yml
+      - crates/openbox-handoff/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: haoxiang-xu/unchain
+          ref: 9fa24966c26937cb47ff45838935c105408d8b08
+          path: unchain-producer
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Regenerate and compare
+        run: |
+          set -euo pipefail
+          out=$(mktemp -d)
+          python3 -I crates/openbox-handoff/fixtures/generate_unchain_samples.py unchain-producer "$out"
+          diff -r "$out" crates/openbox-handoff/fixtures/unchain-9fa2496

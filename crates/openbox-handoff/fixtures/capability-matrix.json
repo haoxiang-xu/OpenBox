@@ -1,0 +1,68 @@
+{
+  "schema": "openbox.handoff.capability_matrix.v1",
+  "statuses": [
+    "representable",
+    "wire_verified",
+    "unsupported",
+    "unknown"
+  ],
+  "targets": [
+    {
+      "content": {
+        "assistant_text": "representable",
+        "attachment": "unknown",
+        "execution_authority": "unsupported",
+        "framing_text": "wire_verified",
+        "interaction": "unknown",
+        "native_tool_replay": "unsupported",
+        "run_interrupted": "representable",
+        "tool_exchange": "representable",
+        "tool_unfinished": "representable",
+        "tool_unknown_outcome": "representable",
+        "user_text": "representable"
+      },
+      "pinned": "codex-acp 2.12.1 + codex-cli 0.172.0",
+      "target": "codex-acp",
+      "wire": "acp.session_prompt.text_blocks"
+    },
+    {
+      "content": {
+        "assistant_text": "representable",
+        "attachment": "unknown",
+        "execution_authority": "unsupported",
+        "framing_text": "wire_verified",
+        "interaction": "unknown",
+        "native_tool_replay": "unsupported",
+        "run_interrupted": "representable",
+        "tool_exchange": "representable",
+        "tool_unfinished": "representable",
+        "tool_unknown_outcome": "representable",
+        "user_text": "representable"
+      },
+      "pinned": "Claude ACP 0.113.0 + pinned Claude CLI",
+      "target": "claude-acp",
+      "wire": "acp.session_prompt.text_blocks"
+    },
+    {
+      "content": {
+        "assistant_text": "representable",
+        "attachment": "unknown",
+        "execution_authority": "unsupported",
+        "framing_text": "representable",
+        "interaction": "unknown",
+        "native_tool_replay": "unsupported",
+        "run_interrupted": "representable",
+        "tool_exchange": "representable",
+        "tool_unfinished": "representable",
+        "tool_unknown_outcome": "representable",
+        "user_text": "representable"
+      },
+      "pinned": "openbox-native (codex/openbox-native-cp41 line)",
+      "target": "openbox-native",
+      "wire": "openbox.native.messages.text"
+    }
+  ],
+  "wire_verified_evidence": {
+    "framing_text": "AC-056: text session/prompt blocks accepted by both pinned ACP CLIs (carrier only, not history semantics)"
+  }
+}
