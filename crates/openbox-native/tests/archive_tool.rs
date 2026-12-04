@@ -503,11 +503,18 @@ async fn a_read_reusing_a_history_call_id_is_refused_before_lookup() {
     let mut fixture = Fixture::start(vec![reuse]).await;
     let report = fixture
         .model()
-        .run_turn(&history, "Hash the code word from my first message.", &CancellationToken::new(), allow)
+        .run_turn(
+            &history,
+            "Hash the code word from my first message.",
+            &CancellationToken::new(),
+            allow,
+        )
         .await;
     assert!(matches!(
         report.result,
-        Err(RunError::ModelOutput("tool call identity repeats an earlier call"))
+        Err(RunError::ModelOutput(
+            "tool call identity repeats an earlier call"
+        ))
     ));
     assert!(report.archive_reads.is_empty());
     assert_eq!(report.transcript, history);
