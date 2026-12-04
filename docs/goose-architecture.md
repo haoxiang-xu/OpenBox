@@ -89,7 +89,7 @@ flowchart LR
     core[Invocation core<br/>policy, approval, cancel, receipt, Unknown]
     gw[MCP gateway<br/>per binding, versioned]
     store[(Invocation / receipt /<br/>interaction store #526)]
-    sup[Process supervisor<br/>in-Host; children exit on stdin EOF<br/>if the Host dies]
+    sup[Process supervisor<br/>in-Host; after a Host crash children<br/>are expected to exit on stdin EOF NOT_RUN]
     svc[Host services<br/>workspace, artifacts, credentials,<br/>interaction, process]
     cred[Credential service<br/>SecretRef resolution]
     acp[Goose adapter<br/>ACP client]
@@ -392,12 +392,16 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
      groups, waits, and records each group as `exited` only after it observed the exit.
    - *Host hard crash (SIGKILL, panic abort, power loss):* nothing inside the Host runs. The lifecycle
      contract that still holds is **stdin EOF**: the Host owns the write end of each child's stdin, and
-     the kernel closes it when the Host dies. `goose acp` serves ACP on stdin and its serve loop ends at
-     EOF ([acp/server.rs#L2705-L2723](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/acp/server.rs#L2705-L2723), **SRC**);
-     whether the process then exits promptly with a provider request or tool future in flight is
-     **NOT_RUN** and is a required #522 test. OpenBox's own Python and Rust workers must exit on stdin
-     EOF (worker protocol rule, §7.3) and kill their own invocation process groups first. Children
-     that left the group (`setsid`) or ignore EOF are not covered.
+     the kernel closes it when the Host dies. `goose acp` reads ACP from stdin
+     ([acp/server.rs#L2705-L2723](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/acp/server.rs#L2705-L2723), **SRC**: only the
+     wiring); whether its serve loop ends at EOF depends on the external `agent-client-protocol` crate
+     and on process shutdown, and whether the process then exits promptly with a provider request or
+     tool future in flight is **NOT_RUN**. Both are required #522 tests. OpenBox's own Python and Rust
+     workers must exit on stdin EOF (worker protocol rule, §7.3): a stdin watcher that runs
+     independently of tool execution, so a worker blocked inside a tool call still notices EOF,
+     cancels its invocations, kills their process groups and exits. The Host creates every child's
+     stdin pipe close-on-exec, so no sibling process inherits the write end and keeps EOF from
+     arriving. Children that left the group (`setsid`) or ignore EOF are not covered.
    - *Next Host start (NOT_RUN):* before writing its own state the Host records, per binding
      generation, each child's PID, process-group ID, start time and binary digest. On restart it looks
      for those exact processes; any still running is signalled and its exit confirmed. If a process
@@ -459,8 +463,10 @@ Same protocol for Python and Rust workers. One worker process per environment pe
 | `cancel` | Host → worker | `invocation_id`; worker replies with a final `outcome` or `cancelled` |
 | `query` | Host → worker | `invocation_id`; reply: `running\|completed\|failed\|cancelled\|unknown_to_worker` |
 
-Lifecycle rule: a worker that reads EOF on stdin cancels its open invocations, kills their process
-groups and exits; the Host owns the write end of that pipe, so a dead Host closes it.
+Lifecycle rule: every worker runs a stdin watcher independent of tool execution (a dedicated thread
+or task that never blocks on a tool call). When it sees EOF the worker cancels its open invocations,
+kills their process groups and exits. The Host owns the write end of that pipe and creates it
+close-on-exec, so a dead Host closes it and no sibling keeps it open.
 
 Typed errors: `invalid_arguments`, `denied`, `unavailable`, `timeout`, `cancelled`, `host_service_failed`,
 `internal`. A worker that dies after `invoke` and before `outcome` leaves the invocation **Unknown**; the
