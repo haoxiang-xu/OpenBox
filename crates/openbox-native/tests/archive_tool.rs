@@ -528,11 +528,11 @@ async fn a_read_reusing_a_history_call_id_is_refused_before_lookup() {
     assert_eq!(fixture.chats().len(), 1);
 }
 
-/// A long archived message (the code word plus `filler` characters) and
-/// enough later turns to push it out of the view.
-fn long_history(filler: usize) -> Vec<Value> {
+/// A long archived message (the code word plus `filler`) and enough later
+/// turns to push it out of the view.
+fn long_history(filler: &str) -> Vec<Value> {
     let mut history = vec![
-        json!({"role": "user", "content": format!("Remember this code word: {CODE_WORD}. {}", "z".repeat(filler))}),
+        json!({"role": "user", "content": format!("Remember this code word: {CODE_WORD}. {filler}")}),
         json!({"role": "assistant", "content": "Noted."}),
     ];
     for turn in 0..12 {
@@ -543,56 +543,86 @@ fn long_history(filler: usize) -> Vec<Value> {
     history
 }
 
-/// Reads archived message 0 with `limit`; after a `page_too_large` refusal it
-/// retries with a quarter of that limit.
-fn greedy_read(limit: u64) -> Script {
-    Box::new(move |request| {
-        let meta = marker(request).expect("trimmed view");
-        let tools = request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| m["role"] == "tool")
-            .count();
-        let refused = tools > 0 && last_tool_content(request)["error"] == "page_too_large";
-        call(
-            &format!("read-{tools}"),
-            "context_archive_read",
-            json!({"archive_id": meta["archive_id"], "source_id": source_id(&meta, 0), "offset": 0,
-                   "limit": if refused { limit / 4 } else { limit }}),
-        )
-    })
+/// A scripted model that reads archived message 0 while the reader is offered
+/// and it has reads left, starting at `limit` and dividing it by `shrink`
+/// after each `page_too_large`; then it hashes the code word and answers with
+/// the digest it is given.
+fn adaptive(max_reads: usize, limit: u64, shrink: u64) -> Vec<Script> {
+    (0..max_reads + 2)
+        .map(|_| -> Script {
+            Box::new(move |request| {
+                let messages = request["messages"].as_array().unwrap();
+                let last = messages.last().unwrap();
+                if last["role"] == "tool" && last["content"].as_str().unwrap().len() == 64 {
+                    return answer(&format!("BOX-{}", last["content"].as_str().unwrap()));
+                }
+                let pages: Vec<Value> = messages
+                    .iter()
+                    .filter(|m| m["role"] == "tool")
+                    .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap())
+                    .collect();
+                let refusals = pages.iter().filter(|p| p["error"] == "page_too_large").count() as u32;
+                if offered(request).contains(&"context_archive_read".to_owned()) && pages.len() < max_reads {
+                    let meta = marker(request).unwrap();
+                    return call(
+                        &format!("read-{}", pages.len()),
+                        "context_archive_read",
+                        json!({"archive_id": meta["archive_id"], "source_id": source_id(&meta, 0), "offset": 0,
+                               "limit": (limit / shrink.pow(refusals)).max(1)}),
+                    );
+                }
+                call("hash-1", "sha256_text", json!({"text": CODE_WORD}))
+            })
+        })
+        .collect()
 }
 
-fn hash_code_word() -> Script {
-    Box::new(|request| {
-        let found = request["messages"]
-            .as_array()
-            .unwrap()
+async fn adaptive_run(
+    window: u32,
+    filler: &str,
+    max_reads: usize,
+    shrink: u64,
+) -> openbox_native::RunReport {
+    let fixture = Fixture::start(adaptive(max_reads, 4_096, shrink)).await;
+    let report = fixture
+        .model_with(window)
+        .run_turn(
+            &long_history(filler),
+            "Hash the code word.",
+            &CancellationToken::new(),
+            allow,
+        )
+        .await;
+    let budget = u64::from(
+        fixture
+            .model_with(window)
+            .context_budget()
+            .available_input_tokens,
+    );
+    assert!(
+        report
+            .turns
             .iter()
-            .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains(CODE_WORD));
-        assert!(found, "no page carried the code word");
-        call("hash-1", "sha256_text", json!({"text": CODE_WORD}))
-    })
+            .all(|t| t.estimated_input_tokens <= budget)
+    );
+    report
 }
 
 #[tokio::test]
 async fn m1_reads_that_would_overflow_the_window_are_refused_not_fatal() {
-    for (window, reads) in [(8_192u32, 4usize), (4_096, 4)] {
-        let mut script: Vec<Script> = (0..reads).map(|_| greedy_read(4_096)).collect();
-        script.push(hash_code_word());
-        script.push(final_from_digest());
-        let mut fixture = Fixture::start(script).await;
-        let report = fixture
-            .model_with(window)
-            .run_turn(
-                &long_history(3_900),
-                "Hash the code word from my first message.",
-                &CancellationToken::new(),
-                allow,
-            )
-            .await;
-        let expected = format!("BOX-{}", digest(CODE_WORD));
+    let expected = format!("BOX-{}", digest(CODE_WORD));
+    let ascii = "z".repeat(3_900);
+    let han = "记".repeat(3_900);
+    for (window, filler, shrink) in [
+        (8_192u32, &ascii, 4u64),
+        (4_096, &ascii, 4),
+        // Acceptance pass 2 inputs (M1b), halving after each refusal.
+        (3_629, &ascii, 2),
+        (3_666, &ascii, 2),
+        (3_111, &han, 2),
+        (4_406, &han, 2),
+    ] {
+        let report = adaptive_run(window, filler, 4, shrink).await;
         assert_eq!(
             report.result.as_deref().ok(),
             Some(expected.as_str()),
@@ -601,30 +631,48 @@ async fn m1_reads_that_would_overflow_the_window_are_refused_not_fatal() {
             report.archive_reads
         );
         let errors: Vec<_> = report.archive_reads.iter().map(|r| r.error).collect();
-        // Every lookup either returned a page or a paired refusal; at 4096
-        // the second full page cannot fit and must be refused.
         assert!(
             errors
                 .iter()
                 .all(|e| matches!(e, None | Some("page_too_large"))),
             "window {window}: {errors:?}"
         );
-        if window == 4_096 {
-            assert!(errors.contains(&Some("page_too_large")), "{errors:?}");
+    }
+    // The refusal path itself is exercised: at 3000 a full page is refused
+    // and the smaller retry completes the task.
+    let report = adaptive_run(3_000, &ascii, 4, 2).await;
+    assert_eq!(report.result.as_deref().ok(), Some(expected.as_str()));
+    assert!(
+        report
+            .archive_reads
+            .iter()
+            .any(|r| r.error == Some("page_too_large"))
+    );
+    assert!(report.archive_reads.iter().any(|r| r.error.is_none()));
+}
+
+/// Acceptance pass 2 sweep: three kinds of archived content, windows from
+/// 3000 to 9993 in steps of 37, one or four reads. No read sequence may push
+/// the run past its window. About a minute; run with `--ignored`, as the
+/// `archive-mutation` CI job does.
+#[tokio::test]
+#[ignore = "slow sweep; run explicitly"]
+async fn m1b_no_read_sequence_exceeds_the_window() {
+    let expected = format!("BOX-{}", digest(CODE_WORD));
+    let fillers = ["z".repeat(3_900), "记".repeat(3_900), "\u{1}".repeat(3_900)];
+    for filler in &fillers {
+        for window in (3_000u32..10_000).step_by(37) {
+            for reads in [1, 4] {
+                let report = adaptive_run(window, filler, reads, 2).await;
+                assert_eq!(
+                    report.result.as_deref().ok(),
+                    Some(expected.as_str()),
+                    "window {window} reads {reads}: {:?} {:?}",
+                    report.result,
+                    report.archive_reads
+                );
+            }
         }
-        let budget = u64::from(
-            fixture
-                .model_with(window)
-                .context_budget()
-                .available_input_tokens,
-        );
-        assert!(
-            report
-                .turns
-                .iter()
-                .all(|t| t.estimated_input_tokens <= budget)
-        );
-        assert_eq!(fixture.chats().len(), reads + 2);
     }
 }
 
@@ -702,7 +750,7 @@ async fn m4_a_superseded_archive_in_the_same_run_is_expired() {
     let report = fixture
         .model_with(6_144)
         .run_turn(
-            &long_history(3_000),
+            &long_history(&"z".repeat(3_000)),
             "Hash the code word from my first message.",
             &CancellationToken::new(),
             allow,
@@ -738,6 +786,36 @@ async fn a_read_call_id_over_256_bytes_is_refused() {
     assert!(matches!(
         report.result,
         Err(RunError::ModelOutput("unexpected tool or call identity"))
+    ));
+    assert!(report.archive_reads.is_empty());
+    assert_eq!(report.transcript, history);
+    assert_eq!(fixture.chats().len(), 1);
+}
+
+#[tokio::test]
+async fn an_oversized_read_proposal_is_refused_before_lookup() {
+    let big: Script = Box::new(|request| {
+        let meta = marker(request).unwrap();
+        call(
+            "read-1",
+            "context_archive_read",
+            json!({"archive_id": meta["archive_id"], "source_id": "s".repeat(600), "offset": 0, "limit": 8}),
+        )
+    });
+    let mut fixture = Fixture::start(vec![big]).await;
+    let history = history();
+    let report = fixture
+        .model()
+        .run_turn(
+            &history,
+            "Hash the code word from my first message.",
+            &CancellationToken::new(),
+            allow,
+        )
+        .await;
+    assert!(matches!(
+        report.result,
+        Err(RunError::ModelOutput("archive read proposal too large"))
     ));
     assert!(report.archive_reads.is_empty());
     assert_eq!(report.transcript, history);

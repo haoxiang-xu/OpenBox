@@ -45,6 +45,10 @@ MUTATIONS = [
     ("archive_tool.rs", "page appended without a budget check (review M1)",
      "Ok((content, _, _)) if !fits(&content.to_string()) => {",
      "Ok((content, _, _)) if false && !fits(&content.to_string()) => {"),
+    ("lib.rs", "reader offered without reserving a worst-case read exchange (review M1b)",
+     "let offer = self.plan(&worst, both).is_ok();", "let offer = true;"),
+    ("lib.rs", "oversized read proposals accepted (review S9)",
+     "return Err(RunError::ModelOutput(\"archive read proposal too large\"));", "{}"),
 ]
 
 

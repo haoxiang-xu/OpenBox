@@ -187,10 +187,8 @@ pub(crate) fn lookup(
         let page = archive.page(&arguments.source_id, offset, arguments.limit as usize)?;
         let mut content = serde_json::to_value(&page).map_err(|_| ContextError::InvalidPage)?;
         // `message` repeats a whole-message page as an object; the text
-        // already carries it, so drop it to keep the result small.
-        if let Some(object) = content.as_object_mut() {
-            object.remove("message");
-        }
+        // already carries it. Keep the v1 key, always null, to stay small.
+        content["message"] = Value::Null;
         content["call_id"] = json!(call_id);
         Ok((content, page.sha256.clone(), page.next_offset))
     });

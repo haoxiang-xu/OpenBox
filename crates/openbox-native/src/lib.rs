@@ -373,8 +373,19 @@ impl NativeModel {
                     sha_definition.clone(),
                     archive_tool::definition(&"0".repeat(64)),
                 ])?;
+                let sha_only = (messages, estimate, archive);
                 (messages, estimate, archive) = self.plan(&transcript, both)?;
-                if let Some(id) = &archive {
+                // Offer the reader only while one more worst-case read
+                // exchange (ending in a refusal) and the SHA-256 reserve
+                // still fit. Otherwise the run moves on with `sha256_text`.
+                let mut worst = transcript.clone();
+                worst.extend(context::read_reserve());
+                worst.extend(context::effect_reserve());
+                let offer = self.plan(&worst, both).is_ok();
+                if !offer {
+                    (messages, estimate, archive) = sha_only;
+                }
+                if let Some(id) = archive.as_ref().filter(|_| offer) {
                     tools.push(
                         Tool::new(archive_tool::NAME)
                             .with_description(archive_tool::DESCRIPTION)
@@ -391,7 +402,13 @@ impl NativeModel {
                     }
                 }
             }
-            archive_tool::grant(&mut execution, MODEL_ACTOR, archive.as_deref());
+            archive_tool::grant(
+                &mut execution,
+                MODEL_ACTOR,
+                snapshot
+                    .as_ref()
+                    .map(|s: &archive_tool::Snapshot| s.archive_id.as_str()),
+            );
             let response = self
                 .request(
                     ChatRequest::new(messages).with_tools(tools),
@@ -409,6 +426,11 @@ impl NativeModel {
             }
             if call.call_id.is_empty() || call.call_id.len() > 256 {
                 return Err(RunError::ModelOutput("unexpected tool or call identity"));
+            }
+            if response.first_text().unwrap_or_default().len() > context::MAX_READ_PROPOSAL_BYTES
+                || call.fn_arguments.to_string().len() > context::MAX_READ_PROPOSAL_BYTES
+            {
+                return Err(RunError::ModelOutput("archive read proposal too large"));
             }
             if snapshot.is_none() {
                 // Not offered: there is no archive for this view.

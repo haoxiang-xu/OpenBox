@@ -47,7 +47,8 @@ pub(crate) fn tool_result(call_id: &str, content: &str) -> Value {
 
 /// Placeholder for the SHA-256 exchange every run must still make after its
 /// archive reads: one call with a 256-byte argument and its 64-hex result.
-/// Used only to check that a read page leaves room for it.
+/// It is a policy reserve, not an upper bound: a larger SHA-256 proposal is
+/// still checked before approval and fails the run without executing.
 pub(crate) fn effect_reserve() -> [Value; 2] {
     const ID: &str = "openbox-effect-reserve";
     [
@@ -56,6 +57,27 @@ pub(crate) fn effect_reserve() -> [Value; 2] {
             "function": {"name": openbox_execution::sha256::NAME, "arguments": {"text": "x".repeat(256)}},
         }]}),
         tool_result(ID, &"0".repeat(64)),
+    ]
+}
+
+/// Largest archive read proposal a run accepts: assistant text and the
+/// serialized arguments are each at most this many bytes, the call ID at most
+/// 256. A larger read proposal fails the run before it enters the transcript.
+pub(crate) const MAX_READ_PROPOSAL_BYTES: usize = 512;
+
+/// Worst case of one more archive read exchange that ends in a refusal: the
+/// largest accepted read proposal plus the largest refusal result. The reader
+/// is only offered while this and `effect_reserve` both still fit, so no read
+/// or refusal can push the run past its window.
+pub(crate) fn read_reserve() -> [Value; 2] {
+    let id = "r".repeat(256);
+    [
+        json!({"role": "assistant", "content": "x".repeat(MAX_READ_PROPOSAL_BYTES), "tool_calls": [{
+            "id": id, "type": "function",
+            "function": {"name": "context_archive_read",
+                         "arguments": {"pad": "x".repeat(MAX_READ_PROPOSAL_BYTES)}},
+        }]}),
+        tool_result(&id, &"x".repeat(512)),
     ]
 }
 
