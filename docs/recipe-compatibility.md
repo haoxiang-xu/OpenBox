@@ -223,7 +223,7 @@ cutover until resolved; a blocker can only be cleared by delivery or an explicit
 | Explore as a root Agent | yes | yes | n/a | G1 after `shell`/`lsp` are served | blocker until served | E1 |
 | Default (Explore in subagent pool) | yes | yes | n/a | **L** in v0.2.1, G3 | **blocker** until #533 | E2; decision D1 |
 | a1→a2 exact output | yes (textual `{{#a1.output#}}`) | yes (explicit binding, `output`→`message`, `context` hand-off) | n/a | G2 | blocker until #535 | E3 |
-| Kernel profile and auth (`kernel_profile_auth_v1`: `profile.provider/protocol/endpoint/model/credential_ref`, `context_window`, `output_limit`) | model string only | yes (after legacy upgrade; `kernel_draft` refused) | n/a | G1 for `openai`/`anthropic` with API key (#523) | blocker for profiles whose provider is not allowlisted | `credential_ref` → OpenBox provider-credential path → Goose process env (architecture §6.2; delivered by #523, v0.2.1; needed for any real Goose run, not for the offline steps); `protocol`/`endpoint` → Goose provider config; `context_window`/`output_limit` → Goose model config where supported, else shown as dropped; CLI/ACP-backed providers refused |
+| Kernel profile and auth (`kernel_profile_auth_v1`: `profile.provider/protocol/endpoint/model/credential_ref`, `context_window`, `output_limit`) | model string only | yes (after legacy upgrade; `kernel_draft` refused) | n/a | G1 for `openai`/`anthropic` with API key (credential path: proposed #523 scope change) | blocker for profiles whose provider is not allowlisted | `credential_ref` → OpenBox provider-credential path → Goose process env (architecture §6.2; proposed as a #523 scope change (v0.2.1), pending Codex's agreement; needed for any real Goose run, not for the offline steps); `protocol`/`endpoint` → Goose provider config; `context_window`/`output_limit` → Goose model config where supported, else shown as dropped; CLI/ACP-backed providers refused |
 | Structured output (`kernel.json_schema`, `structured_output_v1`) | no | yes | n/a | G1 | — | → Goose recipe `response.json_schema` (final-output tool); providers without support refused (Goose's own unsupported-message path) |
 | Typed required/default params | Start outputs only (`text/images/files`) | Start outputs | closed `input_schema` | G2 | blocker until #535 | Goose params are strings; not used |
 | Provider-free Start→End | no (needs ≥1 Agent) | no (needs Agent) | yes | G2, zero model requests | blocker until #535 | E4 |
@@ -267,7 +267,7 @@ dependency until #551, and it validates the definition only, it does not execute
    `missing: "error"`), `attachments_unsupported`, `provider_not_allowlisted`, `engine_binding_missing`,
    `engine_binding_stale`, `kernel_not_upgraded` (the Agent node still has a `kernel_draft` instead of an
    upgraded `kernel`), `goose_command_prefix`, and every goose-architecture.md §6.5 check (including
-   `developer_absent`, `provider_allowlisted`, `no_skills`, `no_slash_commands`).
+   `developer_absent`, `provider_allowlisted`, `no_custom_providers`, `no_skills`, `no_slash_commands`).
 4. **Run**: v1 `kernel` → projection (E1 shape; `kernel.profile` → provider/model, `credential_ref` →
    credential service, `prompt` → instructions with bindings substituted, `max_iterations` →
    `max_turns`, `json_schema` → `response.json_schema`) → `goose acp` session → gateway → invocation
