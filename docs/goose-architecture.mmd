@@ -1,0 +1,75 @@
+flowchart LR
+  subgraph PuPu["PuPu (UI owner)"]
+    chat[Chat view]
+    builder[Agent Builder<br/>Skeleton documents]
+    approvals[Approval / question UI]
+    evidence[Evidence and usage views]
+  end
+  tui[OpenTUI / headless client]
+  ext[External event source<br/>file watcher, webhook]
+
+  subgraph Host["OpenBox Host (execution owner)"]
+    api[Client API<br/>capabilities, start, stop, query, subscribe]
+    admit[Admission + binding freeze<br/>harness, env revisions, policy revision]
+    inbox[Listener inbox<br/>verify, dedupe, filter, admit]
+    flow[Flow executor<br/>Skeleton Workflow v0.2.2 #535]
+    core[Invocation core<br/>policy, approval, cancel, receipt, Unknown]
+    gw[MCP gateway<br/>per binding, versioned]
+    store[(Invocation / receipt /<br/>interaction store #526)]
+    sup[Process supervisor<br/>in-Host; after a Host crash children<br/>are expected to exit on stdin EOF NOT_RUN]
+    svc[Host services<br/>workspace, artifacts, credentials,<br/>interaction, process]
+    cred[Credential service<br/>SecretRef resolution]
+    acp[Goose adapter<br/>ACP client]
+  end
+
+  subgraph Goose["goose acp (reasoning owner)"]
+    loop[Agent loop]
+    prov[Providers]
+    sess[(Native session +<br/>compaction)]
+    gclient[MCP client]
+    plat["Platform extensions (off)<br/>developer, summon, scheduler, ..."]
+    hooks["Plugin hooks (off)"]
+    retry["Recipe retry shell (off)"]
+  end
+
+  subgraph Py["Python tool environment (pinned)"]
+    pyw[Python worker<br/>retained toolkits]
+  end
+  subgraph Rs["Rust tool environment (pinned)"]
+    rsw[Rust worker binaries]
+  end
+  other[Codex ACP / Claude ACP<br/>other qualified harnesses]
+
+  chat --> api
+  builder --> api
+  tui --> api
+  ext --> inbox
+  api --> admit
+  inbox --> admit
+  admit --> acp
+  admit --> flow
+  admit -->|direct tool call, no model| core
+  flow -->|tool_call / code node| core
+  flow -->|agent node| acp
+  acp <-->|ACP stdio| loop
+  admit --> other
+  loop --> prov
+  cred -.->|provider key as process env| prov
+  cred -.->|per-invocation secrets| svc
+  prov -->|HTTPS, allowlisted API provider| llm[(Model provider API)]
+  loop --> sess
+  loop --> gclient
+  gclient -->|MCP| gw
+  other -->|MCP| gw
+  gw --> core
+  core --> pyw
+  core --> rsw
+  pyw -.-> svc
+  rsw -.-> svc
+  core --> store
+  core -.->|approval / question| approvals
+  sup -.-> loop
+  sup -.-> pyw
+  sup -.-> rsw
+  store -.-> evidence
+  sess -.->|native history| evidence
