@@ -6,6 +6,13 @@
 - Evidence and real mappings: [recipe-compatibility.md](../recipe-compatibility.md)
 - Joint #522 start gate: [goose-522-readiness.md](../goose-522-readiness.md)
 
+**Scope (owner direction, 2026-12-04; [#555](https://github.com/haoxiang-xu/PuPu/issues/555#issuecomment-7420169832)).**
+Goose runs only in PuPu **dev mode**, behind an explicit switch, with its own dev profile and binding.
+Every Builder definition, Recipe, Workflow, Explore, Default, hooks pool and chat feature keeps its
+current route for normal use and is not reduced. "Refused" below always means refused **for the dev
+Goose experiment**; the same definition still runs normally on its current route. "Supported on
+Goose" describes the dev experiment, not a production switch (#553).
+
 ## Context
 
 PuPu has two definition families, not one: the legacy `.recipe` JSON (a single chain of Agents,
@@ -39,7 +46,7 @@ It has no graph, no typed ports, no deterministic branch and no revision pin.
    pinned Workflow Call execute in the Flow executor (#535, v0.2.2). Each Agent node is one Goose
    session; the executor never runs an Agent loop, never compacts, and never turns a branch into a
    prompt. Provider-free Workflows make zero model requests.
-4. **Versioning.** v0.2.1 changes no schema: Goose Agents are ordinary `schema_version: 1` documents,
+4. **Versioning.** v0.2.1 changes no schema: dev-experiment Goose Agents are ordinary `schema_version: 1` documents,
    and the engine choice is a PuPu-store engine binding record keyed by resource ID and draft digest
    (#522), because PuPu's store validates documents with `unchain.skeleton` and a new version needs a
    validator owner outside Unchain first. In v0.2.2 #535 introduces `schema_version: 2`, which replaces
@@ -49,10 +56,10 @@ It has no graph, no typed ports, no deterministic branch and no revision pin.
    editable throughout. Conversions create new drafts and revisions; nothing rewrites a published
    revision. `schema_version` is the format; the immutable pin is
    `(workflow_id, revision_id, definition_digest)`.
-5. **First stage (v0.2.1, #522)** supports on Goose only Agent documents with one Agent node,
+5. **Dev experiment (v0.2.1, #522)** runs on Goose only Agent documents with one Agent node,
    Start→Agent→End, a toolkit pool whose tools the gateway actually serves, and no subagent pool,
-   hooks pool, branch, Code, Tool Call, Skill Read or Workflow Call. Anything else is refused before
-   dispatch with a typed reason and may be run on the legacy route by explicit user choice.
+   hooks pool, branch, Code, Tool Call, Skill Read or Workflow Call. Anything else is refused for the
+   dev experiment before dispatch with a typed reason; it keeps running on its current route.
 6. **No silent rerouting.** A failed or Unknown Goose operation is never re-run on Unchain. An active
    run never changes engine. A new engine/environment/policy binding never inherits approvals or
    credentials.
@@ -79,9 +86,9 @@ It has no graph, no typed ports, no deterministic branch and no revision pin.
   Flow executor, `schema_version: 2` and its non-Unchain validator; #533 adds delegation for subagent pools;
   #536 the Skills service for `skill_read`; hooks pools need their own design in #535 (§6 of the
   compatibility page) and are refused until then.
-- The built-in Default agent attaches an Explore subagent pool, so Default as shipped is not on the
-  Goose route before #533. Whether v0.2.1 offers an opt-in Goose variant without Explore is open
-  (D1). Default on the legacy route, the hooks pool and memory (#531) are **cutover blockers for
-  #553**, not only v0.2.1 refusals.
+- The built-in Default agent attaches an Explore subagent pool, so Default as shipped cannot run in
+  the dev Goose experiment before #533; it keeps its current route for everyone. Default, the hooks
+  pool and memory (#531) are listed as items a future production cutover (#553) would have to cover;
+  they are not reduced now.
 - Goose's recipe schema becomes an interface we generate. A Goose upgrade that changes it is a new
   binding and re-runs the projection golden tests.

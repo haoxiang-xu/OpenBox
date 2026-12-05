@@ -10,9 +10,18 @@ Rule from the tickets: a blocker that affects permissions, execution ownership, 
 Builder task loop prevents readiness PASS. Documentation PASS is design readiness only; every row's
 runtime evidence is NOT_RUN until #522 produces it.
 
+## Scope
+
+**Scope (owner direction, 2026-12-04; [#555](https://github.com/haoxiang-xu/PuPu/issues/555#issuecomment-7420169832)).**
+Goose runs only in PuPu **dev mode**, behind an explicit switch, with its own dev profile and binding.
+Every Builder definition, Recipe, Workflow, Explore, Default, hooks pool and chat feature keeps its
+current route for normal use and is not reduced. "Refused" below always means refused **for the dev
+Goose experiment**; the same definition still runs normally on its current route. "Supported on
+Goose" describes the dev experiment, not a production switch (#553).
+
 ## Decisions
 
-| # | Decision | Owner | Fixed evidence (SRC unless noted) | Supported scope (v0.2.1) | Unresolved blocker | Contracts | Negative cases | Follow-up |
+| # | Decision | Owner | Fixed evidence (SRC unless noted) | Supported scope (v0.2.1 dev experiment) | Unresolved blocker | Contracts | Negative cases | Follow-up |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Goose runs as `goose acp` v1.61.1 under the Host; no `oi-kit-*` linking | OpenBox | arch §1–§2, ADR-0006 | macOS arm64 | none | BC-048 | wrong Goose digest refused | #518 for install/rollback |
 | 2 | One owner per fact; no second loop; no Goose message copies in OpenBox | Goose / OpenBox / PuPu | arch §4 | all v0.2.1 paths | none | BC-050 | — | #526, #539 |
@@ -24,28 +33,31 @@ runtime evidence is NOT_RUN until #522 produces it.
 | 8 | Skeleton stays the source of truth; Agent nodes project to an ephemeral Goose recipe | PuPu (definition), OpenBox (projection) | ADR-0007 §1–§2, compat E1 | single Agent node | final-message boundary for `message` output must be observed | BC-051 | projection contains no `retry`, `sub_recipes`, non-gateway `extensions`, `parameters` | #535 |
 | 9 | Deterministic structure runs in the OpenBox Flow executor | OpenBox | ADR-0007 §3, compat E3–E5 | none in v0.2.1 (refused) | none for v0.2.1 | BC-052 | — | #535 (v0.2.2) |
 | 10 | v0.2.1 keeps `schema_version: 1` plus a PuPu-store engine binding record; `schema_version: 2` (scoped redesign of the Agent node) is #535 with a validator owner outside Unchain | PuPu (store record, #522); OpenBox (preflight); #535 (v2) | ADR-0007 §4, compat §4–§5; store validates via `unchain.skeleton` (SRC) | create/save/reopen v1 single-Agent with Goose binding | none for v0.2.1; v2 validator owner must be named by #535 | BC-051 | stale or missing engine binding refused; document byte-identical after binding written | #522, #535 |
-| 11 | Basic Builder loop: create/save/reopen/run → approve/deny → Python/Rust results → completion | PuPu + OpenBox | compat §4, arch §13 | as listed | none in design; all runtime NOT_RUN. The provider credential path (proposed #523 scope change, needs Codex's agreement) is required for step C and any real run, not for offline steps A/B; built-ins need the legacy upgrade first (`kernel_not_upgraded`) | AC-067, AC-070 | each preflight refusal code in compat §4 | #522 |
+| 11 | Dev-mode basic Builder loop: create/save/reopen/run → approve/deny → Python/Rust results → completion | PuPu + OpenBox | compat §4, arch §13 | as listed | none in design; all runtime NOT_RUN. The provider credential path (#523) is required for step C and any real run, not for offline steps A/B; built-ins need the legacy upgrade first (`kernel_not_upgraded`) | AC-067, AC-070 | each preflight refusal code in compat §4 | #522 |
 | 12 | No silent legacy fallback; no engine change for active runs; no inherited approvals or credentials | OpenBox | ADR-0007 §6, arch §10 | all | none | BC-050 | Goose error does not start a legacy run; binding change invalidates open approvals | #553 |
 | 13 | Token budgets of the saved Agent are preserved (`output_tokens` → `GOOSE_MAX_TOKENS`, `context_window` → `GOOSE_CONTEXT_LIMIT`) or the run is refused | OpenBox (projection), #522 (wire capture) | compat §4; Unchain kernel_config.py; Goose model_config.rs (SRC) | single Agent node | none in design: source shows the configured output cap wins over canonical limits and `GOOSE_CONTEXT_LIMIT` is the override; runtime confirmation by the step-A wire capture, `budget_unverifiable` until it passes | BC-051, AC-070 | captured request cap ≠ `output_tokens`; saved value above what the model allows (`budget_not_preservable`) | #522 |
-| 14 | Provider-credential delivery (OpenBox credential path → Goose process environment) has an owning ticket | Codex / schedule PM | arch §6.2, §12 | needed for step C and any real run | **open: proposed as a #523 scope change; needs agreement and a ticket record** | BC-048 | — | #523 (proposed) |
+| 14 | Provider-credential delivery (OpenBox credential path → Goose process environment) | #523 (recorded by the schedule PM) | arch §6.2, §12; [#523 comment](https://github.com/haoxiang-xu/PuPu/issues/523#issuecomment-7417955153) | needed for step C and any real run | none for ownership; security limits recorded in arch §6.2 | BC-048 | old gateway token and approvals invalid after restart; local cleanup does not revoke the provider key | #523 |
 
-## Decisions that belong to HAOXIANG (work proceeds on the recommendation)
+## Owner decisions
 
-| # | Question | Recommendation | Alternative | Affects |
-| --- | --- | --- | --- | --- |
-| D1 | Built-in Default on Goose in v0.2.1, given its Explore subagent pool | **Planned first path:** legacy Default unchanged as the default, plus an opt-in "Default (Goose)" without Explore (coordinator and internal reviewer recommendation; Claude first proposed legacy-only) | legacy-only | **open until HAOXIANG confirms**; Default-on-legacy is a #553 cutover blocker until #533 |
-| D2 | Goose mode in the first path | `approve` + Host auto-answers + user approval at the OpenBox core | `auto`, relying on extension readback alone | defense in depth |
-| D3 | Real-model checkpoint (arch §13 step C) | One bounded run after offline steps pass | — | needs provider, model and budget named by you |
-| D4 | Mid-run chat input on Goose in v0.2.1 | queue only; btw/fyi shown as unsupported | use Goose's unstable `steer` for fyi | chat behavior |
-| D5 | Hooks pool | refuse on Goose until #535 proposes a governed design | drop the node type (a capability removal) | Builder; #553 cutover blocker until decided |
+The earlier D1–D5 were written as production choices for v0.2.1. The owner's dev-only direction
+**withdraws them as production choices**: none is an approved plan and no current feature changes.
+For the dev experiment only:
+
+| # | Dev-experiment question | Proposal | Status |
+| --- | --- | --- | --- |
+| D1 | Which agent the dev chat uses | A plain single-Agent Builder definition; the original Default is untouched for everyone | Codex has asked the owner whether a dev Goose agent without Explore is wanted; pending |
+| D2 | Goose mode | `approve` + Host auto-answers + user decision at the OpenBox core | pending owner confirmation |
+| D3 | Real-model run | Decided separately after offline steps A and B pass | not authorized |
+| D4 | Mid-run messages in a dev Goose chat | queue only | pending; normal chat FYI/BTW unchanged |
+| D5 | Hooks pool in the dev experiment | refused for the experiment | pending; Builder hooks unchanged on the current route |
 
 ## Readiness verdict proposed for review
 
-Design items answered from source: rows 3, 4 and 13. Open before the #522 gate can pass: **all five
-owner decisions D1–D5 are pending HAOXIANG's confirmation** (D1 has a planned path; D2 and D4 shape
-the first path directly), row 14 (owner for the provider-credential path), and the
-runtime confirmations each row lists (EOF exit after a Host crash, budget wire capture, readback on
-the packaged binary), which are required #522 tests rather than resolved facts. #527's v0.2.1
-recovery outcome is not reduced by the first checkpoint (row 7). #553 cutover blockers (Default on
-legacy, delegation, hooks pool, memory, Flow executor cases) are listed in recipe-compatibility.md
-§3. Codex records the independent verdict.
+Design items answered from source: rows 3, 4 and 13; row 14 has its owner (#523). Open before the
+#522 gate can pass: the dev-experiment questions D1, D2, D4 and D5 pending the owner, and the runtime
+confirmations each row lists (EOF exit after a Host crash, budget wire capture, readback on the
+packaged binary), which are required #522 tests rather than resolved facts. #527's v0.2.1 recovery
+outcome for the dev consumer is not reduced by the first checkpoint (row 7). Nothing here changes a
+current feature; items a future production cutover would need are listed in recipe-compatibility.md
+§3 for #553. Codex records the independent verdict.

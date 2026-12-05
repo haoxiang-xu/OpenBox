@@ -6,6 +6,13 @@ Status: **design for review; no workflow, model or program was run on Goose.** E
 (**SRC**, **UPS**, **OURS**, **NOT_RUN**) are defined in goose-architecture.md §0. Pins are the same:
 Goose `66a0e6c` (v1.61.1), PuPu v0.2.0 `d100f00`, Unchain `4276d71`.
 
+**Scope (owner direction, 2026-12-04; [#555](https://github.com/haoxiang-xu/PuPu/issues/555#issuecomment-7420169832)).**
+Goose runs only in PuPu **dev mode**, behind an explicit switch, with its own dev profile and binding.
+Every Builder definition, Recipe, Workflow, Explore, Default, hooks pool and chat feature keeps its
+current route for normal use and is not reduced. "Refused" below always means refused **for the dev
+Goose experiment**; the same definition still runs normally on its current route. "Supported on
+Goose" describes the dev experiment, not a production switch (#553).
+
 ## 1. Inventory: two families, kept apart
 
 | Family | Where it lives | What it can express (**SRC**) | Status at v0.2.0 |
@@ -65,9 +72,9 @@ extensions:
 # plus, outside the recipe: config extensions.developer.enabled: false (§6.4 of the architecture)
 ```
 
-The gateway serves exactly the seven enabled tools. In v0.2.1 the first slice serves `read`/`write`
+The gateway serves exactly the seven enabled tools. In the v0.2.1 dev experiment the first slice serves `read`/`write`
 and later `grep`/`glob`; `shell` needs the process service and `lsp` language-server processes, so a
-v0.2.1 run of Explore on Goose is **refused with `tool_unavailable: shell, lsp`** until those land, or
+v0.2.1 dev run of Explore on Goose is **refused with `tool_unavailable: shell, lsp`** until those land, or
 runs with the reduced set if the user edits the pool. "Treat shell as read-only" is prompt text; the
 gateway still applies `shell`'s approval policy. `images`/`files` inputs map to Goose message content
 only if the provider supports them (#538); otherwise refused when non-empty.
@@ -103,8 +110,8 @@ before projection; user-selected toolkits are merged at admission and frozen int
 subagent pool needs delegation with parent identity, budget and cancellation: OpenBox gateway tool
 `delegate` that starts a child Goose binding projected from the referenced Explore revision (#533,
 v0.2.3). Goose's `summon`/sub-recipes are not used: they are model-directed, inherit the parent's
-Goose mode and run outside the gateway (goose-architecture.md §9). **v0.2.1: refused on Goose
-(`subagent_pool_unsupported`)**; Default keeps its current route unless HAOXIANG decides otherwise (D1).
+Goose mode and run outside the gateway (goose-architecture.md §9). **Dev experiment: refused on Goose
+(`subagent_pool_unsupported`)**; Default keeps its current route for everyone.
 `worker` mode (`spawn_worker_batch`) is parallel delegation; it comes after single delegation.
 
 ### E3. Legacy a1→a2 exact-output chain
@@ -146,7 +153,7 @@ session 2 with `a2`'s own model. No model decides order or value. `context` has 
 the executor supplies `null`, which the `missing: "null"` binding admits; this is a behavior change
 (the next Agent no longer receives the previous Agent's Unchain context) that the run preflight must
 show and the user must acknowledge (§5). A binding of `context` with `missing: "error"` is refused.
-**v0.2.1: refused (`multiple_agent_nodes`).** Goose sub-recipes cannot replace this: separate sessions
+**Dev experiment (v0.2.1): refused on Goose (`multiple_agent_nodes`); the chain keeps running on its current route.** Goose sub-recipes cannot replace this: separate sessions
 picked by the parent model, so neither order nor exact hand-off is guaranteed.
 
 ### E4. Provider-free Workflow with typed parameters, If/Switch, Code, Tool Call, Skill Read, nested call
@@ -212,8 +219,8 @@ single-Agent draft (§4), so it then follows the normal Builder path.
 
 ## 3. Compatibility matrix
 
-Legend: **G1** = supported on Goose in v0.2.1 (#522); **G2** = v0.2.2 Flow executor (#535); **G3** =
-v0.2.3 (#533 delegation); **L** = stays on the explicitly selected legacy route until then; **—** =
+Legend: **G1** = runs in the dev Goose experiment in v0.2.1 (#522); **G2** = v0.2.2 Flow executor (#535); **G3** =
+v0.2.3 (#533 delegation); **L** = not in the dev experiment; every case keeps its current route for normal use regardless of this column; **—** =
 not an existing capability. "Cutover (#553)" says whether the case blocks the v0.2.4 production
 cutover until resolved; a blocker can only be cleared by delivery or an explicit owner decision.
 
@@ -223,7 +230,7 @@ cutover until resolved; a blocker can only be cleared by delivery or an explicit
 | Explore as a root Agent | yes | yes | n/a | G1 after `shell`/`lsp` are served | blocker until served | E1 |
 | Default (Explore in subagent pool) | yes | yes | n/a | **L** in v0.2.1, G3 | **blocker** until #533 | E2; decision D1 |
 | a1→a2 exact output | yes (textual `{{#a1.output#}}`) | yes (explicit binding, `output`→`message`, `context` hand-off) | n/a | G2 | blocker until #535 | E3 |
-| Kernel profile and auth (`kernel_profile_auth_v1`: `profile.provider/protocol/endpoint/model/credential_ref`, `context_window`, `output_limit`) | model string only | yes (after legacy upgrade; `kernel_draft` refused) | n/a | G1 for `openai`/`anthropic` with API key (credential path: proposed #523 scope change) | blocker for profiles whose provider is not allowlisted | `credential_ref` → OpenBox provider-credential path → Goose process env (architecture §6.2; proposed as a #523 scope change (v0.2.1), pending Codex's agreement; needed for any real Goose run, not for the offline steps); `protocol`/`endpoint` → Goose provider config; `output_tokens` → `GOOSE_MAX_TOKENS`, `context_window` → `GOOSE_CONTEXT_LIMIT`, `output_limit` checked against the model; effective values verified by wire capture or the run is refused (§4), never dropped; CLI/ACP-backed providers refused |
+| Kernel profile and auth (`kernel_profile_auth_v1`: `profile.provider/protocol/endpoint/model/credential_ref`, `context_window`, `output_limit`) | model string only | yes (after legacy upgrade; `kernel_draft` refused) | n/a | G1 for `openai`/`anthropic` with API key (credential path: #523) | blocker for profiles whose provider is not allowlisted | `credential_ref` → OpenBox provider-credential path → Goose process env (architecture §6.2; owned by #523 (v0.2.1); needed for any real Goose run, not for the offline steps); `protocol`/`endpoint` → Goose provider config; `output_tokens` → `GOOSE_MAX_TOKENS`, `context_window` → `GOOSE_CONTEXT_LIMIT`, `output_limit` checked against the model; effective values verified by wire capture or the run is refused (§4), never dropped; CLI/ACP-backed providers refused |
 | Structured output (`kernel.json_schema`, `structured_output_v1`) | no | yes | n/a | G1 | — | → Goose recipe `response.json_schema` (final-output tool); providers without support refused (Goose's own unsupported-message path) |
 | Typed required/default params | Start outputs only (`text/images/files`) | Start outputs | closed `input_schema` | G2 | blocker until #535 | Goose params are strings; not used |
 | Provider-free Start→End | no (needs ≥1 Agent) | no (needs Agent) | yes | G2, zero model requests | blocker until #535 | E4 |
@@ -244,7 +251,10 @@ cutover until resolved; a blocker can only be cleared by delivery or an explicit
 | Arbitrary cycles | rejected | rejected | rejected | — | — | Not a requirement |
 
 
-## 4. v0.2.1 basic Builder path (#522)
+## 4. v0.2.1 dev-mode Builder path (#522)
+
+Everything in this section happens only with the dev switch on and a dev profile; with it off the
+Builder behaves exactly as today.
 
 No schema change in v0.2.1. PuPu's store validates documents with `unchain.skeleton`
 ([skeleton_resource_store.py#L18-L30](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/skeleton_resource_store.py#L18-L30)),
@@ -253,7 +263,7 @@ so a new schema version would need a validator owner outside Unchain first. v0.2
 v0.2.1 still goes through `unchain.skeleton` inside PuPu's store; that is an allowed transitional
 dependency until #551, and it validates the definition only, it does not execute it.
 
-1. **Create**: Builder "New Agent" creates an ordinary v1 Agent draft (Start→Agent→End + toolkit pool,
+1. **Create** (dev mode): Builder "New Agent" creates an ordinary v1 Agent draft (Start→Agent→End + toolkit pool,
    Agent node with its v1 `kernel`). Choosing "Goose" writes an **engine binding record** in the PuPu
    store, keyed by resource ID and draft digest: `{engine: "goose", goose_artifact, provider allowlist
    entry}`. The document itself is untouched. Owner: #522 (PuPu store change plus the OpenBox
@@ -299,9 +309,9 @@ dependency until #551, and it validates the definition only, it does not execute
    Flow executor starts one Goose process per distinct Agent-node budget).
 5. **Approve / deny**: in the existing approval UI, backed by the OpenBox core.
 6. **Complete**: End output recorded; run summary links the invocation receipts and the Goose session.
-7. **Legacy route stays usable**: a document without a Goose binding, or one refused by preflight,
-   runs on the legacy route only by explicit user choice before admission; a Goose failure never
-   triggers it.
+7. **Current route stays the default**: a document without a Goose binding, or one refused by the
+   dev preflight, runs on its current route as it does today; a Goose failure never silently re-runs
+   it there, the user starts that run.
 
 ## 5. Migration and version policy
 
