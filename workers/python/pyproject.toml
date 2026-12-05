@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openbox-py-worker"
+version = "0.1.0"
+description = "OpenBox Python tool worker (openbox.worker.v1) for the Goose dev experiment"
+requires-python = ">=3.12"
+# Standard library only. The retained tool code (Unchain CoreToolkit) is
+# installed in the same environment from Unchain's own uv.lock at the pinned
+# commit; see build_env.py.
+dependencies = []
+
+[tool.setuptools]
+packages = ["openbox_py_worker"]
