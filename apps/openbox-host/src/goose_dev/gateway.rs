@@ -41,8 +41,10 @@ struct Gate {
     core: Arc<Core>,
     token: Arc<str>,
     authority: Arc<str>,
-    /// The Goose session (or direct caller) this generation serves.
-    caller_id: Arc<str>,
+    /// Who the gateway's calls are attributed to: in the dev API, the active
+    /// run (`session/run/attempt`); `None` when no run is active, and then a
+    /// Goose call is refused rather than attributed to whichever run comes next.
+    caller: Arc<std::sync::RwLock<Option<String>>>,
     revoked: Arc<AtomicBool>,
     call_timeout: Duration,
     /// Goose tool-call IDs offered by the adapter; evidence only.
@@ -122,9 +124,12 @@ async fn mcp(State(g): State<Gate>, headers: HeaderMap, Json(v): Json<Value>) ->
                 return rpc_err(&id, -32602, "Invalid arguments");
             }
             let args = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let Some(caller_id) = g.caller.read().expect("caller").clone() else {
+                return rpc_err(&id, -32000, "No active run");
+            };
             let caller = Caller {
                 kind: "goose_gateway".into(),
-                id: g.caller_id.to_string(),
+                id: caller_id,
             };
             // The MCP call carries no Goose toolCallId; pairing by (tool,
             // arguments SHA-256) is evidence only and `unknown` when ambiguous.
@@ -345,11 +350,12 @@ impl Gateway {
     ) -> std::io::Result<Self> {
         let (mcp_listener, mcp_authority) = bind().await?;
         let (control_listener, control_authority) = bind().await?;
+        let caller = Arc::new(std::sync::RwLock::new(Some(caller_id.to_owned())));
         let gate = Gate {
             core: core.clone(),
             token: super::canon::random_id()?.into(),
             authority: mcp_authority.clone().into(),
-            caller_id: caller_id.into(),
+            caller: caller.clone(),
             revoked: Arc::new(AtomicBool::new(false)),
             call_timeout,
             pairing,
@@ -358,7 +364,7 @@ impl Gateway {
             core,
             token: super::canon::random_id()?.into(),
             authority: control_authority.clone().into(),
-            caller_id: caller_id.into(),
+            caller: caller.clone(),
             // The control surface outlives a revoked gateway token: the parent
             // still reads records after the generation ends.
             revoked: Arc::new(AtomicBool::new(false)),
@@ -392,6 +398,11 @@ impl Gateway {
             control_endpoint: format!("http://{control_authority}"),
             servers,
         })
+    }
+
+    /// Attribute later Goose calls to this caller, or refuse them (`None`).
+    pub fn set_caller(&self, caller: Option<String>) {
+        *self.gate.caller.write().expect("caller") = caller;
     }
 
     /// The gateway token (also inside `declaration`). Authorizes `/mcp` only.

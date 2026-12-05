@@ -536,3 +536,28 @@ fn only_a_plain_loopback_provider_host_is_accepted() {
         assert!(!is_loopback_host(bad), "{bad}");
     }
 }
+
+#[test]
+fn the_provider_target_keeps_the_checked_origin() {
+    use super::adapter::provider_target;
+    assert_eq!(
+        provider_target("http://127.0.0.1:8080", Some("v1/chat/completions")).as_deref(),
+        Some("http://127.0.0.1:8080/v1/chat/completions")
+    );
+    assert!(provider_target("http://127.0.0.1:8080", None).is_some());
+    for bp in [
+        "http://127.0.0.1:9/v1/chat/completions",
+        "https://api.openai.com/v1/chat/completions",
+        "//api.openai.com/v1",
+        "/v1/chat/completions",
+        "../v1",
+        "v1/x:y",
+    ] {
+        assert!(
+            provider_target("http://127.0.0.1:8080", Some(bp)).is_none(),
+            "{bp}"
+        );
+    }
+    assert!(provider_target("http://127.0.0.1:8080/extra", None).is_none());
+    assert!(provider_target("http://127.0.0.1:0", None).is_none());
+}

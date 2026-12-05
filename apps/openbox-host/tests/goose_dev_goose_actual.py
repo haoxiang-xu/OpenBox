@@ -405,6 +405,60 @@ def main() -> None:
     )
     h2.stop()
 
+    # ---------------- E2: a finished run cannot see, answer or cancel a later run's calls ----------------
+    provab = Provider([
+        {"tool": "write", "arguments": {"path": str(ctx.ws / "notes" / "a.txt"), "content": "a"}},
+        {"text": "A done"},
+        {"tool": "write", "arguments": {"path": str(ctx.ws / "notes" / "b.txt"), "content": "b"}},
+        {"text": "B done"},
+    ])
+    hab = DevHost(ctx, "runs-ab", provab)
+    a = hab.run("run A writes a.txt")
+    b0 = hab.start("run B writes b.txt")
+    b1 = hab.wait(b0["run_id"], lambda s: s.get("pending") is not None)
+    a_view = hab.poll(a["run_id"])
+    forged = {"schema": "openbox.goose_dev.respond.v1", "profile_id": "dev-profile-s2", "session_id": a["session_id"], "run_id": a["run_id"],
+              "attempt_id": a["attempt_id"], "interaction_id": b1["pending"]["interaction_id"], "arguments_sha256": b1["pending"]["arguments_sha256"], "decision": "approve"}
+    forged_answer = hab.post("/v1/dev/goose/respond", forged)
+    hab.cancel(a["run_id"])
+    time.sleep(1.0)
+    b_after = hab.poll(b0["run_id"])
+    hab.respond(b_after, "approve")
+    b_end = hab.wait(b0["run_id"], lambda s: s["status"] in ("completed", "failed", "cancelled"), 60)
+    hab.stop()
+    case(
+        "a finished run A cannot see, approve or cancel run B's call: A's snapshot shows only A's invocations and no pending; A's identity with B's interaction is refused; cancelling A leaves B pending; B's own answer completes B",
+        a["status"] == "completed" and a_view["pending"] is None and [r["invocation_id"] for r in a_view["invocations"]] == [r["invocation_id"] for r in a["invocations"]]
+        and forged_answer[0] == 409 and forged_answer[1].get("refused") == "approval_foreign"
+        and b_after["pending"] is not None and b_after["status"] == "waiting"
+        and b_end["status"] == "completed" and (ctx.ws / "notes" / "b.txt").read_text() == "b",
+        a_view_invocations=len(a_view["invocations"]),
+        forged_answer=forged_answer[1],
+        b_after_cancel_of_a=b_after["status"],
+    )
+
+    # ---------------- E3: provider target and redirects ----------------
+    other = Provider([{"text": "you should never see this"}])
+    redirect = Provider([{"redirect": other.host + "/v1/chat/completions"}])
+    hr = DevHost(ctx, "redirect", redirect)
+    rr = hr.run("hi")
+    hr.stop()
+    bp = {}
+    for name, path in {"absolute_loopback": other.host + "/v1/chat/completions", "absolute_remote": "https://api.openai.com/v1/chat/completions", "parent": "../v1"}.items():
+        pv = Provider([{"text": "never"}])
+        hx = DevHost(ctx, f"base-path-{name}", pv, cfg_override={"provider": {"name": "openai", "model": "gpt-4o", "host": pv.host, "base_path": path, "api_key": "fixture-not-a-secret"}})
+        r = hx.run("hi")
+        bp[name] = {"refusal": r["refusal"], "goose_started": r["goose"]["pid"] is not None}
+        hx.stop()
+    case(
+        "the provider's final target keeps the checked origin: a base_path that is a URL or climbs out is refused before Goose starts; a redirect from the provider to another loopback port is not followed (the network sandbox allows only the provider and gateway ports)",
+        all(v["refusal"]["code"] == "real_provider_not_authorized" and not v["goose_started"] for v in bp.values())
+        and len(redirect.requests) >= 1 and len(other.requests) == 0 and rr["status"] != "completed",
+        base_path=bp,
+        redirect_run=rr["status"],
+        other_port_requests=len(other.requests),
+    )
+
     # ---------------- F: inherited environment does not leak into Goose ----------------
     prov3 = Provider([{"text": "hello"}])
     poison = {"GOOSE_MODE": "auto", "GOOSE_PROVIDER": "claude_code", "GOOSE_ADDITIONAL_CONFIG_FILES": str(ctx.out / "poison.yaml"), "OPENAI_HOST": "http://192.0.2.1:9"}
