@@ -3,6 +3,15 @@
 Tracked by [haoxiang-xu/PuPu#549](https://github.com/haoxiang-xu/PuPu/issues/549). Date: 2026-12-03 (America/Vancouver).
 Status: **design for review. No runtime, build, model call, login, VM or migration was started for this document.**
 
+**Scope (owner direction, 2026-12-04; [#555 decision](https://github.com/haoxiang-xu/PuPu/issues/555#issuecomment-7420169832), [#522](https://github.com/haoxiang-xu/PuPu/issues/522#issuecomment-7420170920)).**
+Goose enters PuPu **only in dev mode**, for real-app verification. Without the explicit dev switch,
+PuPu never starts Goose, never migrates and never switches anything. The experiment uses its own dev
+profile and its own binding; existing data and sessions are untouched. Normal chat, the original
+Default, Agent Builder, Recipe/Workflow, Explore, hooks and FYI/BTW stay on their current routes and
+are not reduced or refused because of anything in this document. Every restriction, refusal code and
+supported-subset statement below applies **only inside the dev experiment**. A dev-mode PASS is not a
+production cutover; production re-qualification is #553 and Unchain removal is #551.
+
 This page replaces the harness-ownership parts of [platform-architecture.md](platform-architecture.md)
 and the "native Rust harness" direction of [architecture.md](architecture.md). Those pages stay as
 history; where they disagree with this page, this page wins. The decision record is
@@ -49,7 +58,7 @@ when #512 lands, any difference it finds is a reason to re-check §8 and §12.
    model context and compaction. OpenBox owns Box/environment revisions, processes, enforceable
    policy, credentials/resources and invocation/effect receipts. PuPu owns UI, Builder and control
    presentation.
-3. **Every tool Goose can call in the first supported path is an OpenBox gateway tool.** Goose's own
+3. **Every tool Goose can call in the dev experiment is an OpenBox gateway tool.** Goose's own
    execution routes (the default `developer` builtin, other platform extensions, bundled MCP
    servers, plugin hooks, Recipe retry shell commands, sub-recipes, scheduler, agent-CLI providers,
    auth commands) are switched off through generated config, an environment allowlist and the
@@ -68,7 +77,7 @@ when #512 lands, any difference it finds is a reason to re-check §8 and §12.
 
 Editable source: [goose-architecture.mmd](goose-architecture.mmd). GitHub renders the block below.
 Solid arrows are control or calls. Dotted arrows are projections, configuration or evidence. Boxes
-marked `(off)` exist in Goose but are disabled and checked in the first path.
+marked `(off)` exist in Goose but are disabled and checked in the dev experiment.
 
 ```mermaid
 flowchart LR
@@ -205,8 +214,8 @@ When Goose compacts, the receipts are untouched; archive lookup into original ev
 
 | Entry | Who starts it | Goes through Goose? | Path |
 | --- | --- | --- | --- |
-| PuPu chat on Goose | user | yes | PuPu → Host API → admission → Goose adapter → `goose acp` → gateway → core |
-| Basic Builder Agent run | user | yes | Builder saves a Skeleton Agent → admission projects it into a Goose session (ADR-0007, #550) → same as chat |
+| PuPu chat on Goose (dev mode only) | user with the dev switch on | yes | PuPu → Host API → admission → Goose adapter → `goose acp` → gateway → core |
+| Basic Builder Agent run on Goose (dev mode only) | user with the dev switch on | yes | Builder saves a Skeleton Agent → admission projects it into a Goose session (ADR-0007, #550) → same as chat |
 | OpenTUI / headless | user or script | optional | Same Host API; headless never auto-approves (`interaction_capability=none` makes approval-needed calls fail closed) |
 | Active listener | external event | only if the policy asks for reasoning | source verify → inbox dedupe/filter → admission → either direct tool call or a new Goose prompt |
 | Direct tool call | user, Builder test run, Flow executor | no | Host API → core → worker |
@@ -286,8 +295,13 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    that is **after-the-fact detection with blind spots** on macOS: it misses short-lived children and
    children that leave the process group with `setsid`, and any child it does catch already holds
    the provider key. The key never appears in arguments, results, recipes, logs or the Goose home.
-   The provider credential path has no ticket today; this document proposes adding it to #523
-   (v0.2.1), which needs Codex's agreement (§12). Offline steps A and B in §13 use a
+   The provider credential path is owned by #523 (0.2.1; recorded by the schedule PM,
+   [#523 comment](https://github.com/haoxiang-xu/PuPu/issues/523#issuecomment-7417955153)). Limits
+   recorded by the security review: `_goose/unstable/config/read-all` does not show every
+   environment-variable effective value, so the clean environment, the reported mode and the tool
+   list are checked separately; a process scan cannot prove a child never inherited the key; after a
+   restart the old gateway token and approvals are invalid; and cleaning up local processes does not
+   revoke the provider API key. Offline steps A and B in §13 use a
    loopback fixture provider and do not need it, step C and every real Goose run do. Tool
    credentials (`mcp.*` and similar, §7.6) are a separate, later delivery.
 3. **Plugins and hooks (SRC).** Hooks are loaded **once per Goose process**, from the process's
@@ -353,7 +367,7 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    The gateway URL and its bearer token travel in the recipe or in `enabledExtensions` and are
    persisted in Goose's session store under the Goose home; the token is per binding generation and
    is revoked by the Host when that generation ends, so a stored copy grants nothing afterwards.
-6. **User text starting with `/` or `!` (SRC + NOT_RUN).** `/`: Goose trims the text, strips the
+6. **User text starting with `/` or `!` in a dev-mode Goose chat (SRC + NOT_RUN).** Normal chat is unaffected. `/`: Goose trims the text, strips the
    `/`, lowercases the first word and runs a command only if one answers to that name; otherwise the
    text goes to the model unchanged ([oi-kit slash_command.rs#L68-L83](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/oi-kit-agent/src/slash_command.rs#L68-L83)).
    The Host therefore refuses (`goose_command_prefix`) only when that first word matches a command
@@ -522,7 +536,7 @@ the invocation record says exactly which environment revision ran it.
 Source: Unchain `4276d71a` builtin toolkits and PuPu v0.2.0 server toolkits. Python stays a supported
 tool language; extraction from the Unchain package is #543 (v0.2.4).
 
-| Tool(s) | Kind | Needs | First path (#522)? |
+| Tool(s) | Kind | Needs | In the dev experiment (#522)? |
 | --- | --- | --- | --- |
 | `core.read`, `core.write` | tool | workspace (+ read-snapshot) | **yes**, Python checkpoint |
 | `core.edit`, `core.glob`, `core.grep` | tool | workspace | v0.2.1 after the checkpoint |
@@ -606,7 +620,7 @@ binary is admitted. OS-level containment and egress enforcement are #520.
 | Client disconnect | Run continues; client re-attaches and queries by run/invocation ID |
 | Cancel | Stop admission → cancel Goose turn → cancel invocations → wait for outcomes; late outcomes recorded as `late` |
 | Worker died after dispatch | `unknown`; downstream steps that depend on it pause; no automatic retry |
-| Goose returns an error or Unknown | Shown as such; **never** re-run through Unchain. A legacy route is a user choice made before admission |
+| Goose returns an error or Unknown | Shown as such in the dev experiment; **never** re-run through Unchain. The normal route is what PuPu uses whenever dev mode is off |
 | Engine/environment/policy change | New binding generation; open approvals invalid; active runs do not switch engine in place |
 | Host crash | In-Host supervisor cannot act; children rely on stdin EOF; next start confirms or records termination `unknown` (§6.10); invocations reconciled by query or left `unknown`; no re-dispatch (#527) |
 
@@ -627,8 +641,8 @@ other tickets. "Retain" keeps scope; "rewrite" names the scope change.
 | --- | --- | --- | --- |
 | #512 baseline | 0.2.1 | retain | Must confirm §1 pins and §8 inventory against the packaged consumer |
 | #519 tool environments | 0.2.1 | rewrite | Adopt §7.1 environment record and §7.3 worker protocol as the starting contract |
-| #522 Goose chat + basic Builder | 0.2.1 | retain, gated | First slice in §13; Builder subset in ADR-0007 §4 |
-| #523 providers via Goose | 0.2.1 | **rewrite (proposed, needs Codex's agreement)** | Add the provider credential path: OpenBox credential service resolves the binding's SecretRef and passes it into the Goose process environment (§6.2). Provider config is part of the binding; provider built-in tools declared (§9) |
+| #522 Goose dev-mode chat + basic Builder | 0.2.1 | retitled by the schedule PM: dev-mode PuPu GUI verification | First slice in §13; dev-only Builder subset in ADR-0007 §4; closes without waiting for production cutover |
+| #523 providers via Goose | 0.2.1 | retain, scope extended (schedule PM, recorded on #523) | Also owns the provider credential path: OpenBox credential service resolves the binding's SecretRef and passes it into the Goose process environment (§6.2). Provider config is part of the binding; provider built-in tools declared (§9) |
 | #525 MCP gateway | 0.2.1 | rewrite | Gateway is the only harness door; add the Goose correlation rule (§6.8) and the §9 inventory as its non-MCP companion |
 | #526 invocation facts | 0.2.1 | retain | Store shape from §5; no Goose message copies |
 | #527 recovery | 0.2.1 | retain | Goose `session/load` + invocation query; never re-dispatch Unknown |
@@ -659,7 +673,7 @@ integrations, #508 CI evidence (PR #6, under review), #510 projection (PR #8, un
 
 ## 13. First #522 qualification slice
 
-**Goal.** One real Goose session, started from a basic Builder Agent, approves one real retained
+**Goal (dev mode).** With the dev switch on and a separate dev profile, one real Goose session, started from a basic Builder Agent, approves one real retained
 Python tool call and one Rust tool call, denies one, gets actual results back, and finishes the task.
 
 Fixed inputs the slice must name before it runs: Goose artifact (release asset name + SHA-256 for
@@ -716,19 +730,22 @@ Step C does not start until A and B pass on the same artifacts. A changed artifa
 | Max iterations | `max_iterations` | Goose `settings.max_turns` ([recipe/mod.rs#L111](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/recipe/mod.rs#L111)); semantics differ (turns vs iterations) |
 | Session storage | Unchain journal / PuPu stores | Goose session store; no conversion of old chats (#542) |
 
-## 15. Decisions that belong to HAOXIANG
+## 15. Owner decisions
 
-Recommendations are marked; work proceeds on the recommendation unless told otherwise.
+The earlier D1–D5 were framed as production choices for v0.2.1 (Default on Goose, Goose mode, real
+model run, mid-run messages, hooks pool). The owner's dev-only direction **withdraws that framing**:
+none of them is an approved production plan, and no current feature changes. What remains is how
+the dev experiment behaves:
 
-1. **Default agent on Goose in v0.2.1.** The built-in Default attaches the Explore subagent pool; Goose
-   delegation is #533 (v0.2.3). **Planned first path, pending your confirmation:** keep the legacy
-   Default unchanged as the default, and add an opt-in "Default (Goose)" without Explore as the first
-   Goose chat path (the coordinator's and internal reviewer's recommendation; Claude's earlier
-   proposal was legacy-only). The #522 gate treats this as open until you confirm. Default on the
-   legacy route stays a #553 cutover blocker until #533 lands.
-2. **Goose mode in the first path.** *Recommended:* `approve` with Host auto-answers (§6.7), user approval
-   at the OpenBox core. Alternative `auto` relies on the extension readback alone.
-3. **Real-model checkpoint (§13 step C).** Needs a named provider, model and budget from you.
+1. **Default in dev mode.** The original Default stays as it is for everyone. Whether the dev
+   experiment offers a Goose agent without Explore is a dev-scope question Codex has put to the
+   owner; until answered, the dev slice uses a plain single-Agent Builder definition.
+2. **Goose mode in dev mode.** Proposed: `approve` with Host auto-answers (§6.7) and the user's
+   decision at the OpenBox core. Pending the owner's confirmation.
+3. **Real-model run (§13 step C).** Provider, model and budget are decided separately after steps A
+   and B pass; nothing here authorizes a model run.
+4. **Mid-run messages and hooks** affect only the dev experiment (queue only; hooks pool refused in
+   dev mode). Normal chat FYI/BTW and Builder hooks keep working on their current route.
 
 ## 16. Planned contracts
 

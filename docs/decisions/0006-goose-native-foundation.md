@@ -6,6 +6,9 @@
   rather than reshaping OpenBox into Unchain's internal shape
   ([roadmap haoxiang-xu/PuPu#507](https://github.com/haoxiang-xu/PuPu/issues/507)).
 - Details: [goose-architecture.md](../goose-architecture.md)
+- Scope (owner direction, 2026-12-04): Goose runs only in PuPu dev mode behind an explicit switch,
+  with its own profile and binding; current features keep their routes. A dev PASS is not a
+  production cutover (#553).
 
 ## Context
 
@@ -21,7 +24,7 @@ behavior reference and a source of retained Python tools only.
    crates.
 2. Goose owns reasoning, providers, the native session, context and compaction. OpenBox owns
    environments, processes, policy, credentials and invocation receipts. PuPu owns UI and Builder.
-3. In the first supported path every Goose tool is an OpenBox gateway tool. Goose's native execution
+3. In the dev experiment every Goose tool is an OpenBox gateway tool. Goose's native execution
    routes are disabled and verified by preflight readback; a failed check refuses the run.
 4. Approval authority sits in the OpenBox invocation core, shared by every entry path. The Host answers
    Goose's own permission prompts as a second guard and never chooses a persistent "always" option.
@@ -37,7 +40,7 @@ behavior reference and a source of retained Python tools only.
   evidence keeps its original, bounded meaning.
 - Several Goose surfaces we rely on are in its `unstable` ACP namespace. Every Goose upgrade is a new
   binding and re-runs the bypass inventory before admission.
-- Until a Box backend is qualified (#520), the first path claims no OS isolation.
+- Until a Box backend is qualified (#520), the dev experiment claims no OS isolation.
 
 ## Rejected alternatives
 

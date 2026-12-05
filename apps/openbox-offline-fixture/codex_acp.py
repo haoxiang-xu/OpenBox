@@ -6,6 +6,7 @@ The fixture demonstrates protocol wiring, not real model/provider behavior.
 """
 import hashlib
 import json
+import os
 import re
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +15,8 @@ from pathlib import Path
 _ADAPTER_SHA = 'df41d2b8fc9d1247c035adcaf73d639c610b579ed84dbe5e6e98f51cc2940827'
 _CODEX_SHA = 'f30a99714dc984876864239ef60563949b1e21421a7c9180422f51fd39186bc6'
 _NODE_SHA = 'ee6fb0e015284d83a91e8ec5213f43a157f8a392b58555301682892ba928c04a'
-_NODE = Path('/Users/red/.nvm/versions/node/v24.18.0/bin/node')
+# Same override the Host tests use; the digest check below still pins the binary.
+_NODE = Path(os.environ.get('OPENBOX_TEST_NODE', '/Users/red/.nvm/versions/node/v24.18.0/bin/node'))
 
 
 def _check(path, expected):
