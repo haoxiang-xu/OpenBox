@@ -1,0 +1,371 @@
+[
+  {
+    "admitted_at": "1796453702.164",
+    "approval": {
+      "approval_id": "807afbf9b8d9e9422de22f5bc14f9234",
+      "arguments_sha256": "828e3736c0c0b99a3836a7aa1cd0c60ff24ec5430f7c6691adc2b56e0ce918fd",
+      "decided_at": "1796453702.220",
+      "decision": "approved",
+      "expires_at": "1796453706.175",
+      "requested_at": "1796453702.175"
+    },
+    "arguments_sha256": "828e3736c0c0b99a3836a7aa1cd0c60ff24ec5430f7c6691adc2b56e0ce918fd",
+    "binding_generation": 1,
+    "binding_id": "binding-s1",
+    "binding_rev": "binding-rev-1",
+    "caller": {
+      "id": "goose-session-s1",
+      "kind": "goose_gateway"
+    },
+    "dispatch": {
+      "intent_written_at": "1796453702.226",
+      "sent": true
+    },
+    "env_rev": "sha256:fd74be7c22a265bbee6d48e56912178a72d9e47be3a796d16d0886efed8431ff",
+    "environment_id": "env.rust.core",
+    "goose_call_id": "unknown",
+    "invocation_id": "fe1f706220cea5570d0222676ced8a33",
+    "late": false,
+    "outcome": {
+      "error": null,
+      "recorded_at": "1796453702.239",
+      "result_sha256": "754b6e291e0271fa1c632f4d0362b574767565c4ef489489655c0b8e3e131283",
+      "status": "completed"
+    },
+    "policy": "needs_approval",
+    "policy_rev": "policy-1",
+    "schema": "openbox.invocation.v1",
+    "tool": "file_sha256"
+  },
+  {
+    "admitted_at": "1796453702.246",
+    "approval": {
+      "approval_id": "06e4e28ba28a59422d82cb93062a8334",
+      "arguments_sha256": "9de4c384627a53af29962bd15c65a09bdcac9ddd8149a5d5d49052e8c1a3acc7",
+      "decided_at": "1796453702.303",
+      "decision": "approved",
+      "expires_at": "1796453706.250",
+      "requested_at": "1796453702.250"
+    },
+    "arguments_sha256": "9de4c384627a53af29962bd15c65a09bdcac9ddd8149a5d5d49052e8c1a3acc7",
+    "binding_generation": 1,
+    "binding_id": "binding-s1",
+    "binding_rev": "binding-rev-1",
+    "caller": {
+      "id": "goose-session-s1",
+      "kind": "goose_gateway"
+    },
+    "dispatch": {
+      "intent_written_at": "1796453702.307",
+      "sent": true
+    },
+    "env_rev": "sha256:72e3f0993ce7373bdd0a4977c67905977aa920653faa95d76ee222afdd8d8c7f",
+    "environment_id": "env.python.core",
+    "goose_call_id": "unknown",
+    "invocation_id": "7d9fb0547ed9f95334346dfe0ced71a1",
+    "late": false,
+    "outcome": {
+      "error": null,
+      "recorded_at": "1796453702.318",
+      "result_sha256": "89a9d13685f6cd6d4c004587885cd072fc320bafb5b04c9d7eff973bb35a7aa0",
+      "status": "completed"
+    },
+    "policy": "needs_approval",
+    "policy_rev": "policy-1",
+    "schema": "openbox.invocation.v1",
+    "tool": "write"
+  },
+  {
+    "admitted_at": "1796453702.324",
+    "approval": {
+      "approval_id": "232de282eb277c126c32ca567fa4c3cf",
+      "arguments_sha256": "cd7f4a22aa72988a93b7482b42658cb1b500d4f6a659ee1bbcc41d1d48d1d9be",
+      "decided_at": "1796453702.334",
+      "decision": "denied",
+      "expires_at": "1796453706.328",
+      "requested_at": "1796453702.328"
+    },
+    "arguments_sha256": "cd7f4a22aa72988a93b7482b42658cb1b500d4f6a659ee1bbcc41d1d48d1d9be",
+    "binding_generation": 1,
+    "binding_id": "binding-s1",
+    "binding_rev": "binding-rev-1",
+    "caller": {
+      "id": "goose-session-s1",
+      "kind": "goose_gateway"
+    },
+    "dispatch": null,
+    "env_rev": "sha256:72e3f0993ce7373bdd0a4977c67905977aa920653faa95d76ee222afdd8d8c7f",
+    "environment_id": "env.python.core",
+    "goose_call_id": "unknown",
+    "invocation_id": "bff64724d2334740014c4971da09cf18",
+    "late": false,
+    "outcome": {
+      "error": {
+        "code": "denied",
+        "message": "denied by the user"
+      },
+      "recorded_at": "1796453702.338",
+      "result_sha256": null,
+      "status": "denied"
+    },
+    "policy": "needs_approval",
+    "policy_rev": "policy-1",
+    "schema": "openbox.invocation.v1",
+    "tool": "write"
+  },
+  {
+    "admitted_at": "1796453702.345",
+    "approval": {
+      "approval_id": "8f9963f1b940d220fe24d0c274fac6d0",
+      "arguments_sha256": "828e3736c0c0b99a3836a7aa1cd0c60ff24ec5430f7c6691adc2b56e0ce918fd",
+      "decided_at": "1796453702.358",
+      "decision": "approved",
+      "expires_at": "1796453706.349",
+      "requested_at": "1796453702.349"
+    },
+    "arguments_sha256": "828e3736c0c0b99a3836a7aa1cd0c60ff24ec5430f7c6691adc2b56e0ce918fd",
+    "binding_generation": 1,
+    "binding_id": "binding-s1",
+    "binding_rev": "binding-rev-1",
+    "caller": {
+      "id": "goose-session-s1",
+      "kind": "goose_gateway"
+    },
+    "dispatch": {
+      "intent_written_at": "1796453702.362",
+      "sent": true
+    },
+    "env_rev": "sha256:fd74be7c22a265bbee6d48e56912178a72d9e47be3a796d16d0886efed8431ff",
+    "environment_id": "env.rust.core",
+    "goose_call_id": "unknown",
+    "invocation_id": "bf5a8f9d6b744c2bc14faa7f06eb0b83",
+    "late": false,
+    "outcome": {
+      "error": null,
+      "recorded_at": "1796453702.373",
+      "result_sha256": "754b6e291e0271fa1c632f4d0362b574767565c4ef489489655c0b8e3e131283",
+      "status": "completed"
+    },
+    "policy": "needs_approval",
+    "policy_rev": "policy-1",
+    "schema": "openbox.invocation.v1",
+    "tool": "file_sha256"
+  },
+  {
+    "admitted_at": "1796453702.381",
+    "approval": {
+      "approval_id": "225ab9d267f4a40b17bfacdf7ea7201c",
+      "arguments_sha256": "828e3736c0c0b99a3836a7aa1cd0c60ff24ec5430f7c6691adc2b56e0ce918fd",
+      "decided_at": "1796453702.438",
+      "decision": "approved",
+      "expires_at": "1796453706.386",
+      "requested_at": "1796453702.386"
+    },
+    "arguments_sha256": "828e3736c0c0b99a3836a7aa1cd0c60ff24ec5430f7c6691adc2b56e0ce918fd",
+    "binding_generation": 1,
+    "binding_id": "binding-s1",
+    "binding_rev": "binding-rev-1",
+    "caller": {
+      "id": "direct-s1",
+      "kind": "direct"
+    },
+    "dispatch": {
+      "intent_written_at": "1796453702.443",
+      "sent": true
+    },
+    "env_rev": "sha256:fd74be7c22a265bbee6d48e56912178a72d9e47be3a796d16d0886efed8431ff",
+    "environment_id": "env.rust.core",
+    "goose_call_id": "unknown",
+    "invocation_id": "c4bf21caa695e9a8939e3c93f015eb96",
+    "late": false,
+    "outcome": {
+      "error": null,
+      "recorded_at": "1796453702.452",
+      "result_sha256": "754b6e291e0271fa1c632f4d0362b574767565c4ef489489655c0b8e3e131283",
+      "status": "completed"
+    },
+    "policy": "needs_approval",
+    "policy_rev": "policy-1",
+    "schema": "openbox.invocation.v1",
+    "tool": "file_sha256"
+  },
+  {
+    "admitted_at": "1796453702.459",
+    "approval": {
+      "approval_id": "80a81ff7af7970f4a0b38f91264d9a55",
+      "arguments_sha256": "828e3736c0c0b99a3836a7aa1cd0c60ff24ec5430f7c6691adc2b56e0ce918fd",
+      "decided_at": "1796453706.470",
+      "decision": "expired",
+      "expires_at": "1796453706.464",
+      "requested_at": "1796453702.464"
+    },
+    "arguments_sha256": "828e3736c0c0b99a3836a7aa1cd0c60ff24ec5430f7c6691adc2b56e0ce918fd",
+    "binding_generation": 1,
+    "binding_id": "binding-s1",
+    "binding_rev": "binding-rev-1",
+    "caller": {
+      "id": "goose-session-s1",
+      "kind": "goose_gateway"
+    },
+    "dispatch": null,
+    "env_rev": "sha256:fd74be7c22a265bbee6d48e56912178a72d9e47be3a796d16d0886efed8431ff",
+    "environment_id": "env.rust.core",
+    "goose_call_id": "unknown",
+    "invocation_id": "80698840982694907832221798a644c1",
+    "late": false,
+    "outcome": {
+      "error": {
+        "code": "denied",
+        "message": "approval expired"
+      },
+      "recorded_at": "1796453706.478",
+      "result_sha256": null,
+      "status": "denied"
+    },
+    "policy": "needs_approval",
+    "policy_rev": "policy-1",
+    "schema": "openbox.invocation.v1",
+    "tool": "file_sha256"
+  },
+  {
+    "admitted_at": "1796453707.040",
+    "approval": {
+      "approval_id": "1dc83d600ea3df0a6411df1aca6ba37e",
+      "arguments_sha256": "87f42653b3b000598303f42181065ff16c2d745aca56206f281bf4290c7532d5",
+      "decided_at": "1796453707.110",
+      "decision": "cancelled",
+      "expires_at": "1796453711.049",
+      "requested_at": "1796453707.049"
+    },
+    "arguments_sha256": "87f42653b3b000598303f42181065ff16c2d745aca56206f281bf4290c7532d5",
+    "binding_generation": 1,
+    "binding_id": "binding-s1",
+    "binding_rev": "binding-rev-1",
+    "caller": {
+      "id": "goose-session-s1",
+      "kind": "goose_gateway"
+    },
+    "dispatch": null,
+    "env_rev": "sha256:72e3f0993ce7373bdd0a4977c67905977aa920653faa95d76ee222afdd8d8c7f",
+    "environment_id": "env.python.core",
+    "goose_call_id": "unknown",
+    "invocation_id": "f65f8afdc40b02f83adb72d09a37f9f6",
+    "late": false,
+    "outcome": {
+      "error": {
+        "code": "cancelled",
+        "message": "cancelled while waiting for approval"
+      },
+      "recorded_at": "1796453707.116",
+      "result_sha256": null,
+      "status": "cancelled"
+    },
+    "policy": "needs_approval",
+    "policy_rev": "policy-1",
+    "schema": "openbox.invocation.v1",
+    "tool": "write"
+  },
+  {
+    "admitted_at": "1796453707.128",
+    "approval": {
+      "approval_id": "c92799b87df4fd4f65c1828fd5d7aee5",
+      "arguments_sha256": "1a13cb68dd6eeb00da3902117f6ad07e125a6740d8f8f061e8913a8b3f755e00",
+      "decided_at": "1796453707.191",
+      "decision": "cancelled",
+      "expires_at": "1796453711.133",
+      "requested_at": "1796453707.133"
+    },
+    "arguments_sha256": "1a13cb68dd6eeb00da3902117f6ad07e125a6740d8f8f061e8913a8b3f755e00",
+    "binding_generation": 1,
+    "binding_id": "binding-s1",
+    "binding_rev": "binding-rev-1",
+    "caller": {
+      "id": "goose-session-s1",
+      "kind": "goose_gateway"
+    },
+    "dispatch": null,
+    "env_rev": "sha256:72e3f0993ce7373bdd0a4977c67905977aa920653faa95d76ee222afdd8d8c7f",
+    "environment_id": "env.python.core",
+    "goose_call_id": "unknown",
+    "invocation_id": "fe313241b8d19f56c5840e45d04b52d9",
+    "late": false,
+    "outcome": {
+      "error": {
+        "code": "cancelled",
+        "message": "cancelled while waiting for approval"
+      },
+      "recorded_at": "1796453707.196",
+      "result_sha256": null,
+      "status": "cancelled"
+    },
+    "policy": "needs_approval",
+    "policy_rev": "policy-1",
+    "schema": "openbox.invocation.v1",
+    "tool": "write"
+  },
+  {
+    "admitted_at": "1796453707.210",
+    "approval": null,
+    "arguments_sha256": "2fbd28e394e501c09423406a3c715f0d5e54fd42481ad165b77c95af22258f73",
+    "binding_generation": 1,
+    "binding_id": "binding-s1",
+    "binding_rev": "binding-rev-1",
+    "caller": {
+      "id": "goose-session-s1",
+      "kind": "goose_gateway"
+    },
+    "dispatch": {
+      "intent_written_at": "1796453707.214",
+      "sent": true
+    },
+    "env_rev": "sha256:1227ddb6fdfcfe21e1a878c0f2b1eaa8ac0d5e30a91741e387a878dfe8662b75",
+    "environment_id": "env.rust.test",
+    "goose_call_id": "unknown",
+    "invocation_id": "a15c66fd85f56694ba6b2687ed0dc776",
+    "late": true,
+    "outcome": {
+      "error": null,
+      "recorded_at": "1796453708.773",
+      "result_sha256": "ba421eec2a49608b571f20fb0b94dce0431fd8bae78e0f06105e3c51c0030925",
+      "status": "completed"
+    },
+    "policy": "allow",
+    "policy_rev": "policy-3",
+    "schema": "openbox.invocation.v1",
+    "tool": "test_block"
+  },
+  {
+    "admitted_at": "1796453709.780",
+    "approval": null,
+    "arguments_sha256": "004aea84ab40722ada7d39d6418f16795476a3a69df336fa0978b962d316d8f5",
+    "binding_generation": 1,
+    "binding_id": "binding-s1",
+    "binding_rev": "binding-rev-1",
+    "caller": {
+      "id": "goose-session-s1",
+      "kind": "goose_gateway"
+    },
+    "dispatch": {
+      "intent_written_at": "1796453709.785",
+      "sent": true
+    },
+    "env_rev": "sha256:1227ddb6fdfcfe21e1a878c0f2b1eaa8ac0d5e30a91741e387a878dfe8662b75",
+    "environment_id": "env.rust.test",
+    "goose_call_id": "unknown",
+    "invocation_id": "f92af0a2a848f5f9676925b0e1780e62",
+    "late": false,
+    "outcome": {
+      "error": {
+        "code": "unavailable",
+        "message": "worker exited"
+      },
+      "recorded_at": "1796453709.837",
+      "result_sha256": null,
+      "status": "unknown"
+    },
+    "policy": "allow",
+    "policy_rev": "policy-3",
+    "schema": "openbox.invocation.v1",
+    "tool": "test_block"
+  }
+]
