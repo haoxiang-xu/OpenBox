@@ -1,0 +1,16 @@
+# Offline Host tests CI must run, one per line. A *_offline.py missing from this
+# list, or listed but missing on disk, fails the run: add new tests here.
+approval_wait_acp_offline.py
+attachment_acp_offline.py
+attachment_tool_retry_acp_offline.py
+generic_cold_recovery_counterexamples_offline.py
+generic_cold_recovery_matrix_offline.py
+generic_cold_recovery_stop_offline.py
+generic_cold_resume_acp_offline.py
+generic_host_acp_offline.py
+interactive_wait_acp_offline.py
+pupu_chat_acp_offline.py
+question_acp_offline.py
+question_tool_acp_offline.py
+skill_bundle_acp_offline.py
+skill_script_acp_offline.py

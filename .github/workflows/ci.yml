@@ -1,19 +1,174 @@
-name: OpenBox workbench
-on: [push, pull_request]
+name: OpenBox CI
+
+# Pull requests (any base branch) and pushes to main and the Host integration
+# branch, so the merged result also gets evidence. Feature-branch pushes are
+# covered by their pull request, so they are not built twice.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  push:
+    branches: [main, claude/openbox-c1-host-baseline]
+  # Nightly flake hunt on the Host integration branch. GitHub only fires
+  # schedule and workflow_dispatch from the default branch's copy of this
+  # file, so these take effect once this workflow is on main.
+  schedule:
+    - cron: '17 9 * * *' # 09:17 UTC
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or SHA to stress
+        default: claude/openbox-c1-host-baseline
+      repeat:
+        description: Repeats of the Host unit tests and cold-recovery/Stop tests
+        default: '8'
+
 permissions:
   contents: read
+
+# Label events never share a group with push runs: a ci:stress run and the
+# run for a push that lands at the same moment must not cancel each other
+# (they did, depending on which event GitHub created first). Other labels get
+# a group of their own so they cannot cancel anything.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && (github.event.label.name == 'ci:stress' && '-stress' || format('-{0}', github.run_id)) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
+  # Portable checks. macOS arm64 is covered (with the Host offline suite) by
+  # host-macos below, so it is not repeated here.
   check:
+    if: github.event.action != 'labeled' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          components: rustfmt, clippy
-      - run: cargo fmt --all --check
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        shell: bash
+        run: rustup toolchain install && rustc -V
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - if: runner.os == 'Linux'
+        name: Evidence verifier negative tests
+        run: python3 -B -m unittest discover -s .github/ci -p 'test_*.py' -v
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p openbox-lab -- --active --headless --deny
+
+  # macOS arm64: the Host's real target. Builds the exact PR head commit, runs
+  # fmt/clippy/tests and every Host *_offline.py against pinned native engines,
+  # and uploads binary + MANIFEST.json + raw logs named by that commit.
+  # Runs on drafts too: standard hosted runners are free on public repos.
+  # Superseded runs are still cancelled by the concurrency group above.
+  host-macos:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:stress'
+    runs-on: macos-26
+    # Single pass ~22 min, ci:stress ~42 min, nightly (8x) ~80 min.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 180 || 90 }}
+    env:
+      NIGHTLY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+      # What to check out: the PR head, the pushed commit, or for nightly runs
+      # the integration branch (its SHA is recorded from the checkout).
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (inputs.ref || 'claude/openbox-c1-host-baseline')) || github.sha }}
+      # Stress applies only to the run started by adding the ci:stress label;
+      # later pushes go back to a single pass even if the label stays on.
+      STRESS: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:stress' }}
+      # Offline tests repeated under stress/nightly. Passed to verify-evidence
+      # as an output, so the verifier never takes the scope from the bundle.
+      REPEAT_MATCH: cold_recovery|cold_resume
+      ARTIFACT: openbox-host-evidence-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || github.event.pull_request.head.sha || github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
+    # The commit actually checked out, resolved once here, so verify-evidence
+    # checks the same source even if a branch ref moves during the run.
+    outputs:
+      sha: ${{ steps.src.outputs.sha }}
+      repeat: ${{ steps.src.outputs.repeat }}
+      repeat_match: ${{ steps.src.outputs.repeat_match }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - id: src
+        name: Record the checked-out commit and requested repetitions
+        env:
+          REPEAT: ${{ env.NIGHTLY == 'true' && (inputs.repeat || '8') || env.STRESS == 'true' && '3' || '1' }}
+        run: |
+          case "$REPEAT" in ''|*[!0-9]*|0*) echo "repeat must be a positive integer: $REPEAT" >&2; exit 1;; esac
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "repeat=$REPEAT" >> "$GITHUB_OUTPUT"
+          echo "repeat_match=$REPEAT_MATCH" >> "$GITHUB_OUTPUT"
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install && rustc -V
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/host-asset-archives
+          key: host-assets-${{ hashFiles('.github/ci/host-assets.json') }}
+      - name: Stage pinned native closure
+        run: |
+          python3 -B .github/ci/stage_host_assets.py .github/ci/host-assets.json \
+            "$RUNNER_TEMP/host-asset-archives" "$RUNNER_TEMP/host-assets"
+      - name: Build, test and record evidence
+        env:
+          OPENBOX_TEST_ASSETS: ${{ runner.temp }}/host-assets
+          OPENBOX_TEST_NODE: ${{ runner.temp }}/host-assets/node-v24.18.0-darwin-arm64/bin/node
+          # Only a SHA can be compared with HEAD; nightly runs check out a branch.
+          OPENBOX_HEAD_SHA: ${{ env.NIGHTLY != 'true' && env.HEAD_SHA || '' }}
+          OPENBOX_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          OPENBOX_HEAD_REF: ${{ github.head_ref || (env.NIGHTLY == 'true' && env.HEAD_SHA) || github.ref_name }}
+          OPENBOX_PR_NUMBER: ${{ github.event.pull_request.number }}
+          # Stress: Host unit tests and the cold-recovery/Stop offline tests 3x
+          # (~45 min); the rest of the suite once.
+          # Nightly: the same subset 8x by default (a 5% flake shows up with
+          # ~34% probability per night per test, ~95% within a week).
+          OPENBOX_REPEAT: ${{ steps.src.outputs.repeat }}
+          OPENBOX_REPEAT_MATCH: ${{ steps.src.outputs.repeat_match }}
+          OPENBOX_ARTIFACT: ${{ env.ARTIFACT }}
+        run: python3 -B .github/ci/run_host_evidence.py "$RUNNER_TEMP/evidence"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Re-checks the uploaded bundle on another runner after the artifact round
+  # trip, so reviewers can read the binary/manifest match in a job log
+  # instead of downloading the bundle themselves.
+  verify-evidence:
+    needs: host-macos
+    # always(): also runs when the run was cancelled, so a cancelled bundle is
+    # read back and shown as incomplete (this job then fails, by design).
+    if: always() && needs.host-macos.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The same commit host-macos built, to recompute the source digests.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.host-macos.outputs.sha || github.event.pull_request.head.sha || github.sha }}
+          path: src
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: openbox-host-evidence-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || github.event.pull_request.head.sha || github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
+          path: bundle
+      - name: Check manifest, commit, source and binary digests, results, platform
+        env:
+          OPENBOX_EXPECTED_REPEAT: ${{ needs.host-macos.outputs.repeat }}
+          OPENBOX_EXPECTED_REPEAT_MATCH: ${{ needs.host-macos.outputs.repeat_match }}
+        run: |
+          python3 -B src/.github/ci/verify_evidence.py bundle src \
+            "${{ needs.host-macos.outputs.sha || github.event.pull_request.head.sha || github.sha }}"
