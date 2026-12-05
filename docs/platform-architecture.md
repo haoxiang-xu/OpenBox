@@ -1,6 +1,6 @@
 # OpenBox 平台架构：客户端、Harness 与 Box 环境分开
 
-> **2026-12-03 update (haoxiang-xu/PuPu#549):** the agent/harness ownership on this page is superseded by [goose-architecture.md](goose-architecture.md) and [ADR-0006](decisions/0006-goose-native-foundation.md). Goose is the general agent harness; the "native OpenBox Rust harness" below is no longer being extended. Box, environment, Host and isolation boundaries on this page still apply where the new page does not override them.
+> **2026-12-03 update (haoxiang-xu/PuPu#549):** the agent/harness ownership on this page is superseded by [goose-architecture.md](goose-architecture.md) and [ADR-0006](decisions/0006-goose-native-foundation.md). Goose is the general agent harness (in 0.2.x only in PuPu dev mode, behind an explicit switch; current features keep their routes); the "native OpenBox Rust harness" below is no longer being extended. Box, environment, Host and isolation boundaries on this page still apply where the new page does not override them.
 
 日期：2026-10-30（America/Vancouver）。2026-11-28 补记。**平台目标按本页推进，C1 进入实施。** 当前可运行的是 OpenTUI 与 Rust Host 的本地确定性切片及旧 Ratatui 实验台。已验证范围见[验证记录](validation.md)。
 
