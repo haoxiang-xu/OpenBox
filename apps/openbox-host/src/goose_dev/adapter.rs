@@ -564,6 +564,27 @@ impl Goose {
         .await
     }
 
+    /// Install text as session instructions via
+    /// `_goose/unstable/session/system-prompt/set` (append mode). Unlike recipe
+    /// text, this is not rendered as a template.
+    pub async fn set_session_instructions(&self, key: &str, text: &str) -> Result<(), Refusal> {
+        let r = self
+            .request(
+                "_goose/unstable/session/system-prompt/set",
+                json!({"sessionId": self.session_id(), "mode": "append", "key": key, "text": text}),
+                Duration::from_secs(30),
+            )
+            .await;
+        if r.get("result").is_some() {
+            Ok(())
+        } else {
+            Err(refuse(
+                "goose_unavailable",
+                format!("setting session instructions failed: {r}"),
+            ))
+        }
+    }
+
     pub fn session_id(&self) -> String {
         self.session_id.lock().expect("session").clone()
     }

@@ -21,7 +21,7 @@ use super::core::{Core, CoreConfig, Decision, Policy, Respond, Route, recover};
 use super::env::read_record;
 use super::gateway::Gateway;
 use super::probe::{confirm_previous_children, start_time};
-use super::projection::{Projection, ProjectionInput, project};
+use super::projection::{Projection, ProjectionInput, SYSTEM_PROMPT_KEY, project};
 use super::worker::{Worker, WorkerSpec};
 use axum::{
     Json, Router,
@@ -63,6 +63,7 @@ pub const REFUSAL_CODES: &[&str] = &[
     "permission_store_empty",
     "real_provider_not_authorized",
     "run_busy",
+    "template_syntax_unsupported",
 ];
 
 #[derive(Deserialize, Clone)]
@@ -356,11 +357,14 @@ async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) 
         let Ok(bb) = serde_json::from_value::<BuilderBody>(builder.clone()) else {
             return bad(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
         };
-        let tools: Vec<String> = d
+        // Gateway tools as (PuPu toolkit ID, tool). The retained Python tools are
+        // Unchain CoreToolkit methods, which PuPu lists under toolkit `core`;
+        // OpenBox's Rust tools have no PuPu toolkit yet (S4) and use their own ID.
+        let tools: Vec<(String, String)> = d
             .core
-            .tools()
-            .iter()
-            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .tool_environments()
+            .into_iter()
+            .map(|(env, t)| (toolkit_for_environment(&env), t))
             .collect();
         match project(&ProjectionInput {
             resource_id: &bb.resource_id,
@@ -530,7 +534,9 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
             r.status = status.into();
             r.refusal = refusal;
         });
-        d.gateway.restrict(None);
+        // The tool restriction stays until the next session is opened: a
+        // Builder session stays open after its run, so lifting it here would
+        // widen what that session could reach.
         *d.active.lock().expect("active") = None;
     };
     let budget = match &job {
@@ -543,13 +549,14 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
     };
     let text = match job {
         Job::Chat(text) => {
-            d.gateway.restrict(None);
             let kind = *d.session_kind.lock().expect("kind");
             if kind != "chat" {
                 if let Err(r) = goose.open_chat_session().await {
                     return finish(&d, "refused", Some(r));
                 }
                 *d.session_kind.lock().expect("kind") = "chat";
+                // The Builder session is no longer the current one.
+                d.gateway.restrict(None);
             }
             text
         }
@@ -560,6 +567,12 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
             *d.session_kind.lock().expect("kind") = "builder";
             if let Err(r) = goose
                 .open_session(json!({"recipeDeeplink": p.deeplink}), p.tools.clone())
+                .await
+            {
+                return finish(&d, "refused", Some(r));
+            }
+            if let Err(r) = goose
+                .set_session_instructions(SYSTEM_PROMPT_KEY, &p.system_prompt)
                 .await
             {
                 return finish(&d, "refused", Some(r));
@@ -674,6 +687,14 @@ async fn cancel(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes)
         }
     }
     Json(d.snapshot(&b.run_id).await).into_response()
+}
+
+fn toolkit_for_environment(env: &str) -> String {
+    match env {
+        "env.python.core" => "core".into(),
+        "env.rust.core" => "openbox.rust".into(),
+        other => other.into(),
+    }
 }
 
 /// Canonical form of a path that may not exist yet: the nearest existing

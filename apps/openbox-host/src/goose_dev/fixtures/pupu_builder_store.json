@@ -191,12 +191,6 @@
           "write"
          ],
          "id": "core"
-        },
-        {
-         "enabled_tools": [
-          "file_sha256"
-         ],
-         "id": "openbox_rust"
         }
        ]
       },
@@ -206,9 +200,9 @@
     ],
     "schema_version": 1
    },
-   "draft_digest": "e4e6591d320c5a4fe0471f153583185eef3a4c4dd1346cf4ba134ce7cbb38971",
+   "draft_digest": "e3497c595eb5e4d829c7211b65d0d601bf899dd92915e9ea1a5c465a100f2e94",
    "preflight": {
-    "definition_digest": "e4e6591d320c5a4fe0471f153583185eef3a4c4dd1346cf4ba134ce7cbb38971",
+    "definition_digest": "e3497c595eb5e4d829c7211b65d0d601bf899dd92915e9ea1a5c465a100f2e94",
     "ok": true
    },
    "saved": true
@@ -371,12 +365,6 @@
           "write"
          ],
          "id": "core"
-        },
-        {
-         "enabled_tools": [
-          "file_sha256"
-         ],
-         "id": "openbox_rust"
         }
        ]
       },
@@ -411,9 +399,9 @@
     ],
     "schema_version": 1
    },
-   "draft_digest": "dfe51f943957780dff30891c296295119c7dcecf09f11037803e24924328a6ee",
+   "draft_digest": "74252fbddfc72b4d997ef366a73c19d4ff2e3eca0d2fce75c429796ae914e50e",
    "preflight": {
-    "definition_digest": "dfe51f943957780dff30891c296295119c7dcecf09f11037803e24924328a6ee",
+    "definition_digest": "74252fbddfc72b4d997ef366a73c19d4ff2e3eca0d2fce75c429796ae914e50e",
     "ok": true
    },
    "saved": true
@@ -588,12 +576,6 @@
           "write"
          ],
          "id": "core"
-        },
-        {
-         "enabled_tools": [
-          "file_sha256"
-         ],
-         "id": "openbox_rust"
         }
        ]
       },
@@ -603,14 +585,14 @@
     ],
     "schema_version": 1
    },
-   "draft_digest": "728df3a72244790cc8182a97dc697d7a70c94dac67f55970c946199006f330e3",
+   "draft_digest": "04a0faa82bde256893db8695f688b710cfce5754a4fac6eb63f3048ecfef5ecc",
    "preflight": {
-    "definition_digest": "728df3a72244790cc8182a97dc697d7a70c94dac67f55970c946199006f330e3",
+    "definition_digest": "04a0faa82bde256893db8695f688b710cfce5754a4fac6eb63f3048ecfef5ecc",
     "ok": true
    },
    "saved": true
   },
-  "hash": {
+  "copy": {
    "diagnostics": [],
    "document": {
     "edges": [
@@ -639,9 +621,9 @@
       "target_port_id": "attach_bot"
      }
     ],
-    "id": "goose-dev-hash",
+    "id": "goose-dev-copy",
     "kind": "agent",
-    "name": "goose-dev-hash",
+    "name": "goose-dev-copy",
     "nodes": [
      {
       "config": {
@@ -760,12 +742,6 @@
           "write"
          ],
          "id": "core"
-        },
-        {
-         "enabled_tools": [
-          "file_sha256"
-         ],
-         "id": "openbox_rust"
         }
        ]
       },
@@ -775,9 +751,174 @@
     ],
     "schema_version": 1
    },
-   "draft_digest": "e43ddb56c46dbf7ebe17d48139d357066b52afa256d974de46b706804bc88c8a",
+   "draft_digest": "8bf3dbc0d9f0e2c31f93ec425d719496e5f0d04a48308b7f3419a6fe38585109",
    "preflight": {
-    "definition_digest": "e43ddb56c46dbf7ebe17d48139d357066b52afa256d974de46b706804bc88c8a",
+    "definition_digest": "8bf3dbc0d9f0e2c31f93ec425d719496e5f0d04a48308b7f3419a6fe38585109",
+    "ok": true
+   },
+   "saved": true
+  },
+  "foreign_toolkit": {
+   "diagnostics": [],
+   "document": {
+    "edges": [
+     {
+      "id": "flow-start-agent",
+      "kind": "flow",
+      "source_node_id": "start",
+      "source_port_id": "out",
+      "target_node_id": "agent",
+      "target_port_id": "in"
+     },
+     {
+      "id": "flow-agent-end",
+      "kind": "flow",
+      "source_node_id": "agent",
+      "source_port_id": "out",
+      "target_node_id": "end",
+      "target_port_id": "in"
+     },
+     {
+      "id": "attach-tools-agent",
+      "kind": "attach",
+      "source_node_id": "tools",
+      "source_port_id": "attach_top",
+      "target_node_id": "agent",
+      "target_port_id": "attach_bot"
+     }
+    ],
+    "id": "goose-dev-foreign",
+    "kind": "agent",
+    "name": "goose-dev-foreign",
+    "nodes": [
+     {
+      "config": {
+       "execution": {
+        "outputs": [
+         {
+          "name": "text",
+          "source": {
+           "kind": "result",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ]
+       }
+      },
+      "id": "start",
+      "type": "start"
+     },
+     {
+      "config": {
+       "execution": {
+        "inputs": [
+         {
+          "missing": "error",
+          "name": "text",
+          "value": {
+           "kind": "ref",
+           "node_id": "start",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ],
+        "outputs": [
+         {
+          "name": "message",
+          "source": {
+           "kind": "result",
+           "path": [
+            "message"
+           ]
+          }
+         }
+        ]
+       },
+       "kernel": {
+        "history": "root",
+        "json_schema": null,
+        "max_iterations": 12,
+        "output_tokens": 512,
+        "overflow": "error",
+        "profile": {
+         "capabilities": {
+          "files": true,
+          "images": true,
+          "json_schema": true
+         },
+         "context_window": 1047576,
+         "credential_ref": "openai",
+         "endpoint": "https://api.openai.com/v1",
+         "id": "openai:gpt-4.1",
+         "model": "gpt-4.1",
+         "output_limit": 16384,
+         "protocol": "openai-responses",
+         "provider": "openai"
+        },
+        "prompt": "You are a careful file assistant. Do exactly what the task asks. Task: {{#input.text#}}",
+        "schema_version": 1
+       }
+      },
+      "id": "agent",
+      "type": "agent"
+     },
+     {
+      "config": {
+       "execution": {
+        "inputs": [
+         {
+          "missing": "error",
+          "name": "message",
+          "value": {
+           "kind": "ref",
+           "node_id": "agent",
+           "path": [
+            "message"
+           ]
+          }
+         }
+        ],
+        "outputs": [
+         {
+          "name": "message",
+          "source": {
+           "kind": "input",
+           "path": [
+            "message"
+           ]
+          }
+         }
+        ]
+       }
+      },
+      "id": "end",
+      "type": "end"
+     },
+     {
+      "config": {
+       "merge_with_user_selected": false,
+       "toolkits": [
+        {
+         "enabled_tools": [
+          "write"
+         ],
+         "id": "mcp.workspace.filesystem"
+        }
+       ]
+      },
+      "id": "tools",
+      "type": "toolkit_pool"
+     }
+    ],
+    "schema_version": 1
+   },
+   "draft_digest": "630c9d7ac48e2f1cfc625168ed856fda9f868b7b88d286cda5f49cb55f7064dc",
+   "preflight": {
+    "definition_digest": "630c9d7ac48e2f1cfc625168ed856fda9f868b7b88d286cda5f49cb55f7064dc",
     "ok": true
    },
    "saved": true
@@ -940,12 +1081,6 @@
           "write"
          ],
          "id": "core"
-        },
-        {
-         "enabled_tools": [
-          "file_sha256"
-         ],
-         "id": "openbox_rust"
         }
        ]
       },
@@ -962,7 +1097,7 @@
     ],
     "schema_version": 1
    },
-   "draft_digest": "1ebe5ee0ae400760697b25893f09f7ad3bb0629215adab45c0630975ac4a9e01",
+   "draft_digest": "24d28703f012725d62e74a6c3bd86a56a4da73b8b0f19f025948d023fb51fee0",
    "preflight": {
     "code": "missing_value",
     "message": "hooks pool must contain a Hook",
@@ -1138,12 +1273,6 @@
           "write"
          ],
          "id": "core"
-        },
-        {
-         "enabled_tools": [
-          "file_sha256"
-         ],
-         "id": "openbox_rust"
         }
        ]
       },
@@ -1153,9 +1282,9 @@
     ],
     "schema_version": 1
    },
-   "draft_digest": "24ca72c2f31548bebb76301701a5e38019b502b5242de34a3a363a4d244fd4ff",
+   "draft_digest": "3eef5c2316f365536b1efe78b4c16590010a27d6c6de1712d52b560f66317979",
    "preflight": {
-    "definition_digest": "24ca72c2f31548bebb76301701a5e38019b502b5242de34a3a363a4d244fd4ff",
+    "definition_digest": "3eef5c2316f365536b1efe78b4c16590010a27d6c6de1712d52b560f66317979",
     "ok": true
    },
    "saved": true
@@ -1286,12 +1415,6 @@
           "write"
          ],
          "id": "core"
-        },
-        {
-         "enabled_tools": [
-          "file_sha256"
-         ],
-         "id": "openbox_rust"
         }
        ]
       },
@@ -1301,7 +1424,7 @@
     ],
     "schema_version": 1
    },
-   "draft_digest": "6467f625c8d0c8f11ed5c1b8eaecdb6b539f80dd76d9e5765c0d737120406453",
+   "draft_digest": "292720723c2f2d67e591869db53c4a6bedd62fdfa37e4fa4fafeda3c1c12487b",
    "preflight": {
     "code": "invalid_shape",
     "message": "Agent node requires execution and kernel configuration",
@@ -1638,12 +1761,6 @@
           "write"
          ],
          "id": "core"
-        },
-        {
-         "enabled_tools": [
-          "file_sha256"
-         ],
-         "id": "openbox_rust"
         }
        ]
       },
@@ -1660,7 +1777,7 @@
     ],
     "schema_version": 1
    },
-   "draft_digest": "b41091f63561fdf3f0131103b5e73cdd880fd2696727ff4546db2ceb53556d4d",
+   "draft_digest": "6b0fd630bc93674c95326cbc9b8222ba6d1ddac62c358833d1e95d268eb806e7",
    "preflight": {
     "code": "missing_value",
     "message": "subagent pool must contain an Agent",
@@ -1825,12 +1942,6 @@
           "write"
          ],
          "id": "core"
-        },
-        {
-         "enabled_tools": [
-          "file_sha256"
-         ],
-         "id": "openbox_rust"
         }
        ]
       },
@@ -1840,9 +1951,9 @@
     ],
     "schema_version": 1
    },
-   "draft_digest": "31dc588310cb47f3ce12d3d52c3b0ea80597b4a4f7d60303ea14ef45dd09fc0f",
+   "draft_digest": "21465aa446cc543528ce0ece38d32c7ace6e937c88e4976cd4781209996b4654",
    "preflight": {
-    "definition_digest": "31dc588310cb47f3ce12d3d52c3b0ea80597b4a4f7d60303ea14ef45dd09fc0f",
+    "definition_digest": "21465aa446cc543528ce0ece38d32c7ace6e937c88e4976cd4781209996b4654",
     "ok": true
    },
    "saved": true
@@ -2172,12 +2283,6 @@
           "write"
          ],
          "id": "core"
-        },
-        {
-         "enabled_tools": [
-          "file_sha256"
-         ],
-         "id": "openbox_rust"
         }
        ]
       },
@@ -2197,7 +2302,7 @@
     ],
     "schema_version": 1
    },
-   "draft_digest": "cb64f0f21e4d16f9e4e7c4dcfa95c84e39f0f9fe5472347dd2cec6f7f742ab03",
+   "draft_digest": "a5b585c90b05a0ac123670c43ac6c640bd422c8d76d89686c4d39f056e1e2a4d",
    "preflight": {
     "code": "invalid_shape",
     "message": "Agent node requires execution and kernel configuration",

@@ -332,6 +332,17 @@ impl Core {
         v
     }
 
+    /// (environment ID, tool name) for every routed tool.
+    pub fn tool_environments(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = self
+            .routes
+            .iter()
+            .map(|(n, r)| (r.worker.environment_id.clone(), n.clone()))
+            .collect();
+        v.sort();
+        v
+    }
+
     pub fn has_tool(&self, name: &str) -> bool {
         self.routes.contains_key(name)
     }

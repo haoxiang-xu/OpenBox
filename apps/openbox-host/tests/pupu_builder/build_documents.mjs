@@ -31,10 +31,14 @@ function base({ id, prompt, toolkits, outputTokens, jsonSchema, kernel = true, e
   return { doc, node, add: (cmd) => { doc = must(g.add_node(doc, cmd)); return doc; } };
 }
 
-const TOOLS = [{ id: 'core', enabled_tools: ['read', 'write'] }, { id: 'openbox_rust', enabled_tools: ['file_sha256'] }];
+// Real PuPu toolkit IDs only: `core` is PuPu's ID for Unchain's CoreToolkit
+// (unchain_adapter.py toolkit map); `mcp.workspace.filesystem` is a PuPu MCP
+// toolkit ID. OpenBox's Rust tool has no PuPu toolkit yet (S4).
+const TOOLS = [{ id: 'core', enabled_tools: ['read', 'write'] }];
 const PROMPT = 'You are a careful file assistant. Do exactly what the task asks. Task: {{#input.text#}}';
 const out = {};
-out.hash = base({ id: 'goose-dev-hash', prompt: PROMPT, toolkits: TOOLS, outputTokens: 512 }).doc;
+out.copy = base({ id: 'goose-dev-copy', prompt: PROMPT, toolkits: TOOLS, outputTokens: 512 }).doc;
+out.foreign_toolkit = base({ id: 'goose-dev-foreign', prompt: PROMPT, toolkits: [{ id: 'mcp.workspace.filesystem', enabled_tools: ['write'] }], outputTokens: 512 }).doc;
 out.read_only = base({ id: 'goose-dev-read-only', prompt: PROMPT, toolkits: [{ id: 'core', enabled_tools: ['read'] }], outputTokens: 512 }).doc;
 out.no_kernel = base({ id: 'goose-dev-no-kernel', prompt: PROMPT, toolkits: TOOLS, kernel: false }).doc;
 out.tool_unavailable = base({ id: 'goose-dev-shell', prompt: PROMPT, toolkits: [{ id: 'core', enabled_tools: ['read', 'shell', 'lsp'] }], outputTokens: 512 }).doc;

@@ -111,9 +111,8 @@ def main() -> None:
     (ctx.ws / "notes").mkdir(parents=True)
     readme = ctx.ws / "README.md"
     readme.write_text("OpenBox Goose dev experiment workspace.\n")
-    expected = hashlib.sha256(readme.read_bytes()).hexdigest()
-    target = ctx.ws / "notes" / "hash.txt"
-    task = f"Write the SHA-256 of {readme} into {target}."
+    target = ctx.ws / "notes" / "copy.txt"
+    task = f"Read {readme} and write the word copied into {target}."
     case(
         "fixture provenance: every Builder document was produced by PuPu dev ddfebe31's own modules and saved by its store with Unchain 4566816",
         FIXTURE["provenance"]["pupu_commit"] == "ddfebe312e6b32d9ca89adefccd14372e8375331" and not FIXTURE["provenance"]["pupu_dirty"] and FIXTURE["provenance"]["unchain_commit"] == "4566816ec53aebcccf045d77ec347d8f397691e3" and all(r["saved"] for r in FIXTURE["results"].values()),
@@ -121,25 +120,25 @@ def main() -> None:
         pupu_preflight={k: v.get("preflight", {}).get("ok") for k, v in FIXTURE["results"].items()},
     )
 
-    # ---------------- A: §13 scenario started from a Builder Agent ----------------
+    # ---------------- A: a Builder Agent (PuPu toolkit `core`: read, write) ----------------
     prov = s2.Provider([
-        {"tool": "file_sha256", "arguments": {"path": str(readme)}},
-        {"tool": "write", "arguments": {"path": str(target), "content": "{last_result.sha256}\n"}},
-        {"text": "Done: the hash is in notes/hash.txt."},
+        {"tool": "read", "arguments": {"path": str(readme)}},
+        {"tool": "write", "arguments": {"path": str(target), "content": "copied\n"}},
+        {"text": "Done: notes/copy.txt is written."},
         {"tool": "write", "arguments": {"path": str(ctx.ws / "notes" / "denied.txt"), "content": "x"}},
         {"text": "The write was denied, so nothing was written."},
     ])
     h = s2.DevHost(ctx, "builder", prov)
     code, caps = h.post("/v1/dev/goose/capabilities", {})
-    snap = builder_run(h, "hash", {"text": task})
+    snap = builder_run(h, "copy", {"text": task})
     wire = prov.scripted()
     recs = snap["invocations"]
     case(
-        "Builder Agent (PuPu-produced document) runs on the actual Goose: Rust file_sha256 approved, Python write approved, file read back independently, completed, End output is Goose's final message",
-        caps["matrix"]["builder_single_agent"] is True and snap["status"] == "completed" and target.read_text() == expected + "\n" and [r["tool"] for r in recs] == ["file_sha256", "write"] and snap["output"] == {"message": "Done: the hash is in notes/hash.txt."} and snap["projection_sha256"],
+        "Builder Agent (PuPu-produced document, toolkit core) runs on the actual Goose: read approved, write approved, file read back independently, Goose received the read result, completed, End output is Goose's final message",
+        caps["matrix"]["builder_single_agent"] is True and snap["status"] == "completed" and target.read_text() == "copied\n" and [r["tool"] for r in recs] == ["read", "write"] and any("OpenBox Goose dev experiment workspace." in m for m in s2.tool_messages(wire[1])) and snap["output"] == {"message": "Done: notes/copy.txt is written."} and snap["projection_sha256"],
         snapshot=snap,
     )
-    doc, _ = variant("hash")
+    doc, _ = variant("copy")
     kernel = next(n for n in doc["nodes"] if n["type"] == "agent")["config"]["kernel"]
     rendered = kernel["prompt"].replace("{{#input.text#}}", task)
     case(
@@ -152,11 +151,11 @@ def main() -> None:
     )
     offered = sorted({t["function"]["name"] for r in wire for t in r["body"].get("tools") or []})
     case(
-        "recipe session tool set on the wire: exactly the projection's gateway tools plus Goose's load_skill",
-        offered == ["load_skill", "openbox__file_sha256", "openbox__read", "openbox__write"],
+        "recipe session tool set on the wire: exactly the projection's gateway tools (core/read, core/write) plus Goose's load_skill; the gateway's Rust tool is not offered",
+        offered == ["load_skill", "openbox__read", "openbox__write"],
         offered=offered,
     )
-    deny = builder_run(h, "hash", {"text": "write a file I will deny"}, decide=lambda p: "deny")
+    deny = builder_run(h, "copy", {"text": "write a file I will deny"}, decide=lambda p: "deny")
     case(
         "deny on a Builder run: nothing dispatched or written, Goose finishes with its own answer",
         deny["status"] == "completed" and deny["invocations"][-1]["outcome"]["status"] == "denied" and deny["invocations"][-1]["dispatch"] is None and not (ctx.ws / "notes" / "denied.txt").exists(),
@@ -176,15 +175,22 @@ def main() -> None:
         snapshot=ro,
     )
 
-    # ---------------- C: template syntax in prompts stays literal ----------------
-    prov.srv.script.extend([{"text": "ok"}])
+    # ---------------- C: template syntax stays literal (S3 review finding 1) ----------------
+    evil = "A {{#}} {{ 7*7 }} {% raw %} B"
+    prov.srv.script.extend([{"text": "ok"}, {"text": "ok"}])
     before = len(prov.scripted())
-    tt = builder_run(h, "template_text", {"text": "{{ injected }} {% if 1 %}x{% endif %}"})
-    sysmsg = system_text(prov.scripted()[before])
+    tt = builder_run(h, "template_text", {"text": evil})
+    req = prov.scripted()[before]
+    sysmsg = system_text(req)
+    users = user_texts(req)
+    chat_evil = h.run(evil)
+    chat_users = user_texts(prov.scripted()[-1])
     case(
-        "template syntax in the kernel prompt and in inputs reaches the model as literal text (Goose renders recipe text as a template; the projection passes it in a raw block)",
-        tt["status"] == "completed" and "{{ not_a_var }}" in sysmsg and "{% if x %}y{% endif %}" in sysmsg and "{{ injected }}" in sysmsg and "{% raw %}" not in sysmsg,
-        system_excerpt=sysmsg[sysmsg.find("Literal"):sysmsg.find("Literal") + 200],
+        "the review's input `A {{#}} {{ 7*7 }} {% raw %} B` and the saved prompt's `{{ not_a_var }}` / `{% if x %}` reach the model literally (system prompt and task), nothing is evaluated (no 49), the run completes; the same text as chat input also stays literal",
+        tt["status"] == "completed" and evil in sysmsg and "{{ not_a_var }}" in sysmsg and "{% if x %}y{% endif %}" in sysmsg and any(evil in u for u in users) and " 49 " not in sysmsg and chat_evil["status"] == "completed" and any(u.startswith(evil) for u in chat_users),
+        system_excerpt=sysmsg[sysmsg.find("Literal"):sysmsg.find("Literal") + 220],
+        task_message=users[:1],
+        chat_message=chat_users[:1],
     )
 
     # ---------------- D: back to chat in the same generation ----------------
@@ -206,6 +212,7 @@ def main() -> None:
 
     # ---------------- E: every refusal before Goose starts ----------------
     expect = {
+        "foreign_toolkit": "tool_unavailable",
         "no_kernel": "kernel_not_upgraded",
         "tool_unavailable": "tool_unavailable",
         "context_required": "context_required",
@@ -221,14 +228,13 @@ def main() -> None:
         inputs = {"text": "x", "context": "c"} if name == "context_required" else {"text": "x"}
         r = builder_run(hr, name, inputs)
         got[name] = r["refusal"]
-    doc, digest = variant("hash")
+    doc, digest = variant("copy")
     extra = {
         "attachments": (builder_run(hr, "attachments", {"text": "x", "images": ["a.png"]}), "attachments_unsupported"),
-        "stale_binding": (builder_run(hr, "hash", {"text": "x"}, binding=binding_for(doc, "0" * 64)), "engine_binding_stale"),
-        "foreign_binding": (builder_run(hr, "hash", {"text": "x"}, binding=binding_for(doc, digest, schema="pupu.other.v1")), "engine_binding_missing"),
-        "other_goose_in_binding": (builder_run(hr, "hash", {"text": "x"}, binding=binding_for(doc, digest, goose_artifact={"version": "1.61.1", "binary_sha256": "0" * 64})), "goose_digest_mismatch"),
-        "edited_document": (builder_run(hr, "hash", {"text": "x"}, doc_override={**doc, "name": "edited after binding"}), "engine_binding_stale"),
-        "raw_block_terminator": (builder_run(hr, "template_text", {"text": "{% endraw %}{{ x }}"}), "unsupported_node"),
+        "stale_binding": (builder_run(hr, "copy", {"text": "x"}, binding=binding_for(doc, "0" * 64)), "engine_binding_stale"),
+        "foreign_binding": (builder_run(hr, "copy", {"text": "x"}, binding=binding_for(doc, digest, schema="pupu.other.v1")), "engine_binding_missing"),
+        "other_goose_in_binding": (builder_run(hr, "copy", {"text": "x"}, binding=binding_for(doc, digest, goose_artifact={"version": "1.61.1", "binary_sha256": "0" * 64})), "goose_digest_mismatch"),
+        "edited_document": (builder_run(hr, "copy", {"text": "x"}, doc_override={**doc, "name": "edited after binding"}), "engine_binding_stale"),
     }
     for k, (r, c) in extra.items():
         got[k] = r["refusal"]
@@ -246,7 +252,7 @@ def main() -> None:
     pb = s2.Provider([{"text": "chat first"}, {"text": "never"}])
     hb = s2.DevHost(ctx, "builder-budget", pb)
     hb.run("start Goose with the Host's chat budget")
-    rb = builder_run(hb, "hash", {"text": "x"})
+    rb = builder_run(hb, "copy", {"text": "x"})
     hb.stop()
     case(
         "a Builder run needing other process-wide budgets than the running Goose (GOOSE_MAX_TOKENS/GOOSE_CONTEXT_LIMIT) is refused budget_not_preservable, not run with the wrong budget",

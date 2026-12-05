@@ -31,6 +31,9 @@ pub struct Projection {
     /// the digest is stable across binding generations.
     pub projection_sha256: String,
     pub task: String,
+    /// The kernel prompt with inputs substituted; installed as session
+    /// instructions after `session/new`, never part of the recipe.
+    pub system_prompt: String,
     pub tools: Vec<String>,
     pub max_tokens: u64,
     pub context_limit: u64,
@@ -125,17 +128,33 @@ fn python_str(v: &Value) -> String {
     canonical(v)
 }
 
-/// Goose renders recipe text as a template. The rendered prompt is passed as
-/// literal text inside a raw block; text that would close the raw block is
-/// refused rather than altered.
-fn literal_for_goose(text: &str) -> Result<String, Refusal> {
-    if text.contains("endraw") {
-        return Err(refuse(
-            "unsupported_node",
-            "prompt text contains a template raw-block terminator",
-        ));
+/// Fixed recipe text. Goose renders the recipe as a template (minijinja), so no
+/// definition or user text is ever put into it: the kernel prompt is installed
+/// after `session/new` through `_goose/unstable/session/system-prompt/set`
+/// (append mode), and the task goes in `session/prompt`; neither is rendered.
+pub const RECIPE_TITLE: &str = "PuPu Builder dev run";
+pub const RECIPE_DESCRIPTION: &str = "Ephemeral projection of a saved PuPu Builder Agent";
+pub const RECIPE_INSTRUCTIONS: &str =
+    "Follow the additional instructions set for this session and complete the user's task.";
+/// The key the kernel prompt is appended under (one per session).
+pub const SYSTEM_PROMPT_KEY: &str = "pupu-kernel-prompt";
+
+/// Any string anywhere in the recipe that minijinja would treat as template
+/// syntax. After the fixed text above, only Host-checked values remain
+/// (provider, model, tool names, gateway URI and the kernel's `json_schema`);
+/// one of them carrying template syntax is refused, never rendered.
+fn template_syntax(v: &Value) -> Option<String> {
+    match v {
+        Value::String(t) => ["{{", "{%", "{#", "}}", "%}", "#}"]
+            .iter()
+            .any(|m| t.contains(m))
+            .then(|| t.chars().take(80).collect()),
+        Value::Array(a) => a.iter().find_map(template_syntax),
+        Value::Object(m) => m.iter().find_map(|(k, v)| {
+            template_syntax(&Value::String(k.clone())).or_else(|| template_syntax(v))
+        }),
+        _ => None,
     }
-    Ok(format!("{{% raw %}}{text}{{% endraw %}}"))
 }
 
 pub struct ProjectionInput<'a> {
@@ -144,7 +163,10 @@ pub struct ProjectionInput<'a> {
     pub document: &'a Value,
     pub engine_binding: Option<&'a Value>,
     pub inputs: &'a Value,
-    pub gateway_tools: &'a [String],
+    /// The gateway's tools as (toolkit ID, tool name): a pool's tool matches only
+    /// when both are equal, so a same-named tool of another toolkit (for
+    /// example a user MCP server's `write`) is never served by OpenBox's.
+    pub gateway_tools: &'a [(String, String)],
     pub gateway_url: &'a str,
     pub gateway_authorization: &'a str,
 }
@@ -281,37 +303,30 @@ pub fn project(p: &ProjectionInput<'_>) -> Result<Projection, Refusal> {
         resolved.insert(name, value);
     }
     let mut tools: Vec<String> = vec![];
+    let mut missing: Vec<String> = vec![];
     for pool in &pools {
         for tk in pool["config"]["toolkits"]
             .as_array()
             .cloned()
             .unwrap_or_default()
         {
+            let toolkit = s(&tk, "id").to_owned();
             for t in tk["enabled_tools"].as_array().cloned().unwrap_or_default() {
-                if let Some(t) = t.as_str()
-                    && !tools.iter().any(|x| x == t)
-                {
+                let Some(t) = t.as_str() else { continue };
+                let served = p.gateway_tools.iter().any(|(k, n)| *k == toolkit && n == t);
+                if !served {
+                    missing.push(format!("{toolkit}/{t}"));
+                } else if !tools.iter().any(|x| x == t) {
                     tools.push(t.to_owned());
                 }
             }
         }
     }
-    let missing: Vec<&String> = tools
-        .iter()
-        .filter(|t| !p.gateway_tools.contains(t))
-        .collect();
     if !missing.is_empty() {
-        return Err(refuse(
-            "tool_unavailable",
-            missing
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ));
+        return Err(refuse("tool_unavailable", missing.join(", ")));
     }
     tools.sort();
-    let instructions = literal_for_goose(&render_prompt(s(kernel, "prompt"), &resolved))?;
+    let system_prompt = render_prompt(s(kernel, "prompt"), &resolved);
     let task = canonical(&Value::Object(resolved));
     let mut settings = json!({"goose_provider": provider, "goose_model": s(profile, "model")});
     if let Some(m) = kernel["max_iterations"].as_u64() {
@@ -319,9 +334,9 @@ pub fn project(p: &ProjectionInput<'_>) -> Result<Projection, Refusal> {
     }
     let mut recipe = json!({
         "version": "1.0.0",
-        "title": s(doc, "name"),
-        "description": format!("PuPu Builder dev run of {}", p.resource_id),
-        "instructions": instructions,
+        "title": RECIPE_TITLE,
+        "description": RECIPE_DESCRIPTION,
+        "instructions": RECIPE_INSTRUCTIONS,
         "extensions": [{
             "type": "streamable_http", "name": "openbox", "description": "OpenBox gateway",
             "uri": p.gateway_url, "headers": {"Authorization": p.gateway_authorization},
@@ -332,6 +347,12 @@ pub fn project(p: &ProjectionInput<'_>) -> Result<Projection, Refusal> {
     if !kernel["json_schema"].is_null() {
         recipe["response"] = json!({"json_schema": kernel["json_schema"]});
     }
+    if let Some(found) = template_syntax(&recipe) {
+        return Err(refuse(
+            "template_syntax_unsupported",
+            format!("a value Goose would render as a template: {found}"),
+        ));
+    }
     let mut redacted = recipe.clone();
     redacted["extensions"][0]["headers"]["Authorization"] = json!("<gateway token>");
     redacted["extensions"][0]["uri"] = json!("<gateway endpoint>");
@@ -341,6 +362,7 @@ pub fn project(p: &ProjectionInput<'_>) -> Result<Projection, Refusal> {
         recipe,
         deeplink,
         task,
+        system_prompt,
         tools,
         max_tokens: output_tokens,
         context_limit: context_window,
@@ -365,6 +387,17 @@ mod tests {
                "goose_artifact": {"version": GOOSE_VERSION, "binary_sha256": GOOSE_BINARY_SHA256}, "provider": provider})
     }
 
+    fn gateway() -> Vec<(String, String)> {
+        [
+            ("core", "read"),
+            ("core", "write"),
+            ("openbox.rust", "file_sha256"),
+        ]
+        .iter()
+        .map(|(k, t)| (k.to_string(), t.to_string()))
+        .collect()
+    }
+
     fn run(
         variant: &str,
         inputs: Value,
@@ -377,10 +410,7 @@ mod tests {
         let mut b = binding(&digest, "openai");
         b["resource_id"] = doc["id"].clone();
         tweak(&mut b);
-        let tools: Vec<String> = ["read", "write", "file_sha256"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let tools = gateway();
         project(&ProjectionInput {
             resource_id: doc["id"].as_str().unwrap(),
             definition_digest: &digest,
@@ -408,14 +438,9 @@ mod tests {
     }
 
     #[test]
-    fn hash_agent_projects_to_a_gateway_only_recipe() {
-        let p = run(
-            "hash",
-            json!({"text": "Write the SHA-256 of README.md into notes/hash.txt."}),
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(p.tools, ["file_sha256", "read", "write"]);
+    fn copy_agent_projects_to_a_gateway_only_recipe_with_fixed_text() {
+        let p = run("copy", json!({"text": "Copy README.md."}), |_| {}).unwrap();
+        assert_eq!(p.tools, ["read", "write"]);
         assert_eq!(p.max_tokens, 512);
         assert_eq!(p.context_limit, 1_047_576);
         assert_eq!(p.recipe["settings"]["max_turns"], 12);
@@ -430,18 +455,29 @@ mod tests {
         ] {
             assert!(p.recipe.get(k).is_none(), "{k}");
         }
+        assert_eq!(p.recipe["title"], RECIPE_TITLE);
+        assert_eq!(p.recipe["instructions"], RECIPE_INSTRUCTIONS);
+        assert!(p.system_prompt.ends_with("Task: Copy README.md."));
         assert!(
-            p.recipe["instructions"]
-                .as_str()
-                .unwrap()
-                .contains("Task: Write the SHA-256 of README.md")
+            !p.recipe.to_string().contains("Copy README.md"),
+            "no user text in the recipe"
         );
-        assert_eq!(
-            p.task,
-            r#"{"text":"Write the SHA-256 of README.md into notes/hash.txt."}"#
-        );
+        assert_eq!(p.task, r#"{"text":"Copy README.md."}"#);
         let decoded = URL_SAFE_NO_PAD.decode(&p.deeplink).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), p.recipe);
+    }
+
+    /// S3 review: input or prompt text that looks like a template never reaches
+    /// the recipe, so Goose cannot evaluate it.
+    #[test]
+    fn template_text_in_prompt_and_inputs_never_enters_the_recipe() {
+        let evil = "A {{#}} {{ 7*7 }} {% raw %} B";
+        let p = run("template_text", json!({"text": evil}), |_| {}).unwrap();
+        assert!(p.system_prompt.contains(evil) && p.system_prompt.contains("{{ not_a_var }}"));
+        assert!(p.task.contains("{{ 7*7 }}"));
+        let r = p.recipe.to_string();
+        assert!(!r.contains("7*7") && !r.contains("not_a_var"));
+        assert!(template_syntax(&p.recipe).is_none());
     }
 
     #[test]
@@ -451,6 +487,22 @@ mod tests {
             p.recipe["response"]["json_schema"]["required"],
             json!(["sha256"])
         );
+    }
+
+    #[test]
+    fn template_syntax_left_in_a_recipe_value_is_refused_with_its_own_code() {
+        let mut v = json!({"settings": {"goose_model": "gpt-{{ 1 }}"}});
+        assert!(template_syntax(&v).is_some());
+        v = json!({"response": {"json_schema": {"description": "{% for x in y %}"}}});
+        assert!(template_syntax(&v).is_some());
+        assert!(template_syntax(&json!({"a": "plain", "b": ["x"]})).is_none());
+    }
+
+    #[test]
+    fn tools_match_on_toolkit_and_name() {
+        let f = run("foreign_toolkit", json!({"text": "x"}), |_| {}).unwrap_err();
+        assert_eq!(f.code, "tool_unavailable");
+        assert_eq!(f.detail, "mcp.workspace.filesystem/write");
     }
 
     #[test]
@@ -502,50 +554,30 @@ mod tests {
             "multiple_agent_nodes"
         );
         assert_eq!(
-            code(run("hash", t.clone(), |b| b["draft_digest"] =
+            code(run("copy", t.clone(), |b| b["draft_digest"] =
                 json!("0".repeat(64)))),
             "engine_binding_stale"
         );
         assert_eq!(
-            code(run("hash", t.clone(), |b| b["provider"] = json!("anthropic"))),
+            code(run("copy", t.clone(), |b| b["provider"] = json!("anthropic"))),
             "engine_binding_stale"
         );
         assert_eq!(
-            code(run("hash", t.clone(), |b| b["engine"] = json!("unchain"))),
+            code(run("copy", t.clone(), |b| b["engine"] = json!("unchain"))),
             "engine_binding_missing"
         );
         assert_eq!(
             code(run(
-                "hash",
+                "copy",
                 t.clone(),
                 |b| b["goose_artifact"]["binary_sha256"] = json!("0".repeat(64))
             )),
             "goose_digest_mismatch"
         );
         assert_eq!(
-            code(run("hash", json!({}), |_| {})),
+            code(run("copy", json!({}), |_| {})),
             "unsupported_node",
             "required text missing"
         );
-    }
-
-    #[test]
-    fn template_syntax_in_prompts_stays_literal() {
-        let p = run(
-            "template_text",
-            json!({"text": "{{ evil }} {% endif %}"}),
-            |_| {},
-        )
-        .unwrap();
-        let i = p.recipe["instructions"].as_str().unwrap();
-        assert!(i.starts_with("{% raw %}") && i.ends_with("{% endraw %}"));
-        assert!(i.contains("{{ not_a_var }}") && i.contains("{{ evil }}"));
-        let e = run(
-            "template_text",
-            json!({"text": "{% endraw %}{{ x }}"}),
-            |_| {},
-        )
-        .unwrap_err();
-        assert_eq!(e.code, "unsupported_node");
     }
 }

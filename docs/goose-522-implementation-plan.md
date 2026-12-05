@@ -246,15 +246,30 @@ sha256 `87dce2da…281732`, tag → `66a0e6c`) behind the dev Host API; evidence
   of each document equals the store's `draft_digest`. Clicking through the GUI is S5.
 - **Semantics kept from Unchain's kernel runtime.** System prompt = the kernel prompt with
   `{{#input.NAME#}}` substituted; the task message = canonical JSON of all resolved inputs
-  (Goose appends its own `<turn-context>` block after it). Goose renders recipe text as a
-  template, so the rendered prompt is passed inside a raw block; text that would close the raw
-  block is refused.
+  (Goose appends its own `<turn-context>` block after it).
+- **No definition or user text in the recipe (S3 review).** Goose renders the whole recipe as a
+  minijinja template, and the first projection's raw-block guard could be escaped
+  (`A {{#}} {{ 7*7 }} {% raw %} B` became `49`). The recipe now carries only fixed text (title,
+  description, instructions) and Host-checked values; the rendered kernel prompt is installed
+  after `session/new` with `_goose/unstable/session/system-prompt/set` (append mode, not
+  rendered) and the task goes in `session/prompt` (not rendered). Any value left in the recipe
+  that contains template syntax (for example inside a `json_schema`) is refused with
+  `template_syntax_unsupported`, a refusal code added to the dev-run and capabilities schemas.
+- **Toolkit identity (S3 review).** A pool's tool matches only when its toolkit ID and tool name
+  both equal a gateway tool's: the retained Python tools are Unchain CoreToolkit methods, which
+  PuPu lists under toolkit `core`; OpenBox's Rust tool has no PuPu toolkit yet (S4), so a Builder
+  Agent cannot use it in S3. A same-named tool of another toolkit (for example a user MCP
+  server's `write`) is refused `tool_unavailable`, never served by OpenBox's.
 - **Process-wide budgets.** `GOOSE_MAX_TOKENS`/`GOOSE_CONTEXT_LIMIT` are per Goose process, and one
   Goose process serves one binding generation. A Builder run whose saved budgets differ from the
   running process's is refused `budget_not_preservable`; it is never run with the wrong budget.
 - **Per-run tool set.** A Builder run opens a new recipe session; the gateway serves only the tools
-  its toolkit pools enable for that run (enforced at the gateway, and advertised to Goose through
-  the recipe extension's `available_tools`).
+  its toolkit pools enable (enforced at the gateway, and advertised to Goose through the recipe
+  extension's `available_tools`). The restriction stays until the next session is opened, since the
+  Builder session itself stays open after its run.
+- **Known gap:** the recipe, with its gateway token, stays in Goose's session database under the
+  Goose home after stop; the token is revoked when the generation ends, so the stored copy grants
+  nothing (architecture §6.5).
 - **Not covered in S3:** Agents with a `json_schema` response (Goose adds its own final-output
   tool; the projection is unit-tested, the run is not), legacy built-ins (Explore/Default refuse
   `kernel_not_upgraded` until upgraded), and the engine binding record being written by PuPu (S4).
