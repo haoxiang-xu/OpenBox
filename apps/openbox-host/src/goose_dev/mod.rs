@@ -10,4 +10,6 @@ pub mod core;
 pub mod env;
 pub mod gateway;
 pub mod probe;
+#[cfg(test)]
+mod tests;
 pub mod worker;

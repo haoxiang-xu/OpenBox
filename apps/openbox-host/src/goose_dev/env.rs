@@ -7,6 +7,9 @@
 //! the environment directory.
 //!
 //! Python layout (workers/python/build_env.py): `<dir>/uv.lock`, `<dir>/venv/`.
+//! Limit: the Python closure digest covers the interpreter binary and `venv/lib`
+//! (Unchain, its dependencies, the worker), not the base interpreter's standard
+//! library outside the venv (e.g. under Homebrew's prefix).
 //! Rust layout (workers/rust/build_env.sh): `<dir>/Cargo.lock`, `<dir>/bin/openbox-rs-worker`.
 
 use super::canon::{canonical, sha256_hex, value_sha256};

@@ -5,8 +5,8 @@ Threads:
   so it sees EOF even while a tool is blocked;
 - one executor thread runs tools in arrival order.
 
-On stdin EOF the worker stops accepting work, kills the process groups of any
-children its tools registered, and exits without waiting for the running tool.
+On stdin EOF the worker kills its own process group (itself and every tool
+child, which stay in that group) without waiting for the running tool.
 """
 
 from __future__ import annotations
@@ -86,12 +86,6 @@ class InvokeContext:
         self.binding_rev: str = message["binding_rev"]
         self.worker = worker
 
-    def register_child_group(self, pgid: int) -> None:
-        self.worker.child_groups.add(pgid)
-
-    def release_child_group(self, pgid: int) -> None:
-        self.worker.child_groups.discard(pgid)
-
 
 def check_arguments(schema: dict[str, Any], args: Any) -> None:
     """Minimal closed-object check for the flat schemas the tools declare."""
@@ -124,7 +118,6 @@ class Worker:
         # invocation_id -> "queued" | "running" | "completed" | "failed" | "cancelled"
         self.states: dict[str, str] = {}
         self.cancel_requested: set[str] = set()
-        self.child_groups: set[int] = set()
 
     def send(self, message: dict[str, Any]) -> None:
         line = json.dumps({"schema": SCHEMA, **message}, ensure_ascii=False, separators=(",", ":"))
@@ -234,13 +227,17 @@ class Worker:
             self.send({"type": "fatal", "message": f"unsupported message type {kind!r}"})
 
     def shutdown_on_eof(self) -> None:
-        for pgid in list(self.child_groups):
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        sys.stdout.flush()
-        os._exit(0)
+        # The Host started this worker as its own process group, and tool
+        # children stay in it. Killing the group ends every tool child and the
+        # worker itself.
+        try:
+            sys.stdout.flush()
+        finally:
+            # Only when this worker leads its own group (as the Host starts it);
+            # never signal a group this worker merely belongs to.
+            if os.getpgrp() == os.getpid():
+                os.killpg(os.getpgrp(), signal.SIGKILL)
+            os._exit(0)
 
     def serve(self) -> None:
         threading.Thread(target=self.executor, name="openbox-tool-executor", daemon=True).start()

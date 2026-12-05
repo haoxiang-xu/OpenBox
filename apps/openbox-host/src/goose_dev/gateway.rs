@@ -1,11 +1,22 @@
 //! The OpenBox gateway Goose sees as its only extension (BC-048), served as MCP
-//! over loopback HTTP, plus the dev control surface the PuPu dev consumer (and
-//! the evidence scripts) use to answer approvals, cancel and read records.
+//! over loopback HTTP, and a separate dev control surface used to answer
+//! approvals, cancel, change policy and read records.
+//!
+//! Two listeners, two credentials. The gateway token is the only credential in
+//! the extension declaration Goose receives, and it authorizes `/mcp` only. The
+//! control routes are on their own listener with a control token that is never
+//! put into any Goose-visible configuration (only the Host's bootstrap line,
+//! read by its parent, carries it). So Goose cannot approve its own calls,
+//! cancel other calls or change policy; approval authority stays with the core
+//! and whoever holds the control token (PuPu Main).
+//!
+//! The `/v1/dev/tools/*` control routes are a test surface of the S1 probe; the
+//! PuPu dev consumer uses the frozen `/v1/dev/goose/*` API (S0 §4.3) from S2/S3.
 //!
 //! The request checks mirror `generic_broker::mcp`: exactly one `Host` equal to
-//! the bound authority, no `Origin`, exactly one bearer `Authorization`. The
-//! token is per binding generation; `revoke` makes every later request 401 and
-//! cancels the generation's open invocations.
+//! the bound authority, no `Origin`, exactly one bearer `Authorization`. Tokens
+//! are per binding generation; `revoke` makes every later gateway request 401
+//! and cancels the generation's open invocations.
 
 use super::core::{AdmitRefusal, Caller, Core, Decision, Respond};
 use axum::{
@@ -38,14 +49,17 @@ struct Gate {
 
 pub struct Gateway {
     gate: Gate,
+    control: Gate,
     pub endpoint: String,
     pub control_endpoint: String,
-    server: tokio::task::JoinHandle<()>,
+    servers: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        self.server.abort();
+        for s in &self.servers {
+            s.abort();
+        }
     }
 }
 
@@ -112,8 +126,8 @@ async fn mcp(State(g): State<Gate>, headers: HeaderMap, Json(v): Json<Value>) ->
             };
             // The MCP call carries no Goose toolCallId; pairing is evidence only
             // and is filled in by the adapter, never required here.
-            let rx = match g.core.call(caller, name, args, None) {
-                Ok((_, rx)) => rx,
+            let (invocation_id, rx) = match g.core.call(caller, name, args, None) {
+                Ok(v) => v,
                 Err(AdmitRefusal::UnknownTool) => return rpc_err(&id, -32602, "Unknown tool"),
                 Err(AdmitRefusal::InvalidArguments) => {
                     return rpc_err(&id, -32602, "Invalid arguments");
@@ -138,8 +152,21 @@ async fn mcp(State(g): State<Gate>, headers: HeaderMap, Json(v): Json<Value>) ->
                         json!({"content":[{"type":"text","text":text}],"isError":!ok}),
                     )
                 }
-                // Dropping the receiver here makes the eventual outcome `late`.
-                _ => rpc_err(&id, -32000, "Tool outcome unknown"),
+                // The receiver is dropped here. Before dispatch the core cancels the
+                // approval and dispatches nothing; after dispatch the eventual
+                // outcome is recorded `late`. The error says which.
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let dispatched = g
+                        .core
+                        .record(&invocation_id)
+                        .is_some_and(|r| r.dispatch.is_some());
+                    if dispatched {
+                        rpc_err(&id, -32000, "Tool outcome unknown")
+                    } else {
+                        rpc_err(&id, -32001, "Tool call not dispatched")
+                    }
+                }
             }
         }
         _ => rpc_err(&id, -32601, "Method not found"),
@@ -189,11 +216,16 @@ async fn control_records(State(g): State<Gate>, headers: HeaderMap) -> Response 
 async fn control_respond(
     State(g): State<Gate>,
     headers: HeaderMap,
-    Json(b): Json<RespondBody>,
+    raw: axum::body::Bytes,
 ) -> Response {
+    // Authorization is checked before the body is parsed.
     if !authorized(&headers, &g) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let b: RespondBody = match serde_json::from_slice(&raw) {
+        Ok(b) => b,
+        Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+    };
     let decision = match b.decision.as_str() {
         "approve" => Decision::Approve,
         "deny" => Decision::Deny,
@@ -222,11 +254,16 @@ async fn control_respond(
 async fn control_cancel(
     State(g): State<Gate>,
     headers: HeaderMap,
-    Json(b): Json<CancelBody>,
+    raw: axum::body::Bytes,
 ) -> Response {
+    // Authorization is checked before the body is parsed.
     if !authorized(&headers, &g) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let b: CancelBody = match serde_json::from_slice(&raw) {
+        Ok(b) => b,
+        Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+    };
     Json(json!({"cancel_requested": g.core.cancel(&b.invocation_id)})).into_response()
 }
 
@@ -234,11 +271,16 @@ async fn control_cancel(
 async fn control_policy(
     State(g): State<Gate>,
     headers: HeaderMap,
-    Json(b): Json<PolicyBody>,
+    raw: axum::body::Bytes,
 ) -> Response {
+    // Authorization is checked before the body is parsed.
     if !authorized(&headers, &g) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let b: PolicyBody = match serde_json::from_slice(&raw) {
+        Ok(b) => b,
+        Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+    };
     g.core.set_policy(super::core::Policy {
         revision: b.revision,
         needs_approval: b.needs_approval.into_iter().collect(),
@@ -251,11 +293,16 @@ async fn control_policy(
 async fn control_direct(
     State(g): State<Gate>,
     headers: HeaderMap,
-    Json(b): Json<DirectBody>,
+    raw: axum::body::Bytes,
 ) -> Response {
+    // Authorization is checked before the body is parsed.
     if !authorized(&headers, &g) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let b: DirectBody = match serde_json::from_slice(&raw) {
+        Ok(b) => b,
+        Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+    };
     let caller = Caller {
         kind: "direct".into(),
         id: b.caller_id,
@@ -277,44 +324,75 @@ async fn control_direct(
     }
 }
 
+async fn bind() -> std::io::Result<(tokio::net::TcpListener, String)> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let authority = listener.local_addr()?.to_string();
+    Ok((listener, authority))
+}
+
 impl Gateway {
     pub async fn start(
         core: Arc<Core>,
         caller_id: &str,
         call_timeout: Duration,
     ) -> std::io::Result<Self> {
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        let authority = listener.local_addr()?.to_string();
+        let (mcp_listener, mcp_authority) = bind().await?;
+        let (control_listener, control_authority) = bind().await?;
         let gate = Gate {
-            core,
+            core: core.clone(),
             token: super::canon::random_id()?.into(),
-            authority: authority.clone().into(),
+            authority: mcp_authority.clone().into(),
             caller_id: caller_id.into(),
             revoked: Arc::new(AtomicBool::new(false)),
             call_timeout,
         };
-        let router = Router::new()
+        let control = Gate {
+            core,
+            token: super::canon::random_id()?.into(),
+            authority: control_authority.clone().into(),
+            caller_id: caller_id.into(),
+            // The control surface outlives a revoked gateway token: the parent
+            // still reads records after the generation ends.
+            revoked: Arc::new(AtomicBool::new(false)),
+            call_timeout,
+        };
+        let mcp_router = Router::new()
             .route("/mcp", post(mcp))
+            .layer(axum::extract::DefaultBodyLimit::max(262_144))
+            .with_state(gate.clone());
+        let control_router = Router::new()
             .route("/v1/dev/tools/records", post(control_records))
             .route("/v1/dev/tools/respond", post(control_respond))
             .route("/v1/dev/tools/cancel", post(control_cancel))
             .route("/v1/dev/tools/direct", post(control_direct))
             .route("/v1/dev/tools/policy", post(control_policy))
             .layer(axum::extract::DefaultBodyLimit::max(262_144))
-            .with_state(gate.clone());
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
+            .with_state(control.clone());
+        let servers = vec![
+            tokio::spawn(async move {
+                let _ = axum::serve(mcp_listener, mcp_router).await;
+            }),
+            tokio::spawn(async move {
+                let _ = axum::serve(control_listener, control_router).await;
+            }),
+        ];
         Ok(Self {
             gate,
-            endpoint: format!("http://{authority}/mcp"),
-            control_endpoint: format!("http://{authority}"),
-            server,
+            control,
+            endpoint: format!("http://{mcp_authority}/mcp"),
+            control_endpoint: format!("http://{control_authority}"),
+            servers,
         })
     }
 
+    /// The gateway token (also inside `declaration`). Authorizes `/mcp` only.
     pub fn token(&self) -> &str {
         &self.gate.token
+    }
+
+    /// The control token. Never part of any Goose-visible configuration.
+    pub fn control_token(&self) -> &str {
+        &self.control.token
     }
 
     /// The extension declaration the Goose adapter puts into the recipe or
@@ -324,7 +402,7 @@ impl Gateway {
                "headers":{"Authorization":format!("Bearer {}", self.gate.token)}})
     }
 
-    /// End of the binding generation: the token stops working and open
+    /// End of the binding generation: the gateway token stops working and open
     /// invocations are cancelled.
     pub fn revoke(&self) {
         self.gate.revoked.store(true, Ordering::Release);

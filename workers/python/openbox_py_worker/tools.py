@@ -94,33 +94,29 @@ def core_tools(workspace_roots: list[str]) -> list[Tool]:
 
 
 def test_tools() -> list[Tool]:
-    """Test-only: block inside a tool with a running child process group."""
+    """Test-only: block inside a tool that has a running child process."""
 
     def block(args: dict[str, Any], ctx: InvokeContext) -> Any:
-        # Children never inherit the protocol pipes.
+        # Tool children stay in the worker's process group (no new session), so
+        # the worker on EOF and the Host supervisor on worker loss can kill them
+        # with the group. They never inherit the protocol pipes.
         child = subprocess.Popen(
             ["/bin/sleep", "600"],
-            start_new_session=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
         )
-        # start_new_session=True makes the child its own group leader.
-        ctx.register_child_group(child.pid)
         marker = args.get("pid_file")
         if marker:
             with open(marker, "w", encoding="utf-8") as handle:
                 handle.write(f"{os.getpid()} {child.pid}\n")
-        try:
-            while child.poll() is None:
-                time.sleep(0.05)
-        finally:
-            ctx.release_child_group(child.pid)
+        while child.poll() is None:
+            time.sleep(0.05)
         return {"exit": child.returncode}
 
     return [
         Tool(
             "test_block_py",
-            "Test-only: run /bin/sleep 600 in its own group and wait.",
+            "Test-only: run /bin/sleep 600 and wait.",
             {"type": "object", "additionalProperties": False, "properties": {"pid_file": {"type": "string"}}},
             RESULT_SCHEMA,
             "exec",

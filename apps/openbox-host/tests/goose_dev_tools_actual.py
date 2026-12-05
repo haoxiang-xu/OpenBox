@@ -76,12 +76,17 @@ class Probe:
         self.boot = json.loads(line)
         (root / f"{name}.boot.json").write_text(json.dumps(self.boot, indent=2))
         self.mcp_url = self.boot["gateway"]["uri"]
+        # Goose's credential (inside the extension declaration) and the control
+        # credential (only in the Host bootstrap line) are different by design.
         self.auth = self.boot["gateway"]["headers"]["Authorization"]
-        self.control = self.boot["control_endpoint"]
+        self.control = self.boot["control"]["endpoint"]
+        self.control_auth = "Bearer " + self.boot["control"]["token"]
         self.n = 0
 
-    def post(self, url: str, body: dict, timeout: float = 60) -> tuple[int, dict]:
-        req = Request(url, data=json.dumps(body).encode(), headers={"Authorization": self.auth, "Content-Type": "application/json"}, method="POST")
+    def post(self, url: str, body: dict, timeout: float = 60, auth: str | None = None) -> tuple[int, dict]:
+        if auth is None:
+            auth = self.control_auth if url.startswith(self.control) else self.auth
+        req = Request(url, data=json.dumps(body).encode(), headers={"Authorization": auth, "Content-Type": "application/json"}, method="POST")
         try:
             with OPEN.open(req, timeout=timeout) as r:
                 return r.status, json.load(r)
@@ -374,18 +379,54 @@ def main() -> None:
     r_kill = p.record_for(lambda r: r["tool"] == "test_block" and r["outcome"] and r["outcome"]["status"] == "unknown")
     time.sleep(0.5)
     blocks = [r for r in p.records()["invocations"] if r["tool"] == "test_block"]
-    os.killpg(cpid, signal.SIGKILL) if alive(cpid) else None
+    child_gone = wait_gone([cpid], 5)[str(cpid)]
     case(
-        "worker killed after invoke: outcome unknown, reply is an error, nothing re-sent",
-        r_kill is not None and box["reply"]["result"]["isError"] is True and len(blocks) == 2 and r_kill["dispatch"]["sent"] is True,
+        "worker killed after invoke: outcome unknown, reply is an error, nothing re-sent, and the tool's child process is killed with the worker's group (review defect 3)",
+        r_kill is not None and box["reply"]["result"]["isError"] is True and len(blocks) == 2 and r_kill["dispatch"]["sent"] is True and child_gone,
         record=r_kill,
         reply=box.get("reply"),
+        tool_child_gone=child_gone,
+    )
+
+    # review defect 1: Goose's credential cannot reach any control route
+    goose_codes = {r: p.post(p.control + f"/v1/dev/tools/{r}", {}, auth=p.auth)[0] for r in ("records", "respond", "cancel", "direct", "policy")}
+    mcp_base = p.mcp_url.rsplit("/mcp", 1)[0]
+    on_gateway = {r: p.post(mcp_base + f"/v1/dev/tools/{r}", {}, auth=p.auth)[0] for r in ("records", "respond", "cancel", "direct", "policy")}
+    control_on_mcp = p.post(p.mcp_url, {"jsonrpc": "2.0", "id": 99, "method": "tools/list"}, auth=p.control_auth)[0]
+    case(
+        "Goose's credential (the extension declaration header) is refused by every control route; control routes do not exist on the gateway listener; the control token is not accepted by /mcp (review defect 1)",
+        set(goose_codes.values()) == {401} and set(on_gateway.values()) == {404} and control_on_mcp == 401 and p.boot["control"]["token"] not in json.dumps(p.boot["gateway"]),
+        goose_token_on_control=goose_codes,
+        control_routes_on_gateway_listener=on_gateway,
+        control_token_on_mcp=control_on_mcp,
+    )
+
+    # review defect 2: the MCP client disconnects while its call waits for approval
+    import socket
+    from urllib.parse import urlsplit
+
+    disc_path = ws_real / "notes" / "disconnect.txt"
+    u = urlsplit(p.mcp_url)
+    raw = json.dumps({"jsonrpc": "2.0", "id": 500, "method": "tools/call", "params": {"name": "write", "arguments": {"path": str(disc_path), "content": "x"}}})
+    sock = socket.create_connection((u.hostname, u.port))
+    sock.sendall((f"POST /mcp HTTP/1.1\r\nHost: {u.netloc}\r\nAuthorization: {p.auth}\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\n\r\n" + raw).encode())
+    r_disc = p.wait_pending("write", seen)
+    sock.close()
+    time.sleep(1.0)
+    after_disc = p.record_for(lambda r: r["invocation_id"] == r_disc["invocation_id"])
+    late_approve = p.respond(r_disc, "approve")
+    time.sleep(0.5)
+    case(
+        "MCP client disconnects during approval: the approval is cancelled, nothing is dispatched, a later approval is refused and the file is never written (review defect 2)",
+        after_disc["approval"]["decision"] == "cancelled" and after_disc["outcome"]["status"] == "cancelled" and after_disc["dispatch"] is None and after_disc["late"] is False and late_approve[0] == 409 and not disc_path.exists(),
+        record=after_disc,
+        late_approve=late_approve[1],
     )
 
     stop = p.stop()
     case(
         "orderly stop: every worker exit observed and the processes are gone",
-        all(e["exit"] == "exited" for e in stop["exits"]) and wait_gone([w["pid"] for w in p.boot["workers"]], 5) and all(wait_gone([w["pid"] for w in p.boot["workers"]], 0).values()),
+        all(e["exit"] == "exited" for e in stop["exits"]) and all(e["reaudit_at_stop"] in ("pass", "worker_lost") for e in stop["exits"]) and wait_gone([w["pid"] for w in p.boot["workers"]], 5) and all(wait_gone([w["pid"] for w in p.boot["workers"]], 0).values()),
         exits=stop["exits"],
     )
     (out / "main.records.json").write_text(json.dumps(stop["records"], indent=2))
@@ -452,6 +493,46 @@ def main() -> None:
         recovered_unknown=rp.boot["recovered_unknown"],
     )
     rp.stop()
+
+    # ---------------- orphaned tool child found at next start ----------------
+    # Worker and Host SIGKILLed back to back, faster than the supervisor's exit
+    # monitor (100 ms poll) can kill the worker's group: the tool child is left
+    # alive in a group whose leader is dead, with no Host. The next start must
+    # find and kill it. (SIGSTOP on the worker does not work for this: when the
+    # Host dies the group becomes orphaned with a stopped member and the kernel
+    # sends it SIGHUP, which already ends it.) If the monitor wins the race the
+    # attempt is inconclusive and repeated.
+    attempts = []
+    for attempt in range(5):
+        prof = f"orphan{attempt}"
+        op = Probe(host, config(prof, ["py-test"], needs_approval=[]), out, prof)
+        pid_o = out / f"{prof}.pid"
+        call_async(op, "test_block_py", {"pid_file": str(pid_o)})
+        deadline = time.monotonic() + 15
+        while not (pid_o.exists() and pid_o.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        wo, co = map(int, pid_o.read_text().split())
+        os.kill(wo, signal.SIGKILL)
+        os.kill(op.boot["host_pid"], signal.SIGKILL)
+        time.sleep(0.5)
+        orphan_alive_before = alive(co)
+        attempts.append({"attempt": attempt, "orphan_alive_before_restart": orphan_alive_before})
+        if not orphan_alive_before:
+            continue
+        orp = Probe(host, config(prof, ["py-test"], needs_approval=[]), out, prof + "-restart")
+        orphan_gone_after = wait_gone([co], 5)[str(co)]
+        prev = orp.boot["previous_children"]
+        orp.stop()
+        case(
+            "next start finds a tool child orphaned in a dead worker's group (no Host, no worker) and kills it; never assumed killed",
+            orphan_gone_after and len(prev) == 1 and prev[0]["termination"] == "signalled_and_confirmed_gone" and co in prev[0]["group_members_found"],
+            attempts=attempts,
+            previous_children=prev,
+            recovered_unknown=orp.boot["recovered_unknown"],
+        )
+        break
+    else:
+        case("next start finds an orphaned tool child (inconclusive: the supervisor always won the race)", False, attempts=attempts)
 
     # ---------------- schema validation of produced samples ----------------
     journal_lines = []

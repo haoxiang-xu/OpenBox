@@ -194,6 +194,7 @@ pub enum AdmitRefusal {
 enum Wake {
     Decided(Decision),
     Cancelled,
+    CallerGone,
 }
 
 struct Waiting {
@@ -459,14 +460,22 @@ impl Core {
             result: result.clone(),
             error: error.clone(),
         };
-        let late = tx.is_closed();
+        // `late` means "dispatched, and the caller stopped waiting". A call that
+        // never reached a worker is never late (S0 §4.2).
+        let dispatched = self.record(id).is_some_and(|r| r.dispatch.is_some());
+        let late = dispatched && tx.is_closed();
         self.finish(id, status, error, result.as_ref(), late);
         if !late {
             let _ = tx.send(reply);
         }
     }
 
-    async fn run(self: Arc<Self>, id: String, arguments: Value, tx: oneshot::Sender<CallReply>) {
+    async fn run(
+        self: Arc<Self>,
+        id: String,
+        arguments: Value,
+        mut tx: oneshot::Sender<CallReply>,
+    ) {
         let record = self.record(&id).expect("admitted");
         let cancel = self
             .state
@@ -484,7 +493,7 @@ impl Core {
             return self.reply_or_late(&id, tx, "denied", None, Some(e));
         }
         if record.policy == "needs_approval" {
-            match self.wait_approval(&id, &record, &cancel).await {
+            match self.wait_approval(&id, &record, &cancel, &mut tx).await {
                 Ok(()) => {}
                 Err((status, e)) => return self.reply_or_late(&id, tx, status, None, Some(e)),
             }
@@ -497,6 +506,15 @@ impl Core {
                 message: "policy revision changed before dispatch".into(),
             };
             return self.reply_or_late(&id, tx, "denied", None, Some(e));
+        }
+        // A caller that stopped waiting before dispatch gets nothing dispatched:
+        // a retry by that caller must not produce a second effect.
+        if tx.is_closed() {
+            let e = ErrorInfo {
+                code: "cancelled".into(),
+                message: "caller stopped waiting before dispatch".into(),
+            };
+            return self.reply_or_late(&id, tx, "cancelled", None, Some(e));
         }
         let route = self.routes.get(&record.tool).expect("route");
         // Intent is durable before the worker sees the call.
@@ -559,6 +577,7 @@ impl Core {
         id: &str,
         record: &Record,
         cancel: &Notify,
+        caller: &mut oneshot::Sender<CallReply>,
     ) -> Result<(), (&'static str, ErrorInfo)> {
         let approval_id = random_id().map_err(|_| {
             (
@@ -603,6 +622,9 @@ impl Core {
             w = wrx => w.ok(),
             () = tokio::time::sleep(ttl) => None,
             () = cancel.notified() => Some(Wake::Cancelled),
+            // The caller (e.g. Goose's MCP request) went away: the approval is
+            // cancelled and nothing is dispatched.
+            () = caller.closed() => Some(Wake::CallerGone),
         };
         self.state
             .lock()
@@ -618,6 +640,16 @@ impl Core {
                     ErrorInfo {
                         code: "denied".into(),
                         message: "denied by the user".into(),
+                    },
+                )),
+            ),
+            Some(Wake::CallerGone) => (
+                "cancelled",
+                Err((
+                    "cancelled",
+                    ErrorInfo {
+                        code: "cancelled".into(),
+                        message: "caller stopped waiting before dispatch".into(),
                     },
                 )),
             ),

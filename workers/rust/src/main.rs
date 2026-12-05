@@ -3,8 +3,8 @@
 //!
 //! The main thread is the stdin watcher: it only reads protocol lines and never
 //! runs a tool, so it sees EOF even while a tool is blocked. Tools run on one
-//! executor thread in arrival order. On EOF the worker kills the process groups
-//! its tools registered and exits without waiting for the running tool.
+//! executor thread in arrival order. On EOF the worker kills its own process
+//! group (itself and every tool child) without waiting for the running tool.
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,6 @@ const SCHEMA: &str = "openbox.worker.v1";
 struct Shared {
     states: HashMap<String, &'static str>,
     cancel_requested: HashSet<String>,
-    child_groups: HashSet<i32>,
 }
 
 struct Worker {
@@ -159,22 +158,18 @@ impl Worker {
 
     #[cfg(feature = "test-tools")]
     fn test_block(&self, args: &Value) -> ToolResult {
-        use std::os::unix::process::CommandExt;
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("600")
             // Children never inherit the protocol pipes.
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .process_group(0)
+            // Stays in the worker's process group (see shutdown_on_eof).
             .spawn()
             .map_err(|e| ("internal", e.to_string()))?;
-        let pgid = child.id() as i32;
-        self.shared.lock().unwrap().child_groups.insert(pgid);
         if let Some(f) = args.get("pid_file").and_then(Value::as_str) {
             let _ = std::fs::write(f, format!("{} {}\n", std::process::id(), child.id()));
         }
         let status = child.wait().map_err(|e| ("internal", e.to_string()))?;
-        self.shared.lock().unwrap().child_groups.remove(&pgid);
         Ok(json!({"exit": status.code()}))
     }
 
@@ -308,26 +303,26 @@ impl Worker {
         }
     }
 
+    /// The Host started this worker as its own process group and tool children
+    /// stay in it, so killing the group ends every tool child and the worker.
     fn shutdown_on_eof(&self) -> ! {
-        let groups: Vec<i32> = self
-            .shared
-            .lock()
-            .unwrap()
-            .child_groups
-            .iter()
-            .copied()
-            .collect();
-        for g in groups {
-            // SAFETY: plain syscall on a process group this worker created.
-            unsafe { kill_group(g) };
-        }
         let _ = self.out.lock().unwrap().flush();
+        // Only when this worker leads its own group (as the Host starts it);
+        // never signal a group this worker merely belongs to.
+        // SAFETY: plain syscalls on this process's own group.
+        unsafe {
+            let group = getpgrp();
+            if group == std::process::id() as i32 {
+                kill_group(group);
+            }
+        }
         std::process::exit(0);
     }
 }
 
 unsafe extern "C" {
     fn killpg(pgrp: i32, sig: i32) -> i32;
+    fn getpgrp() -> i32;
 }
 unsafe fn kill_group(g: i32) {
     // SIGKILL = 9 on macOS and Linux.

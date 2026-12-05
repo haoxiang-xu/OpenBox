@@ -55,6 +55,7 @@ pub struct WorkerSpec {
 
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<WorkerOutcome>>>>;
 type Queries = Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>;
+type Describes = Arc<Mutex<Option<oneshot::Sender<Value>>>>;
 
 pub struct Worker {
     pub environment_id: String,
@@ -65,7 +66,9 @@ pub struct Worker {
     child: Arc<Mutex<Child>>,
     pending: Pending,
     queries: Queries,
+    describes: Describes,
     lost: Arc<AtomicBool>,
+    record: ToolEnvironment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +201,7 @@ impl Worker {
         }
         let pending: Pending = Arc::default();
         let queries: Queries = Arc::default();
+        let describes: Describes = Arc::default();
         let lost = Arc::new(AtomicBool::new(false));
         let child = Arc::new(Mutex::new(child));
         {
@@ -212,6 +216,14 @@ impl Worker {
                         Ok(None) => false,
                     };
                     if exited {
+                        // Tool children stay in the worker's group; a worker that
+                        // died (SIGKILL, crash) cannot clean them up itself, so
+                        // the supervisor kills the group. The group ID cannot have
+                        // been reused while any member is still alive. (If the group is
+                        // already empty there is a theoretical window in which a new
+                        // process could take the reaped PID as a group ID before this
+                        // signal; the exit monitor polls every 100 ms.)
+                        kill_group(pid as i32);
                         // Let the reader deliver any outcome the worker wrote
                         // before it died; only then is an unanswered call lost.
                         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -226,6 +238,7 @@ impl Worker {
         }
         {
             let (pending, queries, lost) = (pending.clone(), queries.clone(), lost.clone());
+            let describes = describes.clone();
             tokio::spawn(async move {
                 let mut buf = String::new();
                 loop {
@@ -245,6 +258,11 @@ impl Worker {
                         Some("outcome") => {
                             if let Some(tx) = pending.lock().await.remove(&id) {
                                 let _ = tx.send(WorkerOutcome::Outcome(v));
+                            }
+                        }
+                        Some("describe_result") => {
+                            if let Some(tx) = describes.lock().await.take() {
+                                let _ = tx.send(v);
                             }
                         }
                         Some("query_result") => {
@@ -271,7 +289,9 @@ impl Worker {
             child,
             pending,
             queries,
+            describes,
             lost,
+            record: spec.record,
         }))
     }
 
@@ -322,6 +342,19 @@ impl Worker {
             .await
             .ok()?;
         timeout(Duration::from_secs(5), rx).await.ok()?.ok()
+    }
+
+    /// Ask the worker to `describe` again and repeat the start-time audit, so a
+    /// module imported lazily during a call is seen (run before an orderly stop).
+    pub async fn reaudit(&self) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        *self.describes.lock().await = Some(tx);
+        self.write(json!({"type":"describe"})).await?;
+        let v = timeout(Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| "no describe_result".to_string())?
+            .map_err(|_| "worker gone".to_string())?;
+        audit(&self.record, &v).map_err(|e| e.to_string())
     }
 
     /// Orderly stop: close stdin (EOF), wait, then SIGKILL the group; report

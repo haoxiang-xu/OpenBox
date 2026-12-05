@@ -64,6 +64,7 @@ pub async fn pin_env(args: &[String]) -> std::io::Result<()> {
         .current_dir(scratch.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()?;
     let mut stdin = child.stdin.take().expect("piped");
@@ -131,9 +132,34 @@ fn start_time(pid: u32) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// PIDs whose process group is `pgid` (`ps -A -o pid=,pgid=`).
+fn group_members(pgid: i64) -> Vec<u32> {
+    let Ok(out) = std::process::Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=,pgid="])
+        .env_clear()
+        .output()
+    else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let pid = it.next()?.parse::<u32>().ok()?;
+            let g = it.next()?.parse::<i64>().ok()?;
+            (g == pgid).then_some(pid)
+        })
+        .collect()
+}
+
 /// Next-start confirmation (goose-architecture.md section 6.10): each recorded
-/// child of the previous generation is either confirmed gone, or signalled and
+/// worker group of the previous generation is confirmed gone, or signalled and
 /// confirmed gone, or recorded `unknown`. Never `killed` on assumption.
+///
+/// Tool children stay in their worker's group, so a dead worker can leave live
+/// members behind. A group ID is not reused while the group has members, so
+/// members found under a recorded group whose leader is dead belong to that
+/// generation and are killed with the group.
 fn confirm_previous_children(path: &Path) -> Vec<Value> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return vec![];
@@ -144,21 +170,29 @@ fn confirm_previous_children(path: &Path) -> Vec<Value> {
     prev.into_iter()
         .map(|c| {
             let pid = c["pid"].as_u64().unwrap_or(0) as u32;
+            let pgid = c["pgid"].as_i64().unwrap_or(0);
             let recorded = c["start_time"].as_str().unwrap_or_default().to_owned();
-            let termination = match start_time(pid) {
-                None => "confirmed_gone",
-                Some(t) if t != recorded => "confirmed_gone_pid_reused",
-                Some(_) => {
-                    kill_group(c["pgid"].as_i64().unwrap_or(0) as i32);
-                    std::thread::sleep(Duration::from_millis(300));
-                    if start_time(pid).is_some_and(|t| t == recorded) {
-                        "unknown"
+            let leader = start_time(pid);
+            let (termination, members) = match leader {
+                // The PID now belongs to another process, so the original group
+                // had no members left when it was reused.
+                Some(t) if t != recorded => ("confirmed_gone_pid_reused", vec![]),
+                _ => {
+                    let members = group_members(pgid);
+                    if members.is_empty() {
+                        ("confirmed_gone", members)
                     } else {
-                        "signalled_and_confirmed_gone"
+                        kill_group(pgid as i32);
+                        std::thread::sleep(Duration::from_millis(300));
+                        if group_members(pgid).is_empty() {
+                            ("signalled_and_confirmed_gone", members)
+                        } else {
+                            ("unknown", members)
+                        }
                     }
                 }
             };
-            json!({"previous": c, "termination": termination})
+            json!({"previous": c, "termination": termination, "group_members_found": members})
         })
         .collect()
 }
@@ -263,8 +297,9 @@ pub async fn tools_probe(args: &[String]) -> std::io::Result<()> {
         "host_pid": std::process::id(),
         "generation": generation,
         "gateway": gateway.declaration(),
-        "control_endpoint": gateway.control_endpoint,
-        "token": gateway.token(),
+        // The gateway credential is only inside `gateway` (what Goose gets); the
+        // control credential is only here, for the parent process.
+        "control": {"endpoint": gateway.control_endpoint, "token": gateway.control_token()},
         "workers": workers.iter().map(|w| json!({"environment_id":w.environment_id,"env_rev":w.env_rev,"pid":w.pid,"describe":w.describe})).collect::<Vec<_>>(),
         "refusals": refusals,
         "previous_children": previous_children,
@@ -288,9 +323,16 @@ pub async fn tools_probe(args: &[String]) -> std::io::Result<()> {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut exits = vec![];
     for w in &workers {
-        exits.push(
-            json!({"environment_id": w.environment_id, "pid": w.pid, "exit": w.stop().await}),
-        );
+        let reaudit = if w.is_lost() {
+            json!("worker_lost")
+        } else {
+            match w.reaudit().await {
+                Ok(()) => json!("pass"),
+                Err(e) => json!({"fail": e}),
+            }
+        };
+        exits.push(json!({"environment_id": w.environment_id, "pid": w.pid,
+                          "reaudit_at_stop": reaudit, "exit": w.stop().await}));
     }
     if let Some(mut s) = sibling {
         let _ = s.kill();
