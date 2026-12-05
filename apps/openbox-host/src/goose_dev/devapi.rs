@@ -551,12 +551,14 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
         Job::Chat(text) => {
             let kind = *d.session_kind.lock().expect("kind");
             if kind != "chat" {
+                // The Builder session is being replaced: the new chat session must
+                // list every gateway tool, so the restriction is lifted first. No run
+                // is active, so the old session cannot act in between.
+                d.gateway.restrict(None);
                 if let Err(r) = goose.open_chat_session().await {
                     return finish(&d, "refused", Some(r));
                 }
                 *d.session_kind.lock().expect("kind") = "chat";
-                // The Builder session is no longer the current one.
-                d.gateway.restrict(None);
             }
             text
         }
