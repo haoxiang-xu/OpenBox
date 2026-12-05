@@ -146,7 +146,7 @@ Two facts the mapping must respect: the legacy `output` becomes `message`, and t
 [`test_each_legacy_node_uses_its_own_model_and_prompt_binding`](https://github.com/haoxiang-xu/PuPu/blob/d100f006071fc6a99ec95d6fc2f1a484f99f5bbb/unchain_runtime/server/tests/test_skeleton_legacy_upgrade_save.py#L420-L438)
 asserts the same binding on a different two-node chain.
 
-Mapping (v0.2.2, Flow executor): run `a1` as Goose session 1; its `message` is the exact text of Goose's
+Mapping (target design, Flow executor; in 0.2.x only in the dev experiment, while the chain keeps running normally on its current route): run `a1` as Goose session 1; its `message` is the exact text of Goose's
 final assistant message for that turn (with a response schema, the validated JSON instead; the exact
 boundary is an open item, §6). The executor substitutes it into `a2`'s instructions and starts Goose
 session 2 with `a2`'s own model. No model decides order or value. `context` has no Goose equivalent:
@@ -219,7 +219,7 @@ single-Agent draft (§4), so it then follows the normal Builder path.
 
 ## 3. Compatibility matrix
 
-Legend: **G1** = runs in the dev Goose experiment in v0.2.1 (#522); **G2** = v0.2.2 Flow executor (#535); **G3** =
+Legend: **G1** = runs in the dev Goose experiment in v0.2.1 (#522); **G2** = Flow executor target design (#535; dev experiment only in 0.2.x); **G3** =
 v0.2.3 (#533 delegation); **L** = not in the dev experiment; every case keeps its current route for normal use regardless of this column; **—** =
 not an existing capability. "Cutover (#553)" says whether the case blocks the v0.2.4 production
 cutover until resolved; a blocker can only be cleared by delivery or an explicit owner decision.
@@ -228,7 +228,7 @@ cutover until resolved; a blocker can only be cleared by delivery or an explicit
 | --- | --- | --- | --- | --- | --- | --- |
 | Simple Agent (one node, toolkit pool) | yes | yes | n/a | **G1** if the gateway serves every enabled tool | — | `context` output → `null`; history optimizers dropped; `max_iterations`→`max_turns` |
 | Explore as a root Agent | yes | yes | n/a | G1 after `shell`/`lsp` are served | blocker until served | E1 |
-| Default (Explore in subagent pool) | yes | yes | n/a | **L** in v0.2.1, G3 | **blocker** until #533 | E2; decision D1 |
+| Default (Explore in subagent pool) | yes | yes | n/a | **L** in v0.2.1, G3 | **blocker** until #533 | E2; #553 |
 | a1→a2 exact output | yes (textual `{{#a1.output#}}`) | yes (explicit binding, `output`→`message`, `context` hand-off) | n/a | G2 | blocker until #535 | E3 |
 | Kernel profile and auth (`kernel_profile_auth_v1`: `profile.provider/protocol/endpoint/model/credential_ref`, `context_window`, `output_limit`) | model string only | yes (after legacy upgrade; `kernel_draft` refused) | n/a | G1 for `openai`/`anthropic` with API key (credential path: #523) | blocker for profiles whose provider is not allowlisted | `credential_ref` → OpenBox provider-credential path → Goose process env (architecture §6.2; owned by #523 (v0.2.1); needed for any real Goose run, not for the offline steps); `protocol`/`endpoint` → Goose provider config; `output_tokens` → `GOOSE_MAX_TOKENS`, `context_window` → `GOOSE_CONTEXT_LIMIT`, `output_limit` checked against the model; effective values verified by wire capture or the run is refused (§4), never dropped; CLI/ACP-backed providers refused |
 | Structured output (`kernel.json_schema`, `structured_output_v1`) | no | yes | n/a | G1 | — | → Goose recipe `response.json_schema` (final-output tool); providers without support refused (Goose's own unsupported-message path) |
@@ -242,7 +242,7 @@ cutover until resolved; a blocker can only be cleared by delivery or an explicit
 | Tool Call node | no | yes | yes | G2 | blocker until #535 | Same invocation core as Goose tool calls |
 | Skill Read | no | yes | yes | G2 with #536 | blocker until #536 | — |
 | Nested Workflow call, pinned revision | no | yes | yes | G2 | blocker until #535 | E5 |
-| Hooks pool | no | yes | forbidden | refused until #535 designs it | **blocker** until a design or an explicit owner decision (D5) | Phase hooks have no Goose equivalent we can govern; Goose plugin hooks are disabled |
+| Hooks pool | no | yes | forbidden | refused until #535 designs it | **blocker** until a design or an explicit owner decision recorded on #553 | Phase hooks have no Goose equivalent we can govern; Goose plugin hooks are disabled |
 | Tool approval and deny | yes (kernel confirm) | yes (+ `approval_timeout_ms`) | yes | G1 for Agent tool calls, G2 for Tool Call nodes | — | Approval in OpenBox core; expires; never inherited |
 | Stop | yes | yes | yes | G1 | — | Stop admission → `session/cancel` → cancel invocations → record outcomes |
 | Checkpoint / recovery | Context V2 graph checkpoints | durable exclusive DAG v2, recovery envelopes ([recovery.py](https://github.com/haoxiang-xu/unchain/blob/4276d71a811c1229915843bed60c5b3273dd74a4/src/unchain/skeleton/recovery.py)) | same | First #522 checkpoint: restart leaves open calls `unknown`, no replay. v0.2.1 release outcome (#527): Goose session restore plus invocation reconciliation. G2: per-node journal | blocker until #527/#535 | An Agent node in flight at crash becomes `outcome_unknown`; Goose `session/load` restores the conversation, not the effect |
@@ -319,14 +319,17 @@ dependency until #551, and it validates the definition only, it does not execute
   rewritten in place; conversions create a new draft and publishing creates a new revision.
 - v0.2.1: v1 documents plus a PuPu-side engine binding (§4). Dropped Unchain-only kernel fields
   (`history`, `overflow`, per-tool optimizers, `context` hand-off) are listed in the run preflight
-  result and need the user's acknowledgement once per draft digest.
-- v0.2.2 (#535): `schema_version: 2` replaces the Agent node's Unchain `kernel` block with an
+  result of the dev experiment and need the user's acknowledgement there, once per draft digest; normal
+  runs on the current route are unaffected.
+- v0.2.2 (#535, target design; in 0.2.x dev experiment only, normal documents are not converted
+  before #553): `schema_version: 2` replaces the Agent node's Unchain `kernel` block with an
   engine-neutral `goose` block and makes the engine choice part of the document. This is a **scoped
   redesign** of the Agent node only; the graph, bindings, branches, Code, Tool Call and Workflow
   Call semantics stay those of v1. #535 must name the v2 validator's owner outside Unchain (proposed:
   an OpenBox validator crate used by both the Flow executor and PuPu's store via the Host) before v2
   documents can be saved.
-- A Workflow's format does not change; only its executor does (G2).
+- A Workflow's format does not change; only its executor would (G2), and in 0.2.x only in the dev
+  experiment; normal Workflow execution stays on its current route until #553.
 - Old runs are never moved: an admitted legacy run finishes or stops on its own engine; history is
   read-only legacy data.
 - Validation at load refuses unknown fields (closed objects), unknown schema versions and digest

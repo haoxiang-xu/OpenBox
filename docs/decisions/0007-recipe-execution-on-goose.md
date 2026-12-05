@@ -45,14 +45,17 @@ It has no graph, no typed ports, no deterministic branch and no revision pin.
    Start/End bindings, sequential Agent→Agent hand-off, If/Else, Switch, Code, Tool Call, Skill Read and
    pinned Workflow Call execute in the Flow executor (#535, v0.2.2). Each Agent node is one Goose
    session; the executor never runs an Agent loop, never compacts, and never turns a branch into a
-   prompt. Provider-free Workflows make zero model requests.
+   prompt. Provider-free Workflows make zero model requests. This is the **target design**: in 0.2.x
+   the Flow executor runs only in the dev experiment, and normal Recipe/Workflow execution stays on its
+   current route until a production cutover (#553) decides otherwise.
 4. **Versioning.** v0.2.1 changes no schema: dev-experiment Goose Agents are ordinary `schema_version: 1` documents,
    and the engine choice is a PuPu-store engine binding record keyed by resource ID and draft digest
    (#522), because PuPu's store validates documents with `unchain.skeleton` and a new version needs a
    validator owner outside Unchain first. In v0.2.2 #535 introduces `schema_version: 2`, which replaces
    the Agent node's Unchain `kernel` block with an engine-neutral `goose` block and puts the engine
    choice in the document. That is a **scoped redesign of the Agent node**, not of the graph; #535 must
-   name the v2 validator's owner before any v2 save. Version 1 documents remain valid, readable and
+   name the v2 validator's owner before any v2 save. Like the Flow executor, `schema_version: 2` is
+   target design; in 0.2.x it is used only by the dev experiment and normal documents are not converted. Version 1 documents remain valid, readable and
    editable throughout. Conversions create new drafts and revisions; nothing rewrites a published
    revision. `schema_version` is the format; the immutable pin is
    `(workflow_id, revision_id, definition_digest)`.
