@@ -5,7 +5,7 @@
     "lock_sha256": "2c49690c75337d79e3ecce13cc54ae77d9bc064e82b226f8cf04d94b381dd00e"
   },
   "entrypoint": [
-    "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g6/envs/rs/bin/openbox-rs-worker"
+    "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/envs/rs/bin/openbox-rs-worker"
   ],
   "environment_id": "env.rust.core",
   "host_services": [
@@ -17,7 +17,7 @@
   },
   "language": "rust",
   "platform": "darwin-arm64",
-  "revision": "sha256:65be79b0f18c9b8adfd04fff0cf7a92833580160a544820fda0c59f767384e4b",
+  "revision": "sha256:09955a76f92a56e6b32a2af7479c792cbd05e426b3a73a059909f0335afb6852",
   "runtime": {
     "executable_sha256": "0449bc56186b2194e99a87375b4ad1181c7fc43be516d23933ba76a0f65340fe",
     "target": "aarch64-apple-darwin"
