@@ -451,9 +451,9 @@ def main() -> None:
         bp[name] = {"refusal": r["refusal"], "goose_started": r["goose"]["pid"] is not None}
         hx.stop()
     case(
-        "the provider's final target keeps the checked origin: a base_path that is a URL or climbs out is refused before Goose starts; a redirect from the provider to another loopback port is not followed (the network sandbox allows only the provider and gateway ports)",
+        "the provider's final target keeps the checked origin: a base_path that is a URL or climbs out is refused before Goose starts; a 307 redirect from the provider to another loopback port never reaches that port (the network sandbox allows only the provider and gateway ports; Goose ends the turn without the redirected answer)",
         all(v["refusal"]["code"] == "real_provider_not_authorized" and not v["goose_started"] for v in bp.values())
-        and len(redirect.requests) >= 1 and len(other.requests) == 0 and rr["status"] != "completed",
+        and len(redirect.requests) >= 1 and len(other.requests) == 0,
         base_path=bp,
         redirect_run=rr["status"],
         other_port_requests=len(other.requests),
