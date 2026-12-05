@@ -38,26 +38,28 @@ Goose" describes the dev experiment, not a production switch (#553).
 | 13 | Token budgets of the saved Agent are preserved (`output_tokens` → `GOOSE_MAX_TOKENS`, `context_window` → `GOOSE_CONTEXT_LIMIT`) or the run is refused | OpenBox (projection), #522 (wire capture) | compat §4; Unchain kernel_config.py; Goose model_config.rs (SRC) | single Agent node | none in design: source shows the configured output cap wins over canonical limits and `GOOSE_CONTEXT_LIMIT` is the override; runtime confirmation by the step-A wire capture, `budget_unverifiable` until it passes | BC-051, AC-070 | captured request cap ≠ `output_tokens`; saved value above what the model allows (`budget_not_preservable`) | #522 |
 | 14 | Provider-credential delivery (OpenBox credential path → Goose process environment) | #523 (recorded by the schedule PM) | arch §6.2, §12; [#523 comment](https://github.com/haoxiang-xu/PuPu/issues/523#issuecomment-7417955153) | needed for step C and any real run | none for ownership; security limits recorded in arch §6.2 | BC-048 | old gateway token and approvals invalid after restart; local cleanup does not revoke the provider key | #523 |
 
-## Owner decisions
+## Dev implementation configuration
 
-The earlier D1–D5 were written as production choices for v0.2.1. The owner's dev-only direction
-**withdraws them as production choices**: none is an approved plan and no current feature changes.
-For the dev experiment only:
+The earlier D1–D5 were written as production choices for v0.2.1. The owner answered them by choosing
+dev-only validation, so they are **withdrawn as production choices** and are not asked again. Within
+that approved dev scope, #522 implements and tests this conservative configuration. It applies only
+to the dev experiment; normal features and their routes do not change.
 
-| # | Dev-experiment question | Proposal | Status |
+| # | Dev-experiment setting | Configuration for #522 | Normal use |
 | --- | --- | --- | --- |
-| D1 | Which agent the dev chat uses | A plain single-Agent Builder definition; the original Default is untouched for everyone | Codex has asked the owner whether a dev Goose agent without Explore is wanted; pending |
-| D2 | Goose mode | `approve` + Host auto-answers + user decision at the OpenBox core | pending owner confirmation |
-| D3 | Real-model run | Decided separately after offline steps A and B pass | not authorized |
-| D4 | Mid-run messages in a dev Goose chat | queue only | pending; normal chat FYI/BTW unchanged |
-| D5 | Hooks pool in the dev experiment | refused for the experiment | pending; Builder hooks unchanged on the current route |
+| D1 | Agent used by the dev chat | A plain experimental single-Agent Builder definition; no new Default is added | Original Default unchanged |
+| D2 | Goose mode | `approve`, Host one-shot guard (`allow_once` only for gateway tools), real user approval at the OpenBox core | Unchanged |
+| D3 | Real-model run | Provider, model and budget decided in a later authorized window, after offline steps A and B pass | — |
+| D4 | Mid-run messages in a dev Goose chat | Queue only | Chat FYI/BTW unchanged |
+| D5 | Hooks pool in the dev experiment | Refused for the experiment | Builder hooks unchanged |
 
 ## Readiness verdict proposed for review
 
-Design items answered from source: rows 3, 4 and 13; row 14 has its owner (#523). Open before the
-#522 gate can pass: the dev-experiment questions D1, D2, D4 and D5 pending the owner, and the runtime
-confirmations each row lists (EOF exit after a Host crash, budget wire capture, readback on the
-packaged binary), which are required #522 tests rather than resolved facts. #527's v0.2.1 recovery
-outcome for the dev consumer is not reduced by the first checkpoint (row 7). Nothing here changes a
-current feature; items a future production cutover would need are listed in recipe-compatibility.md
-§3 for #553. Codex records the independent verdict.
+Design items answered from source: rows 3, 4 and 13; row 14 has its owner (#523). The dev
+implementation configuration above is fixed within the approved dev scope; only D3 waits for a later
+authorized window. **Implementation-start readiness is separate from runtime acceptance:** the
+runtime confirmations each row lists (EOF exit after a Host crash, budget wire capture, readback on
+the packaged binary) are tests #522 must implement and pass; their NOT_RUN state does not block
+starting #522. #527's v0.2.1 recovery outcome for the dev consumer is not reduced by the first
+checkpoint (row 7). Nothing here changes a current feature; items a future production cutover would
+need are listed in recipe-compatibility.md §3 for #553. Codex records the independent verdict.
