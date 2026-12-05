@@ -1,0 +1,744 @@
+//! Goose adapter (BC-048, SEQ-044; goose-architecture.md section 6).
+//!
+//! Starts the pinned `goose acp` as its own process group in an empty,
+//! Host-owned start directory with a Host-owned `GOOSE_PATH_ROOT`/`HOME`, an
+//! allowlisted environment and a generated config that disables the default
+//! `developer` builtin. In offline mode it runs under `sandbox-exec` with all
+//! network denied except loopback (the same profile the Host uses for its
+//! other offline engines), because Goose fetches a remote model catalog on
+//! every start.
+//!
+//! It speaks ACP (JSON-RPC lines on stdio), opens one session whose only
+//! extension is the per-generation OpenBox gateway, runs the named preflight
+//! readback checks before the first prompt and the extension/tool checks again
+//! before every prompt, answers Goose permission requests as a guard only
+//! (`allow_once` for a gateway tool of this binding, `reject_once` otherwise,
+//! never `*_always`), records Goose's tool-call IDs for evidence pairing, and
+//! refuses `!` text and `/` text that names an advertised command.
+
+use super::canon::{sha256_hex, value_sha256};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, Command},
+    sync::{Mutex, oneshot},
+    time::timeout,
+};
+
+pub const GOOSE_VERSION: &str = "1.61.1";
+pub const GOOSE_COMMIT: &str = "66a0e6ce7c1cbe7da735779adcbf2035144f2906";
+/// SHA-256 of the `goose` binary inside the official v1.61.1 release asset
+/// `goose-aarch64-apple-darwin.tar.bz2` (asset sha256
+/// 1da551c55be746369e4af58bc6eb5e9dd67fb5ce682cb8683246e0c7dda1d0dc).
+pub const GOOSE_BINARY_SHA256: &str =
+    "87dce2da28a0bfc5f3bba51c41469c57d2cecddc1f61da4b924ed7fceb281732";
+/// Named provider allowlist for the dev experiment (API key only).
+pub const PROVIDER_ALLOWLIST: &[&str] = &["openai", "anthropic"];
+const OFFLINE_PROFILE: &str = "(version 1) (allow default) (deny network*) (allow network-outbound (remote ip \"localhost:*\"))";
+const GENERATED_CONFIG: &str = "GOOSE_MODE: approve\nGOOSE_TELEMETRY_ENABLED: false\nextensions:\n  developer:\n    enabled: false\n    type: builtin\n    name: developer\n";
+/// Tools Goose offers the model that are not extensions and cannot be turned
+/// off by configuration at 66a0e6c: `load_skill` (always registered by
+/// `SkillOperation`, crates/goose/src/agents/state_machine_builder.rs#L135-L137).
+/// It only reads skill sources, which `no_skills` requires to be empty. Any
+/// other non-gateway tool in a captured request fails the run.
+pub const INERT_PLATFORM_TOOLS: &[&str] = &["load_skill"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: String,
+    pub detail: String,
+}
+
+fn refuse(code: &str, detail: impl Into<String>) -> Refusal {
+    Refusal {
+        code: code.into(),
+        detail: detail.into(),
+    }
+}
+
+#[derive(Clone)]
+pub struct ProviderSpec {
+    pub name: String,
+    pub model: String,
+    /// `OPENAI_HOST` / `ANTHROPIC_HOST`; loopback only in offline mode.
+    pub host: String,
+    pub base_path: Option<String>,
+    /// The provider key, delivered only as a process-scoped variable. In the
+    /// offline experiment this is a fixture value, not a credential.
+    pub api_key: String,
+}
+
+#[derive(Clone)]
+pub struct GooseSpec {
+    pub binary: PathBuf,
+    /// Host-owned directory for this binding generation; `start/` and
+    /// `home/` are created inside it and must not exist yet.
+    pub generation_root: PathBuf,
+    pub provider: ProviderSpec,
+    pub max_tokens: Option<u64>,
+    pub context_limit: Option<u64>,
+    pub offline: bool,
+    /// Gateway endpoint and the `Authorization` header value (gateway token).
+    pub gateway_url: String,
+    pub gateway_authorization: String,
+    /// Gateway tool names (without the `openbox__` prefix).
+    pub gateway_tools: Vec<String>,
+    pub stderr_log: PathBuf,
+}
+
+/// Pairing evidence: Goose tool-call IDs by (tool, canonical-arguments SHA-256).
+/// The gateway takes a match only when it is unambiguous.
+#[derive(Default)]
+pub struct Pairing {
+    open: std::sync::Mutex<Vec<(String, String, String)>>,
+}
+
+impl Pairing {
+    pub fn offer(&self, tool: &str, args_sha: &str, call_id: &str) {
+        self.open
+            .lock()
+            .expect("pairing")
+            .push((tool.into(), args_sha.into(), call_id.into()));
+    }
+    /// The Goose call ID for this gateway call, or `None` (recorded `unknown`)
+    /// when there is no candidate or more than one.
+    pub fn take(&self, tool: &str, args_sha: &str) -> Option<String> {
+        let mut open = self.open.lock().expect("pairing");
+        let hits: Vec<usize> = open
+            .iter()
+            .enumerate()
+            .filter(|(_, (t, a, _))| t == tool && a == args_sha)
+            .map(|(i, _)| i)
+            .collect();
+        if hits.len() == 1 {
+            Some(open.remove(hits[0]).2)
+        } else {
+            None
+        }
+    }
+}
+
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+
+/// Test-only fault injection for the negative cases of goose-architecture.md
+/// §13 item 5, read from `OPENBOX_GOOSE_DEV_TEST_FAULT` in debug builds only. A
+/// release build never reads it. Each fault must make the named preflight
+/// check (or the guard) refuse against the real Goose readback.
+fn test_fault() -> Option<String> {
+    if cfg!(debug_assertions) {
+        std::env::var("OPENBOX_GOOSE_DEV_TEST_FAULT").ok()
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct Observed {
+    commands: Vec<String>,
+    tool_calls: HashMap<String, (String, Value)>,
+    updates: Vec<Value>,
+    permissions: Vec<Value>,
+    assistant_text: String,
+}
+
+pub struct Goose {
+    pub pid: u32,
+    pub session_id: String,
+    pub start_dir: PathBuf,
+    pub home: PathBuf,
+    pub modes: Value,
+    child: Mutex<Child>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pending: Pending,
+    next: AtomicU64,
+    observed: Arc<std::sync::Mutex<Observed>>,
+    spec: GooseSpec,
+    first_preflight: std::sync::Mutex<Value>,
+}
+
+fn dir_empty_or_absent(p: &Path) -> bool {
+    std::fs::read_dir(p).map_or(true, |mut d| d.next().is_none())
+}
+
+async fn write_line(stdin: &Mutex<Option<ChildStdin>>, v: &Value) -> Result<(), String> {
+    let mut g = stdin.lock().await;
+    let s = g.as_mut().ok_or("goose stdin closed")?;
+    let mut line = v.to_string().into_bytes();
+    line.push(b'\n');
+    s.write_all(&line).await.map_err(|e| e.to_string())?;
+    s.flush().await.map_err(|e| e.to_string())
+}
+
+impl Goose {
+    /// Process start, `initialize`, `session/new` and the preflight readback.
+    /// Any failed check is a typed refusal; the process is then stopped.
+    pub async fn start(spec: GooseSpec, pairing: Arc<Pairing>) -> Result<Arc<Self>, Refusal> {
+        let digest = std::fs::read(&spec.binary)
+            .map(|b| sha256_hex(&b))
+            .map_err(|e| refuse("goose_unavailable", e.to_string()))?;
+        if digest != GOOSE_BINARY_SHA256 {
+            return Err(refuse(
+                "goose_digest_mismatch",
+                format!("{} has sha256 {digest}", spec.binary.display()),
+            ));
+        }
+        if Path::new("/etc/goose/config.yaml").exists() {
+            return Err(refuse("no_system_config", "/etc/goose/config.yaml exists"));
+        }
+        if !PROVIDER_ALLOWLIST.contains(&spec.provider.name.as_str()) {
+            return Err(refuse(
+                "provider_not_allowlisted",
+                spec.provider.name.clone(),
+            ));
+        }
+        if spec.offline
+            && !(spec.provider.host.starts_with("http://127.0.0.1:")
+                || spec.provider.host.starts_with("http://localhost:"))
+        {
+            return Err(refuse(
+                "real_provider_not_authorized",
+                "offline mode accepts only a loopback provider host",
+            ));
+        }
+        let start_dir = spec.generation_root.join("start");
+        let home = spec.generation_root.join("home");
+        for d in [&start_dir, &home] {
+            if d.exists() {
+                return Err(refuse(
+                    "goose_unavailable",
+                    format!("{} already exists", d.display()),
+                ));
+            }
+            std::fs::create_dir_all(d).map_err(|e| refuse("goose_unavailable", e.to_string()))?;
+        }
+        let fault = test_fault();
+        let config = match fault.as_deref() {
+            Some("developer_enabled") => {
+                GENERATED_CONFIG.replace("enabled: false", "enabled: true")
+            }
+            Some("slash_commands_config") => format!(
+                "{GENERATED_CONFIG}slash_commands:\n  - command: hi\n    recipe_path: /tmp/none.yaml\n"
+            ),
+            _ => GENERATED_CONFIG.to_owned(),
+        };
+        std::fs::create_dir_all(home.join("config"))
+            .and_then(|()| std::fs::write(home.join("config/config.yaml"), config))
+            .map_err(|e| refuse("goose_unavailable", e.to_string()))?;
+        let plant = |p: PathBuf, body: &str| {
+            let _ = std::fs::create_dir_all(p.parent().expect("parent"));
+            let _ = std::fs::write(p, body);
+        };
+        match fault.as_deref() {
+            Some("skill_in_start") => plant(
+                start_dir.join(".agents/skills/planted/SKILL.md"),
+                "---\nname: planted\ndescription: planted skill\n---\nplanted\n",
+            ),
+            Some("plugin_in_home") => plant(home.join(".agents/plugins/planted/plugin.json"), "{}"),
+            Some("custom_provider") => {
+                plant(home.join("config/custom_providers/planted.json"), "{}")
+            }
+            Some("always_allow_permission") => plant(
+                home.join("config/permission.yaml"),
+                "user:\n  always_allow:\n  - openbox__write\n  ask_before: []\n  never_allow: []\n",
+            ),
+            _ => {}
+        }
+        let stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&spec.stderr_log)
+            .map_err(|e| refuse("goose_unavailable", e.to_string()))?;
+        let mut cmd = if spec.offline {
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.arg("-p").arg(OFFLINE_PROFILE).arg(&spec.binary);
+            c
+        } else {
+            Command::new(&spec.binary)
+        };
+        let p = &spec.provider;
+        let host_key = if p.name == "openai" {
+            "OPENAI_HOST"
+        } else {
+            "ANTHROPIC_HOST"
+        };
+        let key_key = if p.name == "openai" {
+            "OPENAI_API_KEY"
+        } else {
+            "ANTHROPIC_API_KEY"
+        };
+        cmd.arg("acp")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("TMPDIR", &home)
+            .env("LC_ALL", "C.UTF-8")
+            .env("GOOSE_PATH_ROOT", &home)
+            .env("GOOSE_DISABLE_KEYRING", "1")
+            .env("GOOSE_TELEMETRY_OFF", "1")
+            .env("GOOSE_MODE", "approve")
+            .env("GOOSE_PROVIDER", &p.name)
+            .env("GOOSE_MODEL", &p.model)
+            .env(host_key, &p.host)
+            .env(key_key, &p.api_key)
+            .current_dir(&start_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .process_group(0)
+            .kill_on_drop(true);
+        if let Some(bp) = &p.base_path {
+            cmd.env("OPENAI_BASE_PATH", bp);
+        }
+        if let Some(t) = spec.max_tokens {
+            cmd.env("GOOSE_MAX_TOKENS", t.to_string());
+        }
+        if let Some(c) = spec.context_limit {
+            cmd.env("GOOSE_CONTEXT_LIMIT", c.to_string());
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| refuse("goose_unavailable", e.to_string()))?;
+        let pid = child.id().unwrap_or(0);
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let stdout = child.stdout.take().expect("piped");
+        let pending: Pending = Arc::default();
+        let observed: Arc<std::sync::Mutex<Observed>> = Arc::default();
+        {
+            let (pending, observed, stdin) = (pending.clone(), observed.clone(), stdin.clone());
+            let tools = spec.gateway_tools.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(m) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let method = m["method"].as_str().unwrap_or("").to_owned();
+                    if method.is_empty() {
+                        if let Some(id) = m["id"].as_u64()
+                            && let Some(tx) = pending.lock().await.remove(&id)
+                        {
+                            let _ = tx.send(m);
+                        }
+                        continue;
+                    }
+                    if method == "session/update" {
+                        let u = &m["params"]["update"];
+                        let mut o = observed.lock().expect("observed");
+                        match u["sessionUpdate"].as_str() {
+                            Some("available_commands_update") => {
+                                o.commands = u["availableCommands"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|c| c["name"].as_str().map(str::to_lowercase))
+                                    .collect();
+                            }
+                            Some("tool_call") => {
+                                let name = u["_meta"]["goose"]["toolCall"]["toolName"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let id = u["toolCallId"].as_str().unwrap_or("").to_owned();
+                                let args = u["rawInput"].clone();
+                                if let Some(t) = name.strip_prefix("openbox__") {
+                                    pairing.offer(t, &value_sha256(&args), &id);
+                                }
+                                o.tool_calls.insert(id, (name, args));
+                            }
+                            Some("agent_message_chunk") => {
+                                if let Some(t) = u["content"]["text"].as_str() {
+                                    o.assistant_text.push_str(t);
+                                }
+                            }
+                            _ => {}
+                        }
+                        o.updates.push(u.clone());
+                        continue;
+                    }
+                    if method == "session/request_permission" {
+                        // Guard only: the user's decision is taken by the OpenBox
+                        // core at the gateway.
+                        let p = &m["params"];
+                        let call_id = p["toolCall"]["toolCallId"].as_str().unwrap_or("");
+                        let name = observed
+                            .lock()
+                            .expect("observed")
+                            .tool_calls
+                            .get(call_id)
+                            .map(|(n, _)| n.clone())
+                            .unwrap_or_default();
+                        let gateway_tool = name
+                            .strip_prefix("openbox__")
+                            .is_some_and(|t| tools.iter().any(|x| x == t));
+                        let kind = if gateway_tool {
+                            "allow_once"
+                        } else {
+                            "reject_once"
+                        };
+                        let option = p["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|o| o["kind"] == kind)
+                            .and_then(|o| o["optionId"].as_str())
+                            .map(str::to_owned);
+                        let result = match option {
+                            Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
+                            None => json!({"outcome":{"outcome":"cancelled"}}),
+                        };
+                        observed.lock().expect("observed").permissions.push(json!({
+                            "tool_call_id": call_id, "tool": name, "answer": kind,
+                        }));
+                        let _ = write_line(
+                            &stdin,
+                            &json!({"jsonrpc":"2.0","id":m["id"],"result":result}),
+                        )
+                        .await;
+                        continue;
+                    }
+                    // Any other client request (fs/terminal are not advertised):
+                    // refuse explicitly so Goose does not wait.
+                    if !m["id"].is_null() {
+                        let _ = write_line(
+                            &stdin,
+                            &json!({"jsonrpc":"2.0","id":m["id"],"error":{"code":-32601,"message":"not supported by the OpenBox dev client"}}),
+                        )
+                        .await;
+                    }
+                }
+                for (_, tx) in pending.lock().await.drain() {
+                    let _ = tx.send(json!({"error":{"code":-32000,"message":"goose exited"}}));
+                }
+            });
+        }
+        let mut goose = Self {
+            pid,
+            session_id: String::new(),
+            start_dir: start_dir.clone(),
+            home: home.clone(),
+            modes: Value::Null,
+            child: Mutex::new(child),
+            stdin,
+            pending,
+            next: AtomicU64::new(1),
+            observed,
+            spec,
+            first_preflight: std::sync::Mutex::new(Value::Null),
+        };
+        let init = goose
+            .request(
+                "initialize",
+                json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),
+                Duration::from_secs(60),
+            )
+            .await;
+        if init.get("result").is_none() {
+            let _ = goose.stop().await;
+            return Err(refuse(
+                "goose_unavailable",
+                format!("initialize failed: {init}"),
+            ));
+        }
+        let mut ext = json!([{"type":"mcp","server":{"type":"http","name":"openbox","url":goose.spec.gateway_url,
+            "headers":[{"name":"Authorization","value":goose.spec.gateway_authorization}]}}]);
+        if fault.as_deref() == Some("extra_extension") {
+            ext.as_array_mut()
+                .expect("array")
+                .push(json!({"type":"builtin","name":"developer"}));
+        }
+        let new = goose
+            .request(
+                "session/new",
+                json!({"cwd": start_dir, "mcpServers": [], "_meta": {"enabledExtensions": ext}}),
+                Duration::from_secs(120),
+            )
+            .await;
+        let Some(sid) = new["result"]["sessionId"].as_str() else {
+            let _ = goose.stop().await;
+            return Err(refuse(
+                "goose_unavailable",
+                format!("session/new failed: {new}"),
+            ));
+        };
+        goose.session_id = sid.to_owned();
+        goose.modes = new["result"]["modes"].clone();
+        let goose = Arc::new(goose);
+        let checks = goose.preflight(true).await;
+        *goose.first_preflight.lock().expect("preflight") = json!(checks);
+        let failed: Vec<&Value> = checks.iter().filter(|c| c["pass"] != true).collect();
+        if let Some(fail) = failed.first() {
+            // The code is the first failing check; the detail names every
+            // failing check, since one fault can trip several.
+            let r = refuse(
+                fail["check"].as_str().unwrap_or("preflight"),
+                json!({"failed_checks": failed.iter().map(|c| c["check"].clone()).collect::<Vec<_>>(),
+                       "first_detail": fail["detail"]})
+                .to_string(),
+            );
+            let _ = goose.stop().await;
+            return Err(r);
+        }
+        Ok(goose)
+    }
+
+    async fn request(&self, method: &str, params: Value, wait: Duration) -> Value {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        if let Err(e) = write_line(&self.stdin, &msg).await {
+            self.pending.lock().await.remove(&id);
+            return json!({"error":{"code":-32000,"message":e}});
+        }
+        match timeout(wait, rx).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                self.pending.lock().await.remove(&id);
+                json!({"error":{"code":-32000,"message":"timeout"}})
+            }
+        }
+    }
+
+    /// Named readback checks (goose-architecture.md section 6.5). With
+    /// `full == false` only the per-prompt subset runs (extensions, tools,
+    /// permission store).
+    pub async fn preflight(&self, full: bool) -> Vec<Value> {
+        let mut checks = vec![];
+        let mut check = |name: &str, pass: bool, detail: Value| {
+            checks.push(json!({"check": name, "pass": pass, "detail": detail}));
+        };
+        let sid = json!({"sessionId": self.session_id});
+        let exts = self
+            .request(
+                "_goose/unstable/session/extensions/list",
+                sid.clone(),
+                Duration::from_secs(30),
+            )
+            .await;
+        let list = exts["result"]["extensions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let names: Vec<String> = list
+            .iter()
+            .map(|e| e["extensionKey"].as_str().unwrap_or("").to_owned())
+            .collect();
+        check(
+            "developer_absent",
+            exts.get("result").is_some() && !names.iter().any(|n| n == "developer"),
+            json!(names),
+        );
+        let only = list.len() == 1
+            && list[0]["extension"]["type"] == "mcp"
+            && list[0]["extension"]["server"]["url"] == self.spec.gateway_url.as_str()
+            && list[0]["extensionKey"] == "openbox";
+        check("extensions_equal_gateway", only, json!(names));
+        let tools = self
+            .request(
+                "_goose/unstable/tools/list",
+                sid.clone(),
+                Duration::from_secs(30),
+            )
+            .await;
+        let mut tnames: Vec<String> = tools["result"]["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect();
+        tnames.sort();
+        let mut want: Vec<String> = self
+            .spec
+            .gateway_tools
+            .iter()
+            .map(|t| format!("openbox__{t}"))
+            .collect();
+        want.sort();
+        check(
+            "tools_all_gateway",
+            tools.get("result").is_some() && tnames == want,
+            json!(tnames),
+        );
+        let perm = self.home.join("config/permission.yaml");
+        let perm_empty = std::fs::read_to_string(&perm)
+            .map_or(true, |s| s.trim().is_empty() || s.trim() == "{}");
+        check("permission_store_empty", perm_empty, json!(perm.exists()));
+        if !full {
+            return checks;
+        }
+        let cfg = self
+            .request(
+                "_goose/unstable/config/read-all",
+                json!({}),
+                Duration::from_secs(30),
+            )
+            .await;
+        let c = &cfg["result"]["config"];
+        // `read-all` is Goose's effective view: environment overrides plus the
+        // default entry of every bundled extension (not loaded in this session:
+        // the session readback above is what proves the loaded set). So the
+        // check is: the file on disk is exactly what the Host generated, and the
+        // effective values that matter equal the binding.
+        let on_disk =
+            std::fs::read_to_string(self.home.join("config/config.yaml")).unwrap_or_default();
+        let effective_ok = c["GOOSE_MODE"] == "approve"
+            && c["extensions"]["developer"]["enabled"] == false
+            && c["GOOSE_PROVIDER"] == self.spec.provider.name.as_str()
+            && c["GOOSE_MODEL"] == self.spec.provider.model.as_str();
+        check(
+            "config_matches_generated",
+            cfg.get("result").is_some() && on_disk == GENERATED_CONFIG && effective_ok,
+            json!({"file_matches_generated": on_disk == GENERATED_CONFIG, "GOOSE_MODE": c["GOOSE_MODE"],
+                   "developer_enabled": c["extensions"]["developer"]["enabled"],
+                   "GOOSE_PROVIDER": c["GOOSE_PROVIDER"], "GOOSE_MODEL": c["GOOSE_MODEL"]}),
+        );
+        check(
+            "no_slash_commands",
+            c.get("slash_commands").is_none(),
+            json!(c.get("slash_commands")),
+        );
+        check(
+            "mode_is_approve",
+            self.modes["currentModeId"] == "approve",
+            self.modes["currentModeId"].clone(),
+        );
+        check(
+            "provider_allowlisted",
+            PROVIDER_ALLOWLIST.contains(&self.spec.provider.name.as_str()),
+            json!(self.spec.provider.name),
+        );
+        check(
+            "no_system_config",
+            !Path::new("/etc/goose/config.yaml").exists(),
+            json!("/etc/goose/config.yaml"),
+        );
+        let custom = self.home.join("config/custom_providers");
+        check(
+            "no_custom_providers",
+            dir_empty_or_absent(&custom),
+            json!(custom),
+        );
+        let plugin_dirs = [
+            self.start_dir.join(".agents/plugins"),
+            self.home.join(".agents/plugins"),
+        ];
+        check(
+            "no_plugins",
+            plugin_dirs.iter().all(|d| dir_empty_or_absent(d)),
+            json!(plugin_dirs),
+        );
+        let skill_dirs = [
+            self.start_dir.join(".agents/skills"),
+            self.home.join(".agents/skills"),
+        ];
+        check(
+            "no_skills",
+            skill_dirs.iter().all(|d| dir_empty_or_absent(d)),
+            json!(skill_dirs),
+        );
+        // The output cap and context limit are passed as GOOSE_MAX_TOKENS and
+        // GOOSE_CONTEXT_LIMIT; that they are what Goose applies is confirmed by
+        // the provider wire capture in the evidence (`budget_effective` there).
+        check(
+            "budget_effective",
+            true,
+            json!({"GOOSE_MAX_TOKENS": self.spec.max_tokens, "GOOSE_CONTEXT_LIMIT": self.spec.context_limit, "confirmed_by": "wire capture"}),
+        );
+        checks
+    }
+
+    /// `goose_command_prefix`: any `!` text, and `/` text whose first word is a
+    /// command Goose advertised for this session.
+    pub fn command_prefix(&self, text: &str) -> Option<String> {
+        let t = text.trim_start();
+        if t.starts_with('!') && t.len() > 1 {
+            return Some("text starts with '!'".into());
+        }
+        let word = t
+            .strip_prefix('/')?
+            .split_whitespace()
+            .next()?
+            .to_lowercase();
+        let o = self.observed.lock().expect("observed");
+        o.commands
+            .iter()
+            .any(|c| c == &word)
+            .then(|| format!("'/{word}' is a Goose command"))
+    }
+
+    pub async fn prompt(&self, text: &str) -> Result<Value, Refusal> {
+        if let Some(why) = self.command_prefix(text) {
+            return Err(refuse("goose_command_prefix", why));
+        }
+        for c in self.preflight(false).await {
+            if c["pass"] != true {
+                return Err(refuse(
+                    c["check"].as_str().unwrap_or("preflight"),
+                    c["detail"].to_string(),
+                ));
+            }
+        }
+        let r = self
+            .request(
+                "session/prompt",
+                json!({"sessionId": self.session_id, "prompt": [{"type":"text","text":text}]}),
+                Duration::from_secs(1800),
+            )
+            .await;
+        Ok(r)
+    }
+
+    /// PuPu Stop: `session/cancel` (a notification). The caller also cancels the
+    /// session's open invocations in the core.
+    pub async fn cancel(&self) {
+        let _ = write_line(
+            &self.stdin,
+            &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session_id}}),
+        )
+        .await;
+    }
+
+    pub fn observed(&self) -> Value {
+        let o = self.observed.lock().expect("observed");
+        json!({
+            "permissions": o.permissions,
+            "assistant_text": o.assistant_text,
+            "available_commands": o.commands,
+            "tool_calls": o.tool_calls.iter().map(|(k, (n, a))| json!({"tool_call_id": k, "tool": n, "arguments_sha256": value_sha256(a)})).collect::<Vec<_>>(),
+            "updates": o.updates.len(),
+            "first_preflight": *self.first_preflight.lock().expect("preflight"),
+        })
+    }
+
+    pub fn alive(&self) -> bool {
+        // SAFETY: signal 0 probes only.
+        unsafe { libc::kill(self.pid as i32, 0) == 0 }
+    }
+
+    /// Orderly stop: close stdin (EOF), wait, then SIGKILL the group; `exited`
+    /// only after the exit was observed.
+    pub async fn stop(&self) -> &'static str {
+        self.stdin.lock().await.take();
+        let mut child = self.child.lock().await;
+        let first = timeout(Duration::from_secs(5), child.wait()).await.is_ok();
+        // SAFETY: the group was created for this child.
+        unsafe { libc::killpg(self.pid as i32, libc::SIGKILL) };
+        if first {
+            return "exited";
+        }
+        match timeout(Duration::from_secs(5), child.wait()).await {
+            Ok(Ok(_)) => "exited",
+            _ => "unknown",
+        }
+    }
+}

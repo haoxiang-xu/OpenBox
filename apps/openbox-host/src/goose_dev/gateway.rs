@@ -45,6 +45,8 @@ struct Gate {
     caller_id: Arc<str>,
     revoked: Arc<AtomicBool>,
     call_timeout: Duration,
+    /// Goose tool-call IDs offered by the adapter; evidence only.
+    pairing: Option<Arc<super::adapter::Pairing>>,
 }
 
 pub struct Gateway {
@@ -124,9 +126,13 @@ async fn mcp(State(g): State<Gate>, headers: HeaderMap, Json(v): Json<Value>) ->
                 kind: "goose_gateway".into(),
                 id: g.caller_id.to_string(),
             };
-            // The MCP call carries no Goose toolCallId; pairing is evidence only
-            // and is filled in by the adapter, never required here.
-            let (invocation_id, rx) = match g.core.call(caller, name, args, None) {
+            // The MCP call carries no Goose toolCallId; pairing by (tool,
+            // arguments SHA-256) is evidence only and `unknown` when ambiguous.
+            let goose_call_id = g
+                .pairing
+                .as_ref()
+                .and_then(|p| p.take(name, &super::canon::value_sha256(&args)));
+            let (invocation_id, rx) = match g.core.call(caller, name, args, goose_call_id) {
                 Ok(v) => v,
                 Err(AdmitRefusal::UnknownTool) => return rpc_err(&id, -32602, "Unknown tool"),
                 Err(AdmitRefusal::InvalidArguments) => {
@@ -335,6 +341,7 @@ impl Gateway {
         core: Arc<Core>,
         caller_id: &str,
         call_timeout: Duration,
+        pairing: Option<Arc<super::adapter::Pairing>>,
     ) -> std::io::Result<Self> {
         let (mcp_listener, mcp_authority) = bind().await?;
         let (control_listener, control_authority) = bind().await?;
@@ -345,6 +352,7 @@ impl Gateway {
             caller_id: caller_id.into(),
             revoked: Arc::new(AtomicBool::new(false)),
             call_timeout,
+            pairing,
         };
         let control = Gate {
             core,
@@ -355,6 +363,7 @@ impl Gateway {
             // still reads records after the generation ends.
             revoked: Arc::new(AtomicBool::new(false)),
             call_timeout,
+            pairing: None,
         };
         let mcp_router = Router::new()
             .route("/mcp", post(mcp))

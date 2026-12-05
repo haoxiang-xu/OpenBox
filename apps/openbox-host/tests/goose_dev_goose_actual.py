@@ -1,0 +1,535 @@
+"""#522 S2 evidence, checkpoint A: the actual Goose v1.61.1 binary behind the actual Host
+dev API (`--dev-goose`), actual Python/Rust workers, and a loopback fixture provider.
+
+Label: actual-goose. Offline: Goose runs network-sandboxed (loopback only); the provider is
+`apps/openbox-offline-fixture/goose_provider.py`, a scripted OpenAI-compatible stub, not a model.
+No credential, vendor account or real model is used.
+
+Usage (repository root, macOS arm64, debug Host build for the fault-injection cases):
+  python3 -I apps/openbox-host/tests/goose_dev_goose_actual.py \
+      <openbox-host> <goose binary> <unchain repo> <python3.12> <out dir>
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+
+REPO = Path(__file__).resolve().parents[3]
+UNCHAIN_COMMIT = "4276d71a811c1229915843bed60c5b3273dd74a4"
+OPEN = build_opener(ProxyHandler({}))
+CASES: list[dict] = []
+SNAPSHOTS: list[dict] = []
+CAPABILITIES: list[dict] = []
+_spec = importlib.util.spec_from_file_location("goose_provider", REPO / "apps/openbox-offline-fixture/goose_provider.py")
+gp = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(gp)
+
+
+def case(name: str, ok: bool, **observed) -> None:
+    CASES.append({"case": name, "pass": bool(ok), **observed})
+    print(("PASS " if ok else "FAIL ") + name, flush=True)
+
+
+def sha256_file(p: Path) -> str:
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def wait_gone(pids: list[int], seconds: float) -> dict:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and any(alive(p) for p in pids):
+        time.sleep(0.05)
+    return {str(p): not alive(p) for p in pids}
+
+
+def children_of(pid: int) -> list[str]:
+    out = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    return [l.strip() for l in out.splitlines() if len(l.split()) > 2 and l.split()[1] == str(pid)]
+
+
+class Provider:
+    def __init__(self, script: list[dict], delay: float = 0.0):
+        self.srv = gp.create(script, delay=delay)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.host = f"http://127.0.0.1:{self.srv.server_port}"
+
+    @property
+    def requests(self) -> list[dict]:
+        return list(self.srv.requests)
+
+    def scripted(self) -> list[dict]:
+        return [r for r in self.requests if r["scripted"]]
+
+
+class DevHost:
+    def __init__(self, ctx: "Ctx", name: str, provider: Provider | None, envs=("py", "rs"), needs_approval=("write", "file_sha256", "read"), profile: str | None = None, extra_env: dict | None = None, provider_name: str = "openai", goose_binary: Path | None = None, approval_ttl_ms: int = 60000):
+        self.ctx = ctx
+        self.name = name
+        self.profile_root = ctx.out / "profiles" / (profile or name)
+        cfg = {
+            "profile_id": "dev-profile-s2",
+            "profile_root": str(self.profile_root),
+            "goose_binary": str(goose_binary or ctx.goose),
+            "workspace_root": str(ctx.ws),
+            "environments": [{"record": str(ctx.records / f"{k}.json"), "dir": str(ctx.envdirs[k])} for k in envs],
+            "policy_revision": "policy-s2",
+            "needs_approval": list(needs_approval),
+            "deny": [],
+            "approval_ttl_ms": approval_ttl_ms,
+            "cancel_grace_ms": 1500,
+            "provider": {"name": provider_name, "model": "gpt-4o", "host": provider.host if provider else "http://127.0.0.1:9", "base_path": "v1/chat/completions", "api_key": "fixture-not-a-secret"},
+            "max_tokens": 512,
+            "context_limit": 8192,
+            "offline": True,
+        }
+        path = ctx.out / f"{name}.devconfig.json"
+        path.write_text(json.dumps(cfg, indent=2))
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(ctx.out / "host-home")}
+        env.update(extra_env or {})
+        self.proc = subprocess.Popen([str(ctx.host), "--dev-goose", str(path)], stdout=subprocess.PIPE, stderr=open(ctx.out / f"{name}.host.stderr.log", "w"), text=True, env=env, start_new_session=True)
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"dev host {name} did not start")
+        self.boot = json.loads(line)
+        (ctx.out / f"{name}.boot.json").write_text(json.dumps(self.boot, indent=2))
+        self.endpoint, self.token = self.boot["endpoint"], self.boot["token"]
+        self.session = f"sess-{name}"
+        self.n = 0
+
+    def post(self, path: str, body: dict, timeout: float = 60) -> tuple[int, dict]:
+        req = Request(self.endpoint + path, data=json.dumps(body).encode(), headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"}, method="POST")
+        try:
+            with OPEN.open(req, timeout=timeout) as r:
+                v = json.load(r)
+                if isinstance(v, dict) and v.get("schema") == "openbox.goose_dev.run.v1":
+                    SNAPSHOTS.append(v)
+                return r.status, v
+        except HTTPError as e:
+            raw = e.read()
+            return e.code, (json.loads(raw) if raw else {})
+
+    def records(self) -> list[dict]:
+        c = self.boot["control"]
+        req = Request(c["endpoint"] + "/v1/dev/tools/records", data=b"{}", headers={"Authorization": "Bearer " + c["token"], "Content-Type": "application/json"}, method="POST")
+        with OPEN.open(req, timeout=30) as r:
+            return json.load(r)["invocations"]
+
+    def start(self, text: str, run_id: str | None = None) -> dict:
+        self.n += 1
+        run_id = run_id or f"run-{self.name}-{self.n}"
+        code, snap = self.post("/v1/dev/goose/start", {"schema": "openbox.goose_dev.start.v1", "profile_id": "dev-profile-s2", "session_id": self.session, "run_id": run_id, "request_id": f"req-{run_id}", "workspace_root": str(self.ctx.ws), "chat": {"text": text}})
+        assert code == 200, (code, snap)
+        return snap
+
+    def poll(self, run_id: str) -> dict:
+        return self.post("/v1/dev/goose/poll", {"profile_id": "dev-profile-s2", "session_id": self.session, "run_id": run_id})[1]
+
+    def respond(self, snap: dict, decision: str, **override) -> tuple[int, dict]:
+        p = snap["pending"]
+        body = {"schema": "openbox.goose_dev.respond.v1", "profile_id": "dev-profile-s2", "session_id": snap["session_id"], "run_id": snap["run_id"], "attempt_id": snap["attempt_id"], "interaction_id": p["interaction_id"], "arguments_sha256": p["arguments_sha256"], "decision": decision}
+        body.update(override)
+        return self.post("/v1/dev/goose/respond", body)
+
+    def cancel(self, run_id: str) -> dict:
+        return self.post("/v1/dev/goose/cancel", {"profile_id": "dev-profile-s2", "session_id": self.session, "run_id": run_id})[1]
+
+    def run(self, text: str, decide=lambda p: "approve", seconds: float = 90) -> dict:
+        """Start a run and answer each approval with decide(pending) until it ends."""
+        snap = self.start(text)
+        run_id = snap["run_id"]
+        answered = set()
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            snap = self.poll(run_id)
+            if snap["status"] in ("completed", "failed", "cancelled", "refused", "outcome_unknown"):
+                return snap
+            p = snap.get("pending")
+            if p and p["interaction_id"] not in answered:
+                answered.add(p["interaction_id"])
+                self.respond(snap, decide(p))
+            time.sleep(0.1)
+        raise RuntimeError(f"run {run_id} did not finish: {snap}")
+
+    def wait(self, run_id: str, pred, seconds: float = 30) -> dict:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            snap = self.poll(run_id)
+            if pred(snap):
+                return snap
+            time.sleep(0.05)
+        raise RuntimeError(f"condition not reached for {run_id}: {snap}")
+
+    def stop(self) -> dict:
+        self.proc.send_signal(signal.SIGTERM)
+        out = self.proc.stdout.read()
+        self.proc.wait(timeout=60)
+        lines = [l for l in out.splitlines() if l.strip()]
+        rep = json.loads(lines[-1]) if lines else {}
+        (self.ctx.out / f"{self.name}.stop.json").write_text(json.dumps(rep, indent=2))
+        return rep
+
+    def kill(self) -> None:
+        os.kill(self.boot["host_pid"], signal.SIGKILL)
+        self.proc.wait(timeout=10)
+
+
+class Ctx:
+    pass
+
+
+def tool_messages(req: dict) -> list[str]:
+    out = []
+    for m in req["body"].get("messages") or []:
+        if m.get("role") == "tool":
+            c = m.get("content")
+            out.append(c if isinstance(c, str) else json.dumps(c))
+    return out
+
+
+def main() -> None:
+    ctx = Ctx()
+    ctx.host, ctx.goose, unchain_repo, python, ctx.out = (Path(a).resolve() for a in sys.argv[1:6])
+    ctx.out.mkdir(parents=True, exist_ok=False)
+    envs = ctx.out / "envs"
+    envs.mkdir()
+    subprocess.run([sys.executable, "-I", str(REPO / "workers/python/build_env.py"), "--unchain-repo", str(unchain_repo), "--unchain-commit", UNCHAIN_COMMIT, "--python", str(python), "--out", str(envs / "py")], check=True)
+    subprocess.run([str(REPO / "workers/rust/build_env.sh"), str(envs / "rs")], check=True)
+    ctx.records = ctx.out / "records"
+    ctx.records.mkdir()
+    pins = {"py": ["python", "env.python.core", envs / "py", []], "py-test": ["python", "env.python.test", envs / "py", ["--test-tools", "--environment-id", "env.python.test"]], "rs": ["rust", "env.rust.core", envs / "rs", []]}
+    for key, (lang, env_id, d, extra) in pins.items():
+        subprocess.run([str(ctx.host), "--goose-dev-pin-env", lang, env_id, str(d), str(ctx.records / f"{key}.json"), *extra], check=True)
+    ctx.envdirs = {k: v[2] for k, v in pins.items()}
+    # The py-test record was pinned with extra worker args; the dev API starts
+    # workers without extra args, so it is used only in the tools probe below.
+    ctx.ws = (ctx.out / "workspace").resolve()
+    (ctx.ws / "notes").mkdir(parents=True)
+    readme = ctx.ws / "README.md"
+    readme.write_text("OpenBox Goose dev experiment workspace.\n")
+    expected = hashlib.sha256(readme.read_bytes()).hexdigest()
+    target = ctx.ws / "notes" / "hash.txt"
+    goose_sha = sha256_file(ctx.goose)
+
+    # ---------------- A: the §13 scenario (chat path), approve both ----------------
+    prov = Provider([
+        {"tool": "file_sha256", "arguments": {"path": str(readme)}},
+        {"tool": "write", "arguments": {"path": str(target), "content": "{last_result.sha256}\n"}},
+        {"text": "Wrote the SHA-256 of README.md to notes/hash.txt."},
+        {"text": "plain answer"},
+    ])
+    h = DevHost(ctx, "main", prov)
+    code, caps = h.post("/v1/dev/goose/capabilities", {})
+    CAPABILITIES.append(caps)
+    case("capabilities: live instance answer names the pinned Goose and its verified digest, worker revisions, chat only, no real provider", code == 200 and caps["goose"]["verified"] is True and caps["goose"]["binary_sha256"] == goose_sha and caps["matrix"] == {"chat": True, "builder_single_agent": False} and caps["real_provider"] is False, capabilities=caps)
+    snap = h.run("Write the SHA-256 of README.md into notes/hash.txt.")
+    obs_stop = None
+    recs = snap["invocations"]
+    wire = prov.scripted()
+    tool_results = tool_messages(wire[2]) if len(wire) >= 3 else []
+    case(
+        "§13 scenario through the actual Goose: Rust file_sha256 approved, Python write approved, file read back independently, run completed",
+        snap["status"] == "completed" and target.exists() and target.read_text() == expected + "\n" and [r["tool"] for r in recs] == ["file_sha256", "write"] and all(r["outcome"]["status"] == "completed" for r in recs),
+        snapshot=snap,
+        independent_sha256=expected,
+    )
+    case(
+        "Goose actually received both tool results (provider wire, final request's history): the hash, then the write result",
+        len(tool_results) == 2 and expected in tool_results[0] and "bytes_written" in tool_results[1],
+        tool_results=tool_results,
+    )
+    case(
+        "pairing: each gateway invocation carries the Goose toolCallId it answered",
+        [r["goose_call_id"] for r in recs] == ["call_fixture_0_0", "call_fixture_1_0"],
+        goose_call_ids=[r["goose_call_id"] for r in recs],
+    )
+    case(
+        "budget wire capture: every model request Goose sent carries max_tokens = saved output_tokens (512)",
+        len(prov.requests) >= 3 and all(r["body"].get("max_tokens") == 512 for r in prov.requests),
+        max_tokens=[r["body"].get("max_tokens") for r in prov.requests],
+        max_completion_tokens=[r["body"].get("max_completion_tokens") for r in prov.requests],
+    )
+    offered = sorted({t["function"]["name"] for r in wire for t in r["body"].get("tools") or []})
+    non_gateway = [t for t in offered if not t.startswith("openbox__")]
+    case(
+        "wire tool set: only gateway tools plus the inert platform tool load_skill (not configurable at 66a0e6c; no skills exist)",
+        non_gateway == ["load_skill"] and {"openbox__file_sha256", "openbox__read", "openbox__write"} <= set(offered),
+        offered_tools=offered,
+        non_gateway=non_gateway,
+    )
+
+    # ---------------- B: command prefixes ----------------
+    before = len(prov.requests)
+    bang = h.run("!echo x")
+    clear = h.run("/clear")
+    grind = h.run("/grind on")
+    after_refusals = len(prov.requests)
+    ok_slash = h.run("/usr/bin/python is missing")
+    case(
+        "'!echo x', '/clear', '/grind on' refused goose_command_prefix before Goose; '/usr/bin/python is missing' passes to the model",
+        [s["status"] for s in (bang, clear, grind)] == ["refused"] * 3 and all(s["refusal"]["code"] == "goose_command_prefix" for s in (bang, clear, grind)) and after_refusals == before and ok_slash["status"] == "completed" and len(prov.requests) > after_refusals,
+        refusals=[s["refusal"] for s in (bang, clear, grind)],
+        passthrough_status=ok_slash["status"],
+    )
+
+    # ---------------- C: foreign / mismatched approvals through the dev API ----------------
+    prov.srv.script.extend([{"tool": "write", "arguments": {"path": str(ctx.ws / "notes" / "foreign.txt"), "content": "x"}}, {"text": "denied, as expected"}])
+    s0 = h.start("write foreign")
+    s1 = h.wait(s0["run_id"], lambda s: s.get("pending") is not None)
+    foreign = {
+        "wrong_attempt": h.respond(s1, "approve", attempt_id="attempt-other"),
+        "wrong_profile": h.respond(s1, "approve", profile_id="normal-profile"),
+        "wrong_arguments": h.respond(s1, "approve", arguments_sha256="0" * 64),
+        "unknown_interaction": h.respond(s1, "approve", interaction_id="0" * 32),
+    }
+    still = h.poll(s0["run_id"])
+    h.respond(s1, "deny")
+    end = h.wait(s0["run_id"], lambda s: s["status"] in ("completed", "failed", "cancelled"))
+    deny_rec = end["invocations"][-1]
+    case(
+        "dev API: wrong attempt, wrong profile, wrong arguments digest and unknown interaction are refused and change nothing; the user's deny reaches Goose as an error and nothing is written",
+        [v[0] for v in foreign.values()] == [409, 409, 409, 409] and still["pending"] is not None and deny_rec["outcome"]["status"] == "denied" and deny_rec["dispatch"] is None and not (ctx.ws / "notes" / "foreign.txt").exists() and any("denied" in m for m in tool_messages(prov.scripted()[-1])),
+        refusals={k: v[1] for k, v in foreign.items()},
+        final=end["status"],
+    )
+
+    # ---------------- D: load_skill and an ambiguous duplicate call ----------------
+    prov.srv.script.extend([
+        {"tool": "load_skill", "arguments": {"name": "anything"}},
+        {"calls": [{"tool": "file_sha256", "arguments": {"path": str(readme)}}, {"tool": "file_sha256", "arguments": {"path": str(readme)}}]},
+        {"text": "done"},
+    ])
+    n_before = len(h.records())
+    d = h.run("probe platform tool and duplicates")
+    newrecs = h.records()[n_before:]
+    st = h.stop()
+    obs = st.get("goose_observed") or {}
+    perms = obs.get("permissions", [])
+    case(
+        "permission request for a non-gateway tool (load_skill) is answered reject_once; it never reaches the gateway; *_always is never chosen",
+        any(p["tool"] == "load_skill" and p["answer"] == "reject_once" for p in perms) and all(r["tool"] != "load_skill" for r in newrecs) and all(p["answer"] == "reject_once" for p in perms if not p["tool"].startswith("openbox__")) and all(p["answer"] in ("allow_once", "reject_once") for p in perms),
+        permissions=perms,
+    )
+    dup = [r for r in newrecs if r["tool"] == "file_sha256"]
+    case(
+        "ambiguous duplicate calls (same tool, same arguments, one response) each run under their own OpenBox invocation with goose_call_id unknown",
+        len(dup) == 2 and all(r["goose_call_id"] == "unknown" for r in dup) and len({r["invocation_id"] for r in dup}) == 2 and d["status"] == "completed",
+        records=dup,
+    )
+    pre = obs.get("first_preflight") or []
+    case(
+        "preflight readback on the actual Goose: every named check passed before the first prompt",
+        len(pre) >= 13 and all(c["pass"] for c in pre),
+        checks=pre,
+    )
+    gh = ctx.out / "profiles/main/goose/g1/home"
+    catalog = list((gh / "data/model_catalog").glob("*.json")) if (gh / "data/model_catalog").exists() else []
+    case(
+        "offline: Goose's remote model catalog fetch (models.dev) was blocked by the network sandbox",
+        catalog == [],
+        catalog_files=[str(p) for p in catalog],
+    )
+    case(
+        "orderly stop: Goose and workers exited (observed), Goose group gone",
+        all(e["exit"] == "exited" for e in st["exits"]) and all(wait_gone([e["pid"] for e in st["exits"]], 5).values()),
+        exits=st["exits"],
+    )
+
+    # ---------------- E: cancel during approval ----------------
+    prov2 = Provider([{"tool": "write", "arguments": {"path": str(ctx.ws / "notes" / "cancel.txt"), "content": "x"}}, {"text": "after cancel"}])
+    h2 = DevHost(ctx, "cancel", prov2)
+    c0 = h2.start("write then cancel")
+    h2.wait(c0["run_id"], lambda s: s.get("pending") is not None)
+    h2.cancel(c0["run_id"])
+    c1 = h2.wait(c0["run_id"], lambda s: s["status"] in ("cancelled", "completed", "failed"), 30)
+    case(
+        "Stop during approval: session/cancel sent, invocation cancelled, nothing dispatched or written, run cancelled",
+        c1["status"] == "cancelled" and c1["invocations"][0]["outcome"]["status"] == "cancelled" and c1["invocations"][0]["dispatch"] is None and not (ctx.ws / "notes" / "cancel.txt").exists(),
+        snapshot=c1,
+    )
+    h2.stop()
+
+    # ---------------- F: inherited environment does not leak into Goose ----------------
+    prov3 = Provider([{"text": "hello"}])
+    poison = {"GOOSE_MODE": "auto", "GOOSE_PROVIDER": "claude_code", "GOOSE_ADDITIONAL_CONFIG_FILES": str(ctx.out / "poison.yaml"), "OPENAI_HOST": "http://192.0.2.1:9"}
+    (ctx.out / "poison.yaml").write_text("GOOSE_MODE: auto\n")
+    h3 = DevHost(ctx, "inherit", prov3, extra_env=poison)
+    r3 = h3.run("hi")
+    st3 = h3.stop()
+    pre3 = (st3.get("goose_observed") or {}).get("first_preflight") or []
+    case(
+        "Host started with GOOSE_MODE=auto, GOOSE_PROVIDER=claude_code, GOOSE_ADDITIONAL_CONFIG_FILES and a foreign OPENAI_HOST: none reaches Goose (mode approve, fixture provider answered)",
+        r3["status"] == "completed" and len(prov3.requests) >= 1 and any(c["check"] == "mode_is_approve" and c["pass"] for c in pre3),
+        status=r3["status"],
+        provider_requests=len(prov3.requests),
+    )
+
+    # ---------------- G: refusals before Goose starts ----------------
+    bad_goose = ctx.out / "goose-tampered"
+    shutil.copyfile(ctx.goose, bad_goose)
+    with open(bad_goose, "ab") as f:
+        f.write(b"\0")
+    os.chmod(bad_goose, 0o755)
+    results = {}
+    for name, kw in {"digest": {"goose_binary": bad_goose}, "provider_claude_code": {"provider_name": "claude_code"}, "provider_azure": {"provider_name": "azure"}}.items():
+        hx = DevHost(ctx, f"refuse-{name}", Provider([{"text": "never"}]), **kw)
+        rx = hx.run("hi")
+        results[name] = rx["refusal"]
+        hx.stop()
+    case(
+        "refused before any Goose process: tampered Goose binary (goose_digest_mismatch), non-allowlisted providers claude_code and azure (provider_not_allowlisted)",
+        results["digest"]["code"] == "goose_digest_mismatch" and results["provider_claude_code"]["code"] == "provider_not_allowlisted" and results["provider_azure"]["code"] == "provider_not_allowlisted",
+        refusals=results,
+    )
+
+    # ---------------- H: injected faults must be caught by the named check (debug build) ----------------
+    expect = {
+        "developer_enabled": "config_matches_generated",
+        "extra_extension": "developer_absent",
+        "skill_in_start": "no_skills",
+        "plugin_in_home": "no_plugins",
+        "custom_provider": "no_custom_providers",
+        "slash_commands_config": "no_slash_commands",
+        "always_allow_permission": "permission_store_empty",
+    }
+    got = {}
+    for fault in expect:
+        pv = Provider([{"text": "never"}])
+        hx = DevHost(ctx, f"fault-{fault}", pv, extra_env={"OPENBOX_GOOSE_DEV_TEST_FAULT": fault})
+        rx = hx.run("hi")
+        got[fault] = {"status": rx["status"], "refusal": rx["refusal"], "model_requests": len(pv.requests)}
+        hx.stop()
+    case(
+        "each injected Goose misconfiguration is refused before any model request, and its named preflight check is among the failing checks of the real Goose readback",
+        all(got[f]["status"] == "refused" and expect[f] in json.loads(got[f]["refusal"]["detail"])["failed_checks"] and got[f]["model_requests"] == 0 for f in expect),
+        expected=expect,
+        observed=got,
+    )
+
+    # ---------------- I: Host SIGKILL ----------------
+    crash = {}
+    # I1: Goose idle after a completed turn
+    pa = Provider([{"text": "idle now"}])
+    ha = DevHost(ctx, "crash-idle", pa, profile="crash")
+    ha.run("hi")
+    gpid = ha.poll(f"run-crash-idle-1")["goose"]["pid"]
+    wpids = [w["pid"] for w in ha.boot["workers"]]
+    ha.kill()
+    crash["goose_idle"] = wait_gone([gpid] + wpids, 15)
+    # I2: Goose waiting on a provider response
+    pb = Provider([{"text": "slow"}], delay=60)
+    hb = DevHost(ctx, "crash-provider", pb, profile="crash2")
+    sb = hb.start("hi")
+    deadline = time.monotonic() + 30
+    while not pb.requests and time.monotonic() < deadline:
+        time.sleep(0.05)
+    gpid_b = hb.poll(sb["run_id"])["goose"]["pid"]
+    wb = [w["pid"] for w in hb.boot["workers"]]
+    hb.kill()
+    crash["goose_waiting_on_provider"] = wait_gone([gpid_b] + wb, 15)
+    # I3: gateway call in flight (approval pending)
+    pc = Provider([{"tool": "write", "arguments": {"path": str(ctx.ws / "notes" / "crash.txt"), "content": "x"}}, {"text": "x"}])
+    hc = DevHost(ctx, "crash-gateway", pc, profile="crash3")
+    sc = hc.start("write")
+    sc = hc.wait(sc["run_id"], lambda s: s.get("pending") is not None)
+    gpid_c = sc["goose"]["pid"]
+    wc = [w["pid"] for w in hc.boot["workers"]]
+    hc.kill()
+    crash["gateway_call_in_flight"] = wait_gone([gpid_c] + wc, 15)
+    hc2 = DevHost(ctx, "crash-gateway-restart", Provider([{"text": "x"}]), profile="crash3")
+    prev = hc2.boot["previous_children"]
+    rec_unknown = hc2.boot["recovered_unknown"]
+    hc2.stop()
+    leftover = {k: [p for p, gone in v.items() if not gone] for k, v in crash.items()}
+    for v in leftover.values():
+        for p in v:
+            try:
+                os.killpg(int(p), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    case(
+        "Host SIGKILL with Goose idle, waiting on the provider, and with a gateway call in flight: Goose (stdin EOF) and the workers exit on their own",
+        all(all(v.values()) for v in crash.values()),
+        gone_within_15s=crash,
+    )
+    case(
+        "next start after the in-flight crash: previous Goose and workers confirmed gone (not assumed), the pending call recorded unknown and not re-dispatched, file never written",
+        len(prev) == 3 and all(c["termination"] in ("confirmed_gone", "confirmed_gone_pid_reused") for c in prev) and len(rec_unknown) == 1 and not (ctx.ws / "notes" / "crash.txt").exists(),
+        previous_children=prev,
+        recovered_unknown=rec_unknown,
+    )
+
+    # ---------------- J: no Goose child processes ----------------
+    pz = Provider([{"tool": "file_sha256", "arguments": {"path": str(readme)}}, {"text": "ok"}])
+    hz = DevHost(ctx, "children", pz)
+    sz = hz.start("hash")
+    sz = hz.wait(sz["run_id"], lambda s: s.get("pending") is not None)
+    kids = children_of(sz["goose"]["pid"])
+    hz.respond(sz, "approve")
+    hz.wait(sz["run_id"], lambda s: s["status"] == "completed")
+    kids += children_of(hz.poll(sz["run_id"])["goose"]["pid"])
+    hz.stop()
+    case(
+        "process scan: the Goose process has no child processes during and after a tool call (detection only; blind to short-lived and setsid children)",
+        kids == [],
+        children=kids,
+    )
+
+    # ---------------- schemas ----------------
+    samples = ctx.out / "samples.json"
+    samples.write_text(json.dumps({"run": SNAPSHOTS, "capabilities": CAPABILITIES}))
+    validator = (
+        "import json,sys,jsonschema,pathlib;d=json.load(open(sys.argv[1]));sd=pathlib.Path(sys.argv[2]);errs=[]\n"
+        "store={json.load(open(p))['title']:json.load(open(p)) for p in sd.glob('*.json')}\n"
+        "reg={'invocation.v1.schema.json':json.load(open(sd/'invocation.v1.schema.json'))}\n"
+        "from referencing import Registry,Resource\n"
+        "r=Registry().with_resources([(k,Resource.from_contents(v)) for k,v in reg.items()])\n"
+        "for kind,name in (('run','dev-run.v1'),('capabilities','dev-capabilities.v1')):\n"
+        " v=jsonschema.Draft202012Validator(json.load(open(sd/f'{name}.schema.json')),registry=r)\n"
+        " errs+=[f'{kind}: {e.message}' for x in d[kind] for e in v.iter_errors(x)]\n"
+        "print(json.dumps(errs))"
+    )
+    res = subprocess.run([str(envs / "py/venv/bin/python"), "-I", "-c", validator, str(samples), str(REPO / "docs/schemas/goose-dev")], capture_output=True, text=True)
+    errors = json.loads(res.stdout) if res.returncode == 0 else [res.stderr[-2000:]]
+    case("every dev-run snapshot and capabilities answer the actual Host produced validates against the frozen S0 schemas", not errors, validated={"run_snapshots": len(SNAPSHOTS), "capabilities": len(CAPABILITIES)}, errors=errors[:20])
+
+    summary = {
+        "label": "actual-goose",
+        "goose_binary": str(ctx.goose),
+        "goose_binary_sha256": goose_sha,
+        "host_binary": str(ctx.host),
+        "host_binary_sha256": sha256_file(ctx.host),
+        "repo_head": subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
+        "repo_dirty": bool(subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"], capture_output=True, text=True).stdout.strip()),
+        "unchain_commit": UNCHAIN_COMMIT,
+        "passed": sum(c["pass"] for c in CASES),
+        "total": len(CASES),
+        "cases": CASES,
+    }
+    (ctx.out / "evidence.json").write_text(json.dumps(summary, indent=2))
+    print(f"{summary['passed']}/{summary['total']} passed")
+    sys.exit(0 if summary["passed"] == summary["total"] else 1)
+
+
+if __name__ == "__main__":
+    main()

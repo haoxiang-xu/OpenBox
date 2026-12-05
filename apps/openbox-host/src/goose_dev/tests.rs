@@ -413,7 +413,7 @@ async fn http(endpoint: &str, path: &str, token: &str, body: &Value) -> (u16, St
 #[tokio::test]
 async fn gateway_token_cannot_reach_control_routes() {
     let f = fixture(&["echo"], 5000).await;
-    let g = Gateway::start(f.core.clone(), "s1", Duration::from_secs(5))
+    let g = Gateway::start(f.core.clone(), "s1", Duration::from_secs(5), None)
         .await
         .unwrap();
     let decl = g.declaration();
@@ -453,7 +453,7 @@ async fn gateway_token_cannot_reach_control_routes() {
 #[tokio::test]
 async fn mcp_disconnect_during_approval_cancels_it() {
     let f = fixture(&["echo"], 5000).await;
-    let g = Gateway::start(f.core.clone(), "s1", Duration::from_secs(30))
+    let g = Gateway::start(f.core.clone(), "s1", Duration::from_secs(30), None)
         .await
         .unwrap();
     let goose_token = g.token().to_owned();
@@ -486,4 +486,37 @@ async fn mcp_disconnect_during_approval_cancels_it() {
     assert_eq!(rec.outcome.as_ref().unwrap().status, "cancelled");
     assert!(rec.dispatch.is_none());
     assert!(f.core.respond(&answer(&r, Decision::Approve)).is_err());
+}
+
+/// S1 re-review note: the caller can leave after the approval was given but
+/// before the intent is written. Nothing may be dispatched in that window.
+#[tokio::test]
+async fn caller_gone_after_approval_before_dispatch_dispatches_nothing() {
+    let f = fixture(&["echo"], 5000).await;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *f.core.hold_before_dispatch.lock().unwrap() = Some((reached.clone(), release.clone()));
+    let (id, rx) = f.core.call(caller(), "echo", json!({}), None).unwrap();
+    let r = pending(&f.core, &id).await;
+    f.core.respond(&answer(&r, Decision::Approve)).unwrap();
+    reached.notified().await;
+    drop(rx);
+    release.notify_one();
+    let rec = settled(&f.core, &id).await;
+    assert_eq!(rec.approval.as_ref().unwrap().decision, "approved");
+    assert_eq!(rec.outcome.as_ref().unwrap().status, "cancelled");
+    assert!(rec.dispatch.is_none(), "dispatched after the caller left");
+    assert!(!rec.late);
+}
+
+#[test]
+fn pairing_takes_only_unambiguous_matches() {
+    let p = super::adapter::Pairing::default();
+    p.offer("write", "a", "c1");
+    p.offer("read", "b", "c2");
+    p.offer("read", "b", "c3");
+    assert_eq!(p.take("write", "a"), Some("c1".into()));
+    assert_eq!(p.take("write", "a"), None, "taken once");
+    assert_eq!(p.take("read", "b"), None, "ambiguous stays unknown");
+    assert_eq!(p.take("read", "x"), None);
 }

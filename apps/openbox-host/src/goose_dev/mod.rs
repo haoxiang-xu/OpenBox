@@ -5,8 +5,10 @@
 //! Design: docs/goose-architecture.md sections 5-7, docs/goose-522-implementation-plan.md.
 //! Contracts: BC-049 (environments, worker protocol), BC-050 (invocation core).
 
+pub mod adapter;
 pub mod canon;
 pub mod core;
+pub mod devapi;
 pub mod env;
 pub mod gateway;
 pub mod probe;
