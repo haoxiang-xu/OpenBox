@@ -1,0 +1,642 @@
+{
+  "binding": {
+    "binding_id": "binding-chat-a",
+    "revision": "rev-1"
+  },
+  "chat_id": "chat-a",
+  "events": [
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-9342868a6d1169f66e4777dfcc9eb26b5f684f0014d19ed96b23bc3a7b7cb6d2",
+        "event_type": "run_started",
+        "operation": {
+          "operation_id": "operation-9342868a6d1169f66e4777dfcc9eb26b5f684f0014d19ed96b23bc3a7b7cb6d2",
+          "payload_sha256": "de1f13b014a4041b9fe47bc73159a5555293daaac44493ac6f155c76785f849c",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "run_id": "attempt-1"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 1
+      },
+      "event_sha256": "85a6c9da22a6e5d3febc833ab824e22f8d2ac8cf86fd2372d5274dd1a574a858"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-89382ced627f45e9a8073f6f21126ef1946f7b87faa5fd86224f9153c7d4f8c2",
+        "event_type": "message.user",
+        "operation": {
+          "operation_id": "operation-89382ced627f45e9a8073f6f21126ef1946f7b87faa5fd86224f9153c7d4f8c2",
+          "payload_sha256": "9886b68566ee54aef4dd4ff4c91529a4f6f466f1f80503ad28b36585ecf2059b",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "content_bytes": 66,
+          "content_ref": {
+            "fragment": "",
+            "id": "31c8eed5168ec72dfca4a1bf87ccd10c0581a845e75a2821c1a363a7ed23346d",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          },
+          "content_sha256": "31c8eed5168ec72dfca4a1bf87ccd10c0581a845e75a2821c1a363a7ed23346d",
+          "message": {
+            "content": "What version does config.toml declare?",
+            "role": "user"
+          },
+          "preview": "{\"content\":\"What version does config.toml declare?\",\"role\":\"user\"}",
+          "preview_truncated": false,
+          "run_id": "attempt-1"
+        },
+        "resource_refs": [
+          {
+            "fragment": "",
+            "id": "31c8eed5168ec72dfca4a1bf87ccd10c0581a845e75a2821c1a363a7ed23346d",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          }
+        ],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 2
+      },
+      "event_sha256": "a3af23f5d9f2260f2fb043dd65c5a107e1818cfd4955489b950b9cc733c5190b"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-b50751628230f57cde8ef579467c6753a2a524408205df6d2c8abf99969794fc",
+        "event_type": "tool_call",
+        "operation": {
+          "operation_id": "operation-b50751628230f57cde8ef579467c6753a2a524408205df6d2c8abf99969794fc",
+          "payload_sha256": "2bb58df80fa3379ada4f826179324be74481b58ff2773c150029f9f06e083d48",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "arguments": {
+            "path": "config.toml"
+          },
+          "call_id": "call-1",
+          "iteration": 0,
+          "run_id": "attempt-1",
+          "tool_name": "read_file"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 3
+      },
+      "event_sha256": "247d38d25a789018888b454dd92c27fce3964f134a2c0b95747306c6ea7e20e5"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-d4aa1960300f50ed25f11125abcff058d583fecbc9a65a3b5cdfde1c9a47484b",
+        "event_type": "tool.started",
+        "operation": {
+          "operation_id": "operation-d4aa1960300f50ed25f11125abcff058d583fecbc9a65a3b5cdfde1c9a47484b",
+          "payload_sha256": "5d7e5229b7eb39bf1d636b6a3a2551e56fa454f9c3882eefe044a764e5a38f98",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "call_id": "call-1",
+          "execution_subject": {
+            "approval_receipt_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "approval_request_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "approval_state": "approved",
+            "effective_arguments_sha256": "7158e73ddaf12a60949e73eb2443c36c7ac867bf5e3083a923692c67aae25c2a",
+            "execution_fence": {
+              "execution_id": "execution-chat-a",
+              "fencing_sequence": 1,
+              "owner_id": "owner-1"
+            },
+            "intent_cursor": {
+              "event_id": "event-b50751628230f57cde8ef579467c6753a2a524408205df6d2c8abf99969794fc",
+              "schema": "unchain.event_cursor.v1",
+              "store_seq": 3
+            },
+            "original_arguments_sha256": "7158e73ddaf12a60949e73eb2443c36c7ac867bf5e3083a923692c67aae25c2a",
+            "route_kind": "normal",
+            "route_manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "schema": "unchain.durable_tool_execution_subject.v1",
+            "terminal_handler_manifest_sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+          },
+          "execution_subject_sha256": "37f6682bb655693b6d928d9e822c303716987bc882e0153487fbb953ccba1b60",
+          "iteration": 0,
+          "run_id": "attempt-1",
+          "tool_name": "read_file"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 4
+      },
+      "event_sha256": "201f8123102b766113abc314d5bd8d501a144f632a07054a84fdcb5c873a4b3c"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-8939717b09cd4da25aff4a0536a07c51ad2781fa907a97d1040bc8c53e6c870b",
+        "event_type": "tool_result",
+        "operation": {
+          "operation_id": "operation-8939717b09cd4da25aff4a0536a07c51ad2781fa907a97d1040bc8c53e6c870b",
+          "payload_sha256": "f2841d84001f8649a84f5fbe8ab3ad8d1053aad6f46f1ea3143adc6444711be6",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "call_id": "call-1",
+          "execution_subject": {
+            "approval_receipt_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "approval_request_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "approval_state": "approved",
+            "effective_arguments_sha256": "7158e73ddaf12a60949e73eb2443c36c7ac867bf5e3083a923692c67aae25c2a",
+            "execution_fence": {
+              "execution_id": "execution-chat-a",
+              "fencing_sequence": 1,
+              "owner_id": "owner-1"
+            },
+            "intent_cursor": {
+              "event_id": "event-b50751628230f57cde8ef579467c6753a2a524408205df6d2c8abf99969794fc",
+              "schema": "unchain.event_cursor.v1",
+              "store_seq": 3
+            },
+            "original_arguments_sha256": "7158e73ddaf12a60949e73eb2443c36c7ac867bf5e3083a923692c67aae25c2a",
+            "route_kind": "normal",
+            "route_manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "schema": "unchain.durable_tool_execution_subject.v1",
+            "terminal_handler_manifest_sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+          },
+          "execution_subject_sha256": "37f6682bb655693b6d928d9e822c303716987bc882e0153487fbb953ccba1b60",
+          "full_output_ref": {
+            "fragment": "",
+            "id": "dea9695d420e7ba17512f1617347de71b5cf85cf7d0ae5279d7b09653ae16816",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          },
+          "iteration": 0,
+          "preview": "{\"content\":\"version = \\\"1.2.0\\\"\\napi_key = \\\"[REDACTED]\\\"\\n\"}",
+          "preview_truncated": false,
+          "result": {
+            "content": "version = \"1.2.0\"\napi_key = \"[REDACTED]\"\n"
+          },
+          "result_bytes": 61,
+          "result_sha256": "dea9695d420e7ba17512f1617347de71b5cf85cf7d0ae5279d7b09653ae16816",
+          "run_id": "attempt-1",
+          "tool_name": "read_file"
+        },
+        "resource_refs": [
+          {
+            "fragment": "",
+            "id": "dea9695d420e7ba17512f1617347de71b5cf85cf7d0ae5279d7b09653ae16816",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          }
+        ],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 5
+      },
+      "event_sha256": "a6d38ec0b62f1cbc1ba72de1cecfe5ed97a61826afb09ab2f64ca1f2da728b6b"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-694f8660e14d45b7e9e72aa08b48496ebe83a4f00431ba180a55ab7d00daadda",
+        "event_type": "final_message",
+        "operation": {
+          "operation_id": "operation-694f8660e14d45b7e9e72aa08b48496ebe83a4f00431ba180a55ab7d00daadda",
+          "payload_sha256": "9a34036b8d36b516bd6ba5d2096f7217415ff99165b633fd72d169b9e50435a6",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "content": "config.toml declares version 1.2.0.",
+          "run_id": "attempt-1"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 6
+      },
+      "event_sha256": "fc85270879c86b945e74b4d6e17bba61d19fb1af949f10dcfec999b4a51c8491"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-5063a3b7174cce2f2353df42504dc86da4e60b8b9a66551f7ce854971249175c",
+        "event_type": "run_completed",
+        "operation": {
+          "operation_id": "operation-5063a3b7174cce2f2353df42504dc86da4e60b8b9a66551f7ce854971249175c",
+          "payload_sha256": "b0db820058c7ff1ff47240d3af4256e82efd71cea2e046b80fd0abf9c9cff92b",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "run_id": "attempt-1",
+          "status": "completed"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 7
+      },
+      "event_sha256": "cedbc3b581e40915cc3a996e8a9241081e383216258370abc4d581511d927afd"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-2",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-08b9bbaeab8e6e1a8caf9303a0917d8a7179b8813eafd963e69f63474a1ff9c5",
+        "event_type": "run_started",
+        "operation": {
+          "operation_id": "operation-08b9bbaeab8e6e1a8caf9303a0917d8a7179b8813eafd963e69f63474a1ff9c5",
+          "payload_sha256": "67bee89d4dc13c6d1d8e1d1d269df5cb461275de6712667ba2522783f339fb35",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "run_id": "attempt-2"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 8
+      },
+      "event_sha256": "7ae566317165c0b9854f6e5d1509ca407a16d45742b5da194a9cbcaab50dc9a2"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-2",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-700b87e30a717cf61d0ac9ff4a69d3cea52adc6dc17368942736b5d6e76c604f",
+        "event_type": "message.user",
+        "operation": {
+          "operation_id": "operation-700b87e30a717cf61d0ac9ff4a69d3cea52adc6dc17368942736b5d6e76c604f",
+          "payload_sha256": "ef5d222625193ed9b28f8dabceec7b947a6309696d4daf4f1132631117d60416",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "content_bytes": 91,
+          "content_ref": {
+            "fragment": "",
+            "id": "0b8692dcbd3824d8d7ae65515b059998390feacf19966decefe2e7a344896e6f",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          },
+          "content_sha256": "0b8692dcbd3824d8d7ae65515b059998390feacf19966decefe2e7a344896e6f",
+          "message": {
+            "content": "Correction: I meant the version in Cargo.lock, not config.toml.",
+            "role": "user"
+          },
+          "preview": "{\"content\":\"Correction: I meant the version in Cargo.lock, not config.toml.\",\"role\":\"user\"}",
+          "preview_truncated": false,
+          "run_id": "attempt-2"
+        },
+        "resource_refs": [
+          {
+            "fragment": "",
+            "id": "0b8692dcbd3824d8d7ae65515b059998390feacf19966decefe2e7a344896e6f",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          }
+        ],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 9
+      },
+      "event_sha256": "1282311572df518bf008e649b86604dc086adba18ff90edd7a7ba62fe9e11102"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-2",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-f1dd46930574e14fa33c9d25f96aa02ccd34c05866b5675a0b462f57325e4d48",
+        "event_type": "tool_call",
+        "operation": {
+          "operation_id": "operation-f1dd46930574e14fa33c9d25f96aa02ccd34c05866b5675a0b462f57325e4d48",
+          "payload_sha256": "123378e916e695ad65d7b8a94a0bda30cdd4b3f30ba76f2147ada9da23db5b88",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "arguments": {
+            "path": "Cargo.lock"
+          },
+          "call_id": "call-2",
+          "iteration": 0,
+          "run_id": "attempt-2",
+          "tool_name": "read_file"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 10
+      },
+      "event_sha256": "305e1f1f1cf3d3b150c466ca4fa286ec64b6c3e64581461d8ad608c7d4578f0e"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-2",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-ae371fdd4d2db6880007f6693a70d17a2f2400f1fc69178e3cd8fd93063332bb",
+        "event_type": "tool.started",
+        "operation": {
+          "operation_id": "operation-ae371fdd4d2db6880007f6693a70d17a2f2400f1fc69178e3cd8fd93063332bb",
+          "payload_sha256": "1b28a09c21b9ceb78625f1cf7d7a726c33e47915800c78b70612f2dd299b38ea",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "call_id": "call-2",
+          "execution_subject": {
+            "approval_receipt_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "approval_request_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "approval_state": "approved",
+            "effective_arguments_sha256": "b843764afeaba57d1260e477896eeb6f849086811820bb6b6d9581003e21878c",
+            "execution_fence": {
+              "execution_id": "execution-chat-a",
+              "fencing_sequence": 1,
+              "owner_id": "owner-1"
+            },
+            "intent_cursor": {
+              "event_id": "event-f1dd46930574e14fa33c9d25f96aa02ccd34c05866b5675a0b462f57325e4d48",
+              "schema": "unchain.event_cursor.v1",
+              "store_seq": 10
+            },
+            "original_arguments_sha256": "b843764afeaba57d1260e477896eeb6f849086811820bb6b6d9581003e21878c",
+            "route_kind": "normal",
+            "route_manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "schema": "unchain.durable_tool_execution_subject.v1",
+            "terminal_handler_manifest_sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+          },
+          "execution_subject_sha256": "40736a974483689c7546751dc8bc39fff658f7165b8ad7838c6910bbdcd757e3",
+          "iteration": 0,
+          "run_id": "attempt-2",
+          "tool_name": "read_file"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 11
+      },
+      "event_sha256": "14192274701b76b79c58d36cf5574426cb16092fb9cc9b94d03fc13f3de6074e"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-2",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-d07a7677f2a8c664076f2c30865e0dd786b00461432415bb81b38c437a71cf56",
+        "event_type": "run_cancelled",
+        "operation": {
+          "operation_id": "operation-d07a7677f2a8c664076f2c30865e0dd786b00461432415bb81b38c437a71cf56",
+          "payload_sha256": "a47bfe9532f0c9fa5c3e1754728b6bba8b124f1f16b4725adaabc93e496ef876",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "reason": "user_stop",
+          "run_id": "attempt-2"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 12
+      },
+      "event_sha256": "b012e3e0765ebd71313b4c9cf179baaf532a9d6a938d288c7dfd86aba982860b"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-3",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-6771476a0b67afae9b3f1b1d010afb3e3f2d0f17d0110d2f86c2110dd46e5ed5",
+        "event_type": "run_started",
+        "operation": {
+          "operation_id": "operation-6771476a0b67afae9b3f1b1d010afb3e3f2d0f17d0110d2f86c2110dd46e5ed5",
+          "payload_sha256": "70b11c910ab6ec4d77a1f1703d6fe3c1a1a85e62d62cefc8e5ec4acf62e627e5",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "run_id": "attempt-3"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 13
+      },
+      "event_sha256": "b5a7853ea45a8e041707ff35ffaf51a8c51aa66d9f0a1902c7b9d0652a81d941"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-3",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-8b3bc3eb67617e101f1ff8c4ea5b80497bb11ca3a57940879df5d6246b0933a7",
+        "event_type": "message.user",
+        "operation": {
+          "operation_id": "operation-8b3bc3eb67617e101f1ff8c4ea5b80497bb11ca3a57940879df5d6246b0933a7",
+          "payload_sha256": "d4e20b446ab9fcf06daa8a32b5c9b6c32988a4aef87ff8cee629ab54f8da51a0",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "content_bytes": 76,
+          "content_ref": {
+            "fragment": "",
+            "id": "6ec7a074c4636b459f19e0dce55a6758f44ba44bbcefa006d83360d19a3c9b73",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          },
+          "content_sha256": "6ec7a074c4636b459f19e0dce55a6758f44ba44bbcefa006d83360d19a3c9b73",
+          "message": {
+            "content": "Please also update the changelog after checking.",
+            "role": "user"
+          },
+          "preview": "{\"content\":\"Please also update the changelog after checking.\",\"role\":\"user\"}",
+          "preview_truncated": false,
+          "run_id": "attempt-3"
+        },
+        "resource_refs": [
+          {
+            "fragment": "",
+            "id": "6ec7a074c4636b459f19e0dce55a6758f44ba44bbcefa006d83360d19a3c9b73",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          }
+        ],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 14
+      },
+      "event_sha256": "da04b80c4c323d48214bbefb215e17007789c4c170410164d8fe1008de279942"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-3",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-66ba3259fe2fc76b5631c90d47a10bf476249173eac93c02b611eb6c63397b06",
+        "event_type": "tool_call",
+        "operation": {
+          "operation_id": "operation-66ba3259fe2fc76b5631c90d47a10bf476249173eac93c02b611eb6c63397b06",
+          "payload_sha256": "b937277829333bf3d4f2ddb5298897eb401ad3ad465cb0160137d98ee3252546",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "arguments": {
+            "content": "## 1.2.1",
+            "path": "CHANGELOG.md"
+          },
+          "call_id": "call-3",
+          "iteration": 0,
+          "run_id": "attempt-3",
+          "tool_name": "write_file"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 15
+      },
+      "event_sha256": "23789a4135ad55be4feaad1d01f99d51f55c9d433162a7aed853498339ee52aa"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-3",
+          "generation": {
+            "execution_id": "execution-chat-a",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-514549c4772f4c6e85609c19c8fe3b86257891a6a23868c487ab60a91894f864",
+        "event_type": "run_failed",
+        "operation": {
+          "operation_id": "operation-514549c4772f4c6e85609c19c8fe3b86257891a6a23868c487ab60a91894f864",
+          "payload_sha256": "a1ba870038b3c377fa588e3c0ed16ff40991e1f381cf1e27c8149d01d42b2594",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "error": "host restarted before dispatch",
+          "run_id": "attempt-3"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 16
+      },
+      "event_sha256": "ef25e25d7927d2080a0aee932e6d0f260ad7e433d0a8392f0bb769536adfd895"
+    }
+  ],
+  "execution_id": "execution-chat-a",
+  "producer": {
+    "commit": "9fa24966c26937cb47ff45838935c105408d8b08",
+    "event_digest": "unchain.context.checkpoints.checkpoint_event_sha256",
+    "event_schema": "unchain.journal_event.v1",
+    "name": "unchain"
+  },
+  "schema": "openbox.handoff.source.v1",
+  "watermark": {
+    "event_id": "event-514549c4772f4c6e85609c19c8fe3b86257891a6a23868c487ab60a91894f864",
+    "store_seq": 16
+  }
+}

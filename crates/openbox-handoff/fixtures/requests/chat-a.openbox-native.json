@@ -1,0 +1,1 @@
+{"schema":"openbox.handoff.preview_request.v1","target":"openbox-native","budget_bytes":16384,"chat_id":"chat-a","binding":{"binding_id":"binding-chat-a","revision":"rev-1"},"range":{"start_store_seq":1,"end_store_seq":16}}

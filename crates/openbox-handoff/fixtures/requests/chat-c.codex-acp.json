@@ -1,0 +1,1 @@
+{"schema":"openbox.handoff.preview_request.v1","target":"codex-acp","budget_bytes":16384,"chat_id":"chat-c","binding":{"binding_id":"binding-chat-c","revision":"rev-1"},"range":{"start_store_seq":1,"end_store_seq":10}}

@@ -1250,6 +1250,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "openbox-handoff"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "openbox-host"
 version = "0.0.1"
 dependencies = [

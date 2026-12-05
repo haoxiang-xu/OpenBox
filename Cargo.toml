@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/openbox-host", "apps/openbox-lab", "apps/openbox-engine-probe"]
+members = ["apps/openbox-host", "apps/openbox-lab", "apps/openbox-engine-probe", "crates/openbox-handoff"]
 resolver = "3"
 
 [workspace.package]

@@ -1,0 +1,81 @@
+{
+  "schema": "openbox.handoff.capability_matrix.v1",
+  "secret_handles": {
+    "never_forwarded": "the producer's partial preview of results above 16,000 bytes",
+    "not_claimed": "text that names a handle id, label or scope without the schema mark (unknown, transformed or split identifiers, arbitrary labels); plaintext secret values in free text (the producer sanitizer's job); this is not general text DLP. Historical text never carries credential or approval authority into a new binding.",
+    "not_implemented": "exact known handle-ID matching in text (optional supplementary defense, deliberately omitted)",
+    "refused": "any forwarded text (user, assistant, tool arguments and results at any depth including keys, tool names, call ids, termination reasons, chat id) that contains `unchain.opaque_secret_handle`, checked before clipping (secret_handle_in_text)",
+    "withheld": "structured unchain.opaque_secret_handle.v1 objects anywhere in tool arguments and inline results (an object of any other handle schema version is not withheld; its schema text makes the whole selection refused)"
+  },
+  "statuses": [
+    "representable",
+    "wire_verified",
+    "unsupported",
+    "unknown"
+  ],
+  "targets": [
+    {
+      "content": {
+        "assistant_text": "representable",
+        "attachment": "unknown",
+        "execution_authority": "unsupported",
+        "framing_text": "wire_verified",
+        "interaction": "unknown",
+        "native_tool_replay": "unsupported",
+        "run_interrupted": "representable",
+        "secret_handle_text": "unsupported",
+        "tool_exchange": "representable",
+        "tool_result_out_of_line": "representable",
+        "tool_unfinished": "representable",
+        "tool_unknown_outcome": "representable",
+        "user_text": "representable"
+      },
+      "pinned": "codex-acp 2.12.1 + codex-cli 0.172.0",
+      "target": "codex-acp",
+      "wire": "acp.session_prompt.text_blocks"
+    },
+    {
+      "content": {
+        "assistant_text": "representable",
+        "attachment": "unknown",
+        "execution_authority": "unsupported",
+        "framing_text": "wire_verified",
+        "interaction": "unknown",
+        "native_tool_replay": "unsupported",
+        "run_interrupted": "representable",
+        "secret_handle_text": "unsupported",
+        "tool_exchange": "representable",
+        "tool_result_out_of_line": "representable",
+        "tool_unfinished": "representable",
+        "tool_unknown_outcome": "representable",
+        "user_text": "representable"
+      },
+      "pinned": "Claude ACP 0.113.0 + pinned Claude CLI",
+      "target": "claude-acp",
+      "wire": "acp.session_prompt.text_blocks"
+    },
+    {
+      "content": {
+        "assistant_text": "representable",
+        "attachment": "unknown",
+        "execution_authority": "unsupported",
+        "framing_text": "representable",
+        "interaction": "unknown",
+        "native_tool_replay": "unsupported",
+        "run_interrupted": "representable",
+        "secret_handle_text": "unsupported",
+        "tool_exchange": "representable",
+        "tool_result_out_of_line": "representable",
+        "tool_unfinished": "representable",
+        "tool_unknown_outcome": "representable",
+        "user_text": "representable"
+      },
+      "pinned": "openbox-native (codex/openbox-native-cp41 line)",
+      "target": "openbox-native",
+      "wire": "openbox.native.messages.text"
+    }
+  ],
+  "wire_verified_evidence": {
+    "framing_text": "AC-056: text session/prompt blocks accepted by both pinned ACP CLIs (carrier only, not history semantics)"
+  }
+}

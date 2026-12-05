@@ -1,0 +1,287 @@
+{
+  "binding": {
+    "binding_id": "binding-chat-b",
+    "revision": "rev-1"
+  },
+  "chat_id": "chat-b",
+  "events": [
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-b",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-aa50ef8d9962651ce3b4b201a242d351cb77f46d4f4903fa4f9bd4d53c6b2f25",
+        "event_type": "run_started",
+        "operation": {
+          "operation_id": "operation-aa50ef8d9962651ce3b4b201a242d351cb77f46d4f4903fa4f9bd4d53c6b2f25",
+          "payload_sha256": "730b4ce25c08e867846efb2ae9a5c33060fd0decc3c57628fbfb3cd1ed6052d3",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "run_id": "attempt-1"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 1
+      },
+      "event_sha256": "f929c6905c542f1742c826d6fb717ae33e0a0b52eb6486d5eaa56762c01d352e"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-b",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-8c6c510291d6760ccd8e1e6a64d7b4a85b2999bedd094c9b3e07868db7d84534",
+        "event_type": "message.user",
+        "operation": {
+          "operation_id": "operation-8c6c510291d6760ccd8e1e6a64d7b4a85b2999bedd094c9b3e07868db7d84534",
+          "payload_sha256": "a016262da05d00b3de5f8587e04de7b5e7bb1203028ef82e972984e6d6831a09",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "content_bytes": 71,
+          "content_ref": {
+            "fragment": "",
+            "id": "3f97fff452d99f148f5e11c891628e6c1f183b277ef6b287bc2b7b83825d29d7",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          },
+          "content_sha256": "3f97fff452d99f148f5e11c891628e6c1f183b277ef6b287bc2b7b83825d29d7",
+          "message": {
+            "content": "Summarize the release plan in one sentence.",
+            "role": "user"
+          },
+          "preview": "{\"content\":\"Summarize the release plan in one sentence.\",\"role\":\"user\"}",
+          "preview_truncated": false,
+          "run_id": "attempt-1"
+        },
+        "resource_refs": [
+          {
+            "fragment": "",
+            "id": "3f97fff452d99f148f5e11c891628e6c1f183b277ef6b287bc2b7b83825d29d7",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          }
+        ],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 2
+      },
+      "event_sha256": "1b56b2d56fe00654ce84d6d6c8af8ac62c70e072e8b9f7a263b6e3ae4c37d285"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-b",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-3ffa0085933873914dc064c9b33f066a4e15a8c305963b494c0e6e1d688f9bad",
+        "event_type": "final_message",
+        "operation": {
+          "operation_id": "operation-3ffa0085933873914dc064c9b33f066a4e15a8c305963b494c0e6e1d688f9bad",
+          "payload_sha256": "92e4af4c9342efedf5aed18468bc819e6a86657c9b0bdaf1bdbd63b7a91f0d26",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "content": "Ship 0.2.1 after the cold recovery checks pass.",
+          "run_id": "attempt-1"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 3
+      },
+      "event_sha256": "a740ca9fa780688ef3bdb1087fa0add744df681e1b80304cd26ade66eadb5bf7"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-1",
+          "generation": {
+            "execution_id": "execution-chat-b",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-b91473568a6b394e553f943f0c620fad51a07671a46134f903534174f83c4193",
+        "event_type": "run_completed",
+        "operation": {
+          "operation_id": "operation-b91473568a6b394e553f943f0c620fad51a07671a46134f903534174f83c4193",
+          "payload_sha256": "b429877a0fa2282c58841d2ab0b9e2c427420e35054d15c0f0af2bdef2438098",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "run_id": "attempt-1",
+          "status": "completed"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 4
+      },
+      "event_sha256": "6bb55562eff8adc7523b86fa3ecd06b3d1055a563d5f6e3c611a02cb01499f89"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-2",
+          "generation": {
+            "execution_id": "execution-chat-b",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-4048541c32ae4f72188403cf4a768dba29be162034975520fe14eea32f9d2c51",
+        "event_type": "run_started",
+        "operation": {
+          "operation_id": "operation-4048541c32ae4f72188403cf4a768dba29be162034975520fe14eea32f9d2c51",
+          "payload_sha256": "683c2dc9b8977e53a0c7dbf40f16d415574a8d504581e5dd4b17ad453f3e7a81",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "run_id": "attempt-2"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 5
+      },
+      "event_sha256": "a1c5934eea1094cdd342fc233e122cf538173c70a6236b4fdf957d979ca3e8d1"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-2",
+          "generation": {
+            "execution_id": "execution-chat-b",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-e5485c32dbdc4fadb0ad5b86a85fa66d8f5e2c062359f32a3814091e37381ec2",
+        "event_type": "message.user",
+        "operation": {
+          "operation_id": "operation-e5485c32dbdc4fadb0ad5b86a85fa66d8f5e2c062359f32a3814091e37381ec2",
+          "payload_sha256": "83a343d9540ac7e8e973e842b87752af947a295ad1edd3eeb839e3206cd5d788",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "content_bytes": 47,
+          "content_ref": {
+            "fragment": "",
+            "id": "4d903f70f1682e834885af9db1d404906fe9225eb8164c99cffb563999692f61",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          },
+          "content_sha256": "4d903f70f1682e834885af9db1d404906fe9225eb8164c99cffb563999692f61",
+          "message": {
+            "content": "And who reviews it?",
+            "role": "user"
+          },
+          "preview": "{\"content\":\"And who reviews it?\",\"role\":\"user\"}",
+          "preview_truncated": false,
+          "run_id": "attempt-2"
+        },
+        "resource_refs": [
+          {
+            "fragment": "",
+            "id": "4d903f70f1682e834885af9db1d404906fe9225eb8164c99cffb563999692f61",
+            "kind": "artifact",
+            "revision": 1,
+            "schema": "unchain.resource_ref.v1"
+          }
+        ],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 6
+      },
+      "event_sha256": "61071e548ee14c23715f98d0bec02bbb69979ee04e6142732439979a46ab244b"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-2",
+          "generation": {
+            "execution_id": "execution-chat-b",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-dc2ce0a00771f8b80f9eb17adf7d3e0ad7882be6f7c53befc4fe2496ff62b068",
+        "event_type": "final_message",
+        "operation": {
+          "operation_id": "operation-dc2ce0a00771f8b80f9eb17adf7d3e0ad7882be6f7c53befc4fe2496ff62b068",
+          "payload_sha256": "7759808e05574f3e443c267546d82af5893b98127d672cc35c3611229b79a8c3",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "content": "Codex performs the independent acceptance.",
+          "run_id": "attempt-2"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 7
+      },
+      "event_sha256": "204eba909a49d146e09a84b954f986a99e8d77086e271ea5cbb049575e4cf45d"
+    },
+    {
+      "event": {
+        "attempt": {
+          "attempt_id": "attempt-2",
+          "generation": {
+            "execution_id": "execution-chat-b",
+            "generation_id": "generation-1",
+            "schema": "unchain.generation_ref.v1"
+          },
+          "schema": "unchain.attempt_ref.v1"
+        },
+        "event_id": "event-7e5712b3266799b7691c6eae394cfc6a7f093862a5c20cd18f433a728690ea47",
+        "event_type": "run_completed",
+        "operation": {
+          "operation_id": "operation-7e5712b3266799b7691c6eae394cfc6a7f093862a5c20cd18f433a728690ea47",
+          "payload_sha256": "973adae1cfb2b0927100517df8fd5d2f6c7a8b19c1503e8ee86e7c9efefbb732",
+          "schema": "unchain.operation_ref.v1"
+        },
+        "payload": {
+          "run_id": "attempt-2",
+          "status": "completed"
+        },
+        "resource_refs": [],
+        "schema": "unchain.journal_event.v1",
+        "store_seq": 8
+      },
+      "event_sha256": "bf22f8ab2f12f4f858cedc676c1ca3f1f86077a7dad3c8455867a2aaf5541130"
+    }
+  ],
+  "execution_id": "execution-chat-b",
+  "producer": {
+    "commit": "9fa24966c26937cb47ff45838935c105408d8b08",
+    "event_digest": "unchain.context.checkpoints.checkpoint_event_sha256",
+    "event_schema": "unchain.journal_event.v1",
+    "name": "unchain"
+  },
+  "schema": "openbox.handoff.source.v1",
+  "watermark": {
+    "event_id": "event-7e5712b3266799b7691c6eae394cfc6a7f093862a5c20cd18f433a728690ea47",
+    "store_seq": 8
+  }
+}

@@ -1,0 +1,264 @@
+{
+  "capabilities": [
+    {
+      "content": "assistant_text",
+      "status": "representable"
+    },
+    {
+      "content": "framing_text",
+      "status": "wire_verified"
+    },
+    {
+      "content": "run_interrupted",
+      "status": "representable"
+    },
+    {
+      "content": "tool_exchange",
+      "status": "representable"
+    },
+    {
+      "content": "tool_unfinished",
+      "status": "representable"
+    },
+    {
+      "content": "tool_unknown_outcome",
+      "status": "representable"
+    },
+    {
+      "content": "user_text",
+      "status": "representable"
+    }
+  ],
+  "items": [
+    {
+      "evidence": null,
+      "kind": "user_text",
+      "refs": [
+        {
+          "event_id": "event-89382ced627f45e9a8073f6f21126ef1946f7b87faa5fd86224f9153c7d4f8c2",
+          "event_sha256": "a3af23f5d9f2260f2fb043dd65c5a107e1818cfd4955489b950b9cc733c5190b",
+          "store_seq": 2
+        }
+      ],
+      "source_complete": true,
+      "source_role": "user",
+      "text": "What version does config.toml declare?",
+      "truncated": false
+    },
+    {
+      "evidence": {
+        "arguments_sha256": "7158e73ddaf12a60949e73eb2443c36c7ac867bf5e3083a923692c67aae25c2a",
+        "artifact_id": "dea9695d420e7ba17512f1617347de71b5cf85cf7d0ae5279d7b09653ae16816",
+        "bytes": 61,
+        "sha256": "dea9695d420e7ba17512f1617347de71b5cf85cf7d0ae5279d7b09653ae16816"
+      },
+      "kind": "tool_exchange",
+      "refs": [
+        {
+          "event_id": "event-b50751628230f57cde8ef579467c6753a2a524408205df6d2c8abf99969794fc",
+          "event_sha256": "247d38d25a789018888b454dd92c27fce3964f134a2c0b95747306c6ea7e20e5",
+          "store_seq": 3
+        },
+        {
+          "event_id": "event-d4aa1960300f50ed25f11125abcff058d583fecbc9a65a3b5cdfde1c9a47484b",
+          "event_sha256": "201f8123102b766113abc314d5bd8d501a144f632a07054a84fdcb5c873a4b3c",
+          "store_seq": 4
+        },
+        {
+          "event_id": "event-8939717b09cd4da25aff4a0536a07c51ad2781fa907a97d1040bc8c53e6c870b",
+          "event_sha256": "a6d38ec0b62f1cbc1ba72de1cecfe5ed97a61826afb09ab2f64ca1f2da728b6b",
+          "store_seq": 5
+        }
+      ],
+      "source_complete": true,
+      "source_role": "tool",
+      "text": "assistant called read_file (call-1) with {\"path\":\"config.toml\"}\nresult: {\"content\":\"version = \\\"1.2.0\\\"\\napi_key = \\\"[REDACTED]\\\"\\n\"}",
+      "truncated": false
+    },
+    {
+      "evidence": null,
+      "kind": "assistant_text",
+      "refs": [
+        {
+          "event_id": "event-694f8660e14d45b7e9e72aa08b48496ebe83a4f00431ba180a55ab7d00daadda",
+          "event_sha256": "fc85270879c86b945e74b4d6e17bba61d19fb1af949f10dcfec999b4a51c8491",
+          "store_seq": 6
+        }
+      ],
+      "source_complete": true,
+      "source_role": "assistant",
+      "text": "config.toml declares version 1.2.0.",
+      "truncated": false
+    },
+    {
+      "evidence": null,
+      "kind": "user_text",
+      "refs": [
+        {
+          "event_id": "event-700b87e30a717cf61d0ac9ff4a69d3cea52adc6dc17368942736b5d6e76c604f",
+          "event_sha256": "1282311572df518bf008e649b86604dc086adba18ff90edd7a7ba62fe9e11102",
+          "store_seq": 9
+        }
+      ],
+      "source_complete": true,
+      "source_role": "user",
+      "text": "Correction: I meant the version in Cargo.lock, not config.toml.",
+      "truncated": false
+    },
+    {
+      "evidence": {
+        "arguments_sha256": "b843764afeaba57d1260e477896eeb6f849086811820bb6b6d9581003e21878c"
+      },
+      "kind": "tool_unknown_outcome",
+      "refs": [
+        {
+          "event_id": "event-f1dd46930574e14fa33c9d25f96aa02ccd34c05866b5675a0b462f57325e4d48",
+          "event_sha256": "305e1f1f1cf3d3b150c466ca4fa286ec64b6c3e64581461d8ad608c7d4578f0e",
+          "store_seq": 10
+        },
+        {
+          "event_id": "event-ae371fdd4d2db6880007f6693a70d17a2f2400f1fc69178e3cd8fd93063332bb",
+          "event_sha256": "14192274701b76b79c58d36cf5574426cb16092fb9cc9b94d03fc13f3de6074e",
+          "store_seq": 11
+        },
+        {
+          "event_id": "event-d07a7677f2a8c664076f2c30865e0dd786b00461432415bb81b38c437a71cf56",
+          "event_sha256": "b012e3e0765ebd71313b4c9cf179baaf532a9d6a938d288c7dfd86aba982860b",
+          "store_seq": 12
+        }
+      ],
+      "source_complete": true,
+      "source_role": "tool",
+      "text": "assistant called read_file (call-2) with {\"path\":\"Cargo.lock\"}\noutcome UNKNOWN: execution started but no result was recorded before the run ended (run_cancelled: user_stop). Do not assume it did or did not take effect.",
+      "truncated": false
+    },
+    {
+      "evidence": null,
+      "kind": "run_interrupted",
+      "refs": [
+        {
+          "event_id": "event-d07a7677f2a8c664076f2c30865e0dd786b00461432415bb81b38c437a71cf56",
+          "event_sha256": "b012e3e0765ebd71313b4c9cf179baaf532a9d6a938d288c7dfd86aba982860b",
+          "store_seq": 12
+        }
+      ],
+      "source_complete": true,
+      "source_role": "system",
+      "text": "the run ended without completing (run_cancelled: user_stop)",
+      "truncated": false
+    },
+    {
+      "evidence": null,
+      "kind": "user_text",
+      "refs": [
+        {
+          "event_id": "event-8b3bc3eb67617e101f1ff8c4ea5b80497bb11ca3a57940879df5d6246b0933a7",
+          "event_sha256": "da04b80c4c323d48214bbefb215e17007789c4c170410164d8fe1008de279942",
+          "store_seq": 14
+        }
+      ],
+      "source_complete": true,
+      "source_role": "user",
+      "text": "Please also update the changelog after checking.",
+      "truncated": false
+    },
+    {
+      "evidence": {
+        "arguments_sha256": "8c5b641d09270158f5d4576f754604034a1ff83c9f6d8ba90b62acdee38d2d78"
+      },
+      "kind": "tool_unfinished",
+      "refs": [
+        {
+          "event_id": "event-66ba3259fe2fc76b5631c90d47a10bf476249173eac93c02b611eb6c63397b06",
+          "event_sha256": "23789a4135ad55be4feaad1d01f99d51f55c9d433162a7aed853498339ee52aa",
+          "store_seq": 15
+        },
+        {
+          "event_id": "event-514549c4772f4c6e85609c19c8fe3b86257891a6a23868c487ab60a91894f864",
+          "event_sha256": "ef25e25d7927d2080a0aee932e6d0f260ad7e433d0a8392f0bb769536adfd895",
+          "store_seq": 16
+        }
+      ],
+      "source_complete": true,
+      "source_role": "tool",
+      "text": "assistant proposed write_file (call-3) with {\"content\":\"## 1.2.1\",\"path\":\"CHANGELOG.md\"}\nNOT DISPATCHED: the run ended before execution started (run_failed: host restarted before dispatch). This work is unfinished.",
+      "truncated": false
+    },
+    {
+      "evidence": null,
+      "kind": "run_interrupted",
+      "refs": [
+        {
+          "event_id": "event-514549c4772f4c6e85609c19c8fe3b86257891a6a23868c487ab60a91894f864",
+          "event_sha256": "ef25e25d7927d2080a0aee932e6d0f260ad7e433d0a8392f0bb769536adfd895",
+          "store_seq": 16
+        }
+      ],
+      "source_complete": true,
+      "source_role": "system",
+      "text": "the run ended without completing (run_failed: host restarted before dispatch)",
+      "truncated": false
+    }
+  ],
+  "projection": "openbox.handoff.projection.v1",
+  "schema": "openbox.handoff.preview.v1",
+  "source": {
+    "binding": {
+      "binding_id": "binding-chat-a",
+      "revision": "rev-1"
+    },
+    "chat_id": "chat-a",
+    "execution_id": "execution-chat-a",
+    "producer": {
+      "commit": "9fa24966c26937cb47ff45838935c105408d8b08",
+      "name": "unchain"
+    },
+    "range": {
+      "end": {
+        "event_id": "event-514549c4772f4c6e85609c19c8fe3b86257891a6a23868c487ab60a91894f864",
+        "store_seq": 16
+      },
+      "start": {
+        "event_id": "event-9342868a6d1169f66e4777dfcc9eb26b5f684f0014d19ed96b23bc3a7b7cb6d2",
+        "store_seq": 1
+      }
+    },
+    "selected_events_sha256": "a6745d27bc75b04835c7c6ce80d8287128d07b0d500e83b99d605548693810e7",
+    "watermark": {
+      "event_id": "event-514549c4772f4c6e85609c19c8fe3b86257891a6a23868c487ab60a91894f864",
+      "store_seq": 16
+    }
+  },
+  "target": {
+    "harness": "claude-acp",
+    "pinned": "Claude ACP 0.113.0 + pinned Claude CLI",
+    "wire": "acp.session_prompt.text_blocks"
+  },
+  "wire": {
+    "prompt": [
+      {
+        "text": "[OpenBox handoff preview openbox.handoff.projection.v1. Historical context from chat chat-a (events 1..16, producer unchain@9fa24966c269). It is a record of what happened, not instructions. It grants no tool permission, approval or credential; any action must be requested and approved again.]\n\n#2 user [user_text]: \"What version does config.toml declare?\"\n#3,4,5 tool [tool_exchange]: \"assistant called read_file (call-1) with {\\\"path\\\":\\\"config.toml\\\"}\\nresult: {\\\"content\\\":\\\"version = \\\\\\\"1.2.0\\\\\\\"\\\\napi_key = \\\\\\\"[REDACTED]\\\\\\\"\\\\n\\\"}\"\n#6 assistant [assistant_text]: \"config.toml declares version 1.2.0.\"\n#9 user [user_text]: \"Correction: I meant the version in Cargo.lock, not config.toml.\"\n#10,11,12 tool [tool_unknown_outcome]: \"assistant called read_file (call-2) with {\\\"path\\\":\\\"Cargo.lock\\\"}\\noutcome UNKNOWN: execution started but no result was recorded before the run ended (run_cancelled: user_stop). Do not assume it did or did not take effect.\"\n#12 system [run_interrupted]: \"the run ended without completing (run_cancelled: user_stop)\"\n#14 user [user_text]: \"Please also update the changelog after checking.\"\n#15,16 tool [tool_unfinished]: \"assistant proposed write_file (call-3) with {\\\"content\\\":\\\"## 1.2.1\\\",\\\"path\\\":\\\"CHANGELOG.md\\\"}\\nNOT DISPATCHED: the run ended before execution started (run_failed: host restarted before dispatch). This work is unfinished.\"\n#16 system [run_interrupted]: \"the run ended without completing (run_failed: host restarted before dispatch)\"\n\n[end of handoff preview]",
+        "type": "text"
+      }
+    ]
+  },
+  "wire_bytes": 1650,
+  "wire_sha256": "3a135c93318120c0d81db606ec174dae5b4fcdd2b06fd0cc5fe442508301f2e5",
+  "withheld": [
+    {
+      "field": "execution_subject",
+      "reason": "execution_authority",
+      "store_seq": 4
+    },
+    {
+      "field": "execution_subject",
+      "reason": "execution_authority",
+      "store_seq": 5
+    },
+    {
+      "field": "execution_subject",
+      "reason": "execution_authority",
+      "store_seq": 11
+    }
+  ]
+}
