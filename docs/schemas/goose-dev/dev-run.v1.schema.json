@@ -1,0 +1,263 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "openbox.goose_dev.run.v1"
+    },
+    "profile_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "attempt_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "status": {
+      "enum": [
+        "starting",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+        "refused",
+        "outcome_unknown"
+      ]
+    },
+    "refusal": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "enum": [
+                "dev_profile_required",
+                "goose_unavailable",
+                "goose_digest_mismatch",
+                "environment_changed",
+                "unsupported_node",
+                "multiple_agent_nodes",
+                "subagent_pool_unsupported",
+                "hooks_pool_unsupported",
+                "tool_unavailable",
+                "context_required",
+                "attachments_unsupported",
+                "provider_not_allowlisted",
+                "engine_binding_missing",
+                "engine_binding_stale",
+                "budget_unverifiable",
+                "budget_not_preservable",
+                "kernel_not_upgraded",
+                "goose_command_prefix",
+                "developer_absent",
+                "extensions_equal_gateway",
+                "tools_all_gateway",
+                "config_matches_generated",
+                "mode_is_approve",
+                "provider_allowlisted",
+                "no_system_config",
+                "no_custom_providers",
+                "no_plugins",
+                "no_skills",
+                "no_slash_commands",
+                "budget_effective",
+                "permission_store_empty",
+                "real_provider_not_authorized",
+                "run_busy"
+              ]
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "detail"
+          ]
+        }
+      ]
+    },
+    "pending": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "tool_approval"
+            },
+            "interaction_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+            },
+            "invocation_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "environment_id": {
+              "type": "string"
+            },
+            "arguments": {
+              "type": "object"
+            },
+            "arguments_sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "expires_at": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "interaction_id",
+            "invocation_id",
+            "tool",
+            "environment_id",
+            "arguments",
+            "arguments_sha256",
+            "expires_at"
+          ]
+        }
+      ]
+    },
+    "invocations": {
+      "type": "array",
+      "items": {
+        "$ref": "invocation.v1.schema.json"
+      }
+    },
+    "messages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "enum": [
+              "user",
+              "assistant"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "text"
+        ]
+      }
+    },
+    "goose": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pid": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "process_group": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "process_state": {
+          "enum": [
+            "not_started",
+            "running",
+            "exited",
+            "unknown"
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "pid",
+        "process_group",
+        "process_state"
+      ]
+    },
+    "projection_sha256": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      ]
+    },
+    "output": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "message"
+          ]
+        }
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "profile_id",
+    "session_id",
+    "run_id",
+    "request_id",
+    "attempt_id",
+    "status",
+    "refusal",
+    "pending",
+    "invocations",
+    "messages",
+    "goose",
+    "projection_sha256",
+    "output"
+  ],
+  "title": "openbox.goose_dev.run.v1",
+  "description": "Poll, start, respond and cancel all reply with this snapshot. Poll never dispatches.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}
