@@ -138,7 +138,7 @@ pub fn matrix_json() -> Value {
         "schema": "openbox.handoff.capability_matrix.v1",
         "statuses": ["representable", "wire_verified", "unsupported", "unknown"],
         "secret_handles": {
-            "withheld": "structured unchain.opaque_secret_handle.* objects anywhere in tool arguments and inline results",
+            "withheld": "structured unchain.opaque_secret_handle.v1 objects anywhere in tool arguments and inline results (an object of any other handle schema version is not withheld; its schema text makes the whole selection refused)",
             "refused": "any forwarded text (user, assistant, tool arguments and results at any depth including keys, tool names, call ids, termination reasons, chat id) that contains `unchain.opaque_secret_handle`, checked before clipping (secret_handle_in_text)",
             "never_forwarded": "the producer's partial preview of results above 16,000 bytes",
             "not_implemented": "exact known handle-ID matching in text (optional supplementary defense, deliberately omitted)",
