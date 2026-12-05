@@ -1,0 +1,43 @@
+{
+  "closure": {
+    "closure_sha256": "c202f36719d04e6dcaefeac20fbd3b80352a9a0a9c8f34fd3b57d4fb49ad6588",
+    "lock_kind": "uv.lock",
+    "lock_sha256": "671010697d5e3449ba19a4853bf184840c6ddd7d1a11c565808b968ca95a0813"
+  },
+  "entrypoint": [
+    "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/ev3/envs/py/venv/bin/python",
+    "-I",
+    "-m",
+    "openbox_py_worker"
+  ],
+  "environment_id": "env.python.test",
+  "host_services": [
+    "workspace"
+  ],
+  "isolation": {
+    "effective": "host-process",
+    "requested": "none"
+  },
+  "language": "python",
+  "platform": "darwin-arm64",
+  "revision": "sha256:4aca8ba104b0c42d8dd044c0a00910574c2b23c095bccf5ae84b61aa27b2a4e9",
+  "runtime": {
+    "executable_sha256": "c11e68dd69e6b98e7475cc8b5801327ce3a924123ac06b2ccbeb8cbba33849cf",
+    "python": "3.12.10"
+  },
+  "schema": "openbox.tool_environment.v1",
+  "tools": [
+    {
+      "descriptor_sha256": "44c1c63159bf7d0e1abc950722071bd0e3646df0d89c54b010cd41d8fb8ea938",
+      "name": "read"
+    },
+    {
+      "descriptor_sha256": "276293acc3e437402d635e82d71d8add0e15b1974d4c8a4f05a124aa03c28331",
+      "name": "write"
+    },
+    {
+      "descriptor_sha256": "9fb9cdf595229f942bae1fdd6770b6c5bc046af7de98b7f94c510baa677ee962",
+      "name": "test_block_py"
+    }
+  ]
+}

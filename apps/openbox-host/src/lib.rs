@@ -1,6 +1,8 @@
 //! Session state for the local, deterministic C1 Host.
 
 pub mod engine_routing;
+#[cfg(unix)]
+pub mod goose_dev;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

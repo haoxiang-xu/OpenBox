@@ -56,6 +56,14 @@ async fn main() -> std::io::Result<()> {
                 .is_ok_and(|p| p != 0 && network_guard_probe(p));
         std::process::exit(if valid { 0 } else { 1 });
     }
+    #[cfg(unix)]
+    if args.get(1).is_some_and(|a| a == "--goose-dev-pin-env") {
+        return openbox_host::goose_dev::probe::pin_env(&args[2..]).await;
+    }
+    #[cfg(unix)]
+    if args.get(1).is_some_and(|a| a == "--goose-dev-tools-probe") {
+        return openbox_host::goose_dev::probe::tools_probe(&args[2..]).await;
+    }
     if args.get(1).is_some_and(|a| a == "--offline-pupu-tool") {
         return tool_lab::run(&args).await;
     }

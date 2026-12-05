@@ -502,11 +502,15 @@ AC-067: §13 of goose-architecture.md (offline fixture provider, then packaged c
 
 BC-049 (tool environment and worker protocol): `openbox.tool_environment.v1` records (§7.1) for Python and Rust are immutable and pinned separately; workers speak the §7.3 JSON-lines protocol (`describe`, `invoke`, `question`, `service`, `outcome`, `cancel`, `query`); `describe` grants no authority; arguments are frozen at admission; no retained tool constructs an Unchain Agent, KernelLoop, ToolExecutionHarness or RunState.
 
+Status (2026-12-05, PuPu#522 S1): implemented for the dev experiment in `apps/openbox-host/src/goose_dev/` (`env`, `worker`) and `workers/`; actual-worker evidence (18 cases, Goose not involved) in [evidence/goose-522-s1](evidence/goose-522-s1/evidence.json). AC-068 items covered there: actual interpreter, `sys.path`, imported module files and binary digests; changed lock/binary refused; worker killed after `invoke` → `unknown`, not re-sent; import audit. Goose itself is S2.
+
 SEQ-045: admission resolves environment revisions → supervisor starts one worker per environment per binding generation → `describe` digests must equal the environment record → invocations → binding end stops workers and confirms exit.
 
 AC-068: Python `core.read`/`core.write` and Rust `file_sha256` through the same protocol with actual interpreter, `sys.path`, imported module files and binary digests recorded; a changed lock or binary refuses admission; a killed worker after `invoke` yields Unknown and is not re-sent; import audit shows no Unchain Agent/kernel construction in the worker.
 
 BC-050 (shared invocation core): every entry (Goose via gateway, direct call, Flow executor, listener) creates one invocation with caller, binding, environment and policy revisions and an arguments SHA-256; outcomes are `completed | failed | denied | cancelled | unknown`, recorded once; late results are stored as `late` and never delivered to another call; approvals bind to the invocation and expire.
+
+Status (2026-12-05, PuPu#522 S1): implemented in `apps/openbox-host/src/goose_dev/core.rs` and `gateway.rs`; the same evidence covers approval expiry, foreign/stale/mismatched/repeated approvals, approval reuse across a policy revision, cancel during approval, cancel during execution with a `late` outcome, direct-vs-gateway equivalence, Host SIGKILL (workers exit on stdin EOF) and next-start `unknown` without re-dispatch. Pairing with Goose call IDs is S2.
 
 SEQ-046: admit → policy → (approval wait, bounded) → intent written → dispatch → outcome written → reply or `late`.
 
