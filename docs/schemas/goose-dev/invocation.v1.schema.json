@@ -1,0 +1,247 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "openbox.invocation.v1"
+    },
+    "invocation_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "caller": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "goose_gateway",
+            "direct",
+            "flow",
+            "listener"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "binding_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "binding_generation": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "binding_rev": {
+      "type": "string"
+    },
+    "env_rev": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "policy_rev": {
+      "type": "string"
+    },
+    "tool": {
+      "type": "string"
+    },
+    "environment_id": {
+      "type": "string"
+    },
+    "arguments_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "goose_call_id": {
+      "type": "string"
+    },
+    "policy": {
+      "enum": [
+        "allow",
+        "needs_approval",
+        "deny"
+      ]
+    },
+    "approval": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "approval_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+            },
+            "arguments_sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "requested_at": {
+              "type": "string"
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "decision": {
+              "enum": [
+                "pending",
+                "approved",
+                "denied",
+                "expired",
+                "cancelled"
+              ]
+            },
+            "decided_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "approval_id",
+            "arguments_sha256",
+            "requested_at",
+            "expires_at",
+            "decision",
+            "decided_at"
+          ]
+        }
+      ]
+    },
+    "dispatch": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "intent_written_at": {
+              "type": "string"
+            },
+            "sent": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "intent_written_at",
+            "sent"
+          ]
+        }
+      ]
+    },
+    "outcome": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "enum": [
+                "completed",
+                "failed",
+                "denied",
+                "cancelled",
+                "unknown"
+              ]
+            },
+            "error": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "invalid_arguments",
+                        "denied",
+                        "unavailable",
+                        "timeout",
+                        "cancelled",
+                        "host_service_failed",
+                        "internal"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "message"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "result_sha256": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "recorded_at": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "error",
+            "result_sha256",
+            "recorded_at"
+          ]
+        }
+      ]
+    },
+    "late": {
+      "type": "boolean"
+    },
+    "admitted_at": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "invocation_id",
+    "caller",
+    "binding_id",
+    "binding_generation",
+    "binding_rev",
+    "env_rev",
+    "policy_rev",
+    "tool",
+    "environment_id",
+    "arguments_sha256",
+    "goose_call_id",
+    "policy",
+    "approval",
+    "dispatch",
+    "outcome",
+    "late",
+    "admitted_at"
+  ],
+  "title": "openbox.invocation.v1",
+  "description": "One record per call whatever the entry (BC-050). outcome is written once; goose_call_id is 'unknown' when pairing is ambiguous or missing.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

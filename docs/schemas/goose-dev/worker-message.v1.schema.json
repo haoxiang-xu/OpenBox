@@ -1,0 +1,526 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "openbox.worker.v1",
+  "description": "Host <-> worker JSON lines (goose-architecture.md section 7.3). One JSON object per line.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "describe"
+        }
+      },
+      "required": [
+        "schema",
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "describe_result"
+        },
+        "environment_id": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "input_schema": {
+                "type": "object"
+              },
+              "result_schema": {
+                "type": "object"
+              },
+              "effect_class": {
+                "enum": [
+                  "read",
+                  "write",
+                  "exec",
+                  "network"
+                ]
+              },
+              "host_services": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "description",
+              "input_schema",
+              "result_schema",
+              "effect_class",
+              "host_services"
+            ]
+          }
+        },
+        "process": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "pid": {
+              "type": "integer"
+            },
+            "executable": {
+              "type": "string"
+            },
+            "modules": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "file": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "name",
+                  "file"
+                ]
+              }
+            },
+            "sys_path": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "pid",
+            "executable"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "type",
+        "environment_id",
+        "tools",
+        "process"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "invoke"
+        },
+        "invocation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "caller": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "goose_gateway",
+                "direct",
+                "flow",
+                "listener"
+              ]
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        "binding_rev": {
+          "type": "string"
+        },
+        "env_rev": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "policy_rev": {
+          "type": "string"
+        },
+        "approval_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "object"
+        },
+        "artifact_refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "schema",
+        "type",
+        "invocation_id",
+        "caller",
+        "binding_rev",
+        "env_rev",
+        "policy_rev",
+        "approval_ref",
+        "tool",
+        "arguments",
+        "artifact_refs",
+        "deadline_ms"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "outcome"
+        },
+        "invocation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "status": {
+          "enum": [
+            "completed",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "result": {},
+        "error": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "enum": [
+                    "invalid_arguments",
+                    "denied",
+                    "unavailable",
+                    "timeout",
+                    "cancelled",
+                    "host_service_failed",
+                    "internal"
+                  ]
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "message"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result_sha256": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "artifact_refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "type",
+        "invocation_id",
+        "status",
+        "result",
+        "error",
+        "result_sha256",
+        "artifact_refs"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "cancel"
+        },
+        "invocation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        }
+      },
+      "required": [
+        "schema",
+        "type",
+        "invocation_id"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "query"
+        },
+        "invocation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        }
+      },
+      "required": [
+        "schema",
+        "type",
+        "invocation_id"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "query_result"
+        },
+        "invocation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "state": {
+          "enum": [
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+            "unknown_to_worker"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "type",
+        "invocation_id",
+        "state"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "question"
+        },
+        "invocation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "question_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "prompt": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "schema",
+        "type",
+        "invocation_id",
+        "question_id",
+        "prompt"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "answer"
+        },
+        "invocation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "question_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "status": {
+          "enum": [
+            "answer",
+            "declined",
+            "expired"
+          ]
+        },
+        "answer": {}
+      },
+      "required": [
+        "schema",
+        "type",
+        "invocation_id",
+        "question_id",
+        "status",
+        "answer"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "service"
+        },
+        "invocation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "service": {
+          "enum": [
+            "workspace",
+            "interaction",
+            "artifact"
+          ]
+        },
+        "request": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "schema",
+        "type",
+        "invocation_id",
+        "request_id",
+        "service",
+        "request"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "service_result"
+        },
+        "invocation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": {}
+      },
+      "required": [
+        "schema",
+        "type",
+        "invocation_id",
+        "request_id",
+        "ok",
+        "result"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "openbox.worker.v1"
+        },
+        "type": {
+          "const": "fatal"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "type",
+        "message"
+      ]
+    }
+  ]
+}
