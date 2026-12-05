@@ -57,13 +57,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _json(self, code: int, body: dict) -> None:
         raw = json.dumps(body).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the client (Goose) went away, e.g. its process was refused or stopped
 
-    def do_GET(self) -> None:  # model listing probes
+    def do_GET(self) -> None:  # model listing probes, recorded separately from chat requests
+        with self.server.lock:
+            self.server.gets.append(self.path)
         if self.path.rstrip("/").endswith("/models"):
             self._json(200, {"object": "list", "data": [{"id": self.server.model, "object": "model"}]})
         else:
@@ -149,6 +154,7 @@ def create(script: list[dict], model: str = "gpt-4o", delay: float = 0.0) -> Thr
     server.model = model
     server.delay = delay
     server.requests = []
+    server.gets = []
     server.step = 0
     server.lock = threading.Lock()
     return server

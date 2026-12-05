@@ -268,6 +268,7 @@ def main() -> None:
         len(prov.requests) >= 3 and all(r["body"].get("max_tokens") == 512 for r in prov.requests),
         max_tokens=[r["body"].get("max_tokens") for r in prov.requests],
         max_completion_tokens=[r["body"].get("max_completion_tokens") for r in prov.requests],
+        other_provider_gets=list(prov.srv.gets),
     )
     offered = sorted({t["function"]["name"] for r in wire for t in r["body"].get("tools") or []})
     non_gateway = [t for t in offered if not t.startswith("openbox__")]
