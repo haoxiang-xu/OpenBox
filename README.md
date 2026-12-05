@@ -10,7 +10,7 @@ OpenBox 是封装 harness、MCP、Skills 与语言运行环境的 Box 平台，�
 
 ## 先看这几份材料
 
-- **Current architecture (2026-12-03): [OpenBox on Goose](docs/goose-architecture.md)** and [ADR-0006](docs/decisions/0006-goose-native-foundation.md). Goose is the general agent harness; OpenBox owns tool environments, policy and execution facts; PuPu owns UI and Builder. Pages below that describe a native Rust harness are history where they conflict.
+- **Current architecture (2026-12-03): [OpenBox on Goose](docs/goose-architecture.md)** and [ADR-0006](docs/decisions/0006-goose-native-foundation.md). Goose is the general agent harness; OpenBox owns tool environments, policy and execution facts; PuPu owns UI and Builder. Pages below that describe a native Rust harness are history where they conflict. In 0.2.x Goose runs only in PuPu dev mode behind an explicit switch; current PuPu features keep their routes.
 - [核心逻辑盘点](docs/core-inventory.md)：Python 当前有什么、每个模块负责什么、迁移时不能丢什么。
 - [平台架构与总图](docs/platform-architecture.md)：PuPu/OpenTUI/headless、Box Host、harness adapters、运行环境与实际隔离的边界。
 - [原生 harness 架构](docs/architecture.md)：主动监听与作为 Tool 被调用如何共用执行/结算核心；外部 harness 不必采用这套内部实现。

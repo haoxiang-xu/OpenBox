@@ -228,7 +228,7 @@ Admission is recorded separately from dispatch and from consumption, so a crash 
 visible rather than silently retried. An event never widens the permissions of the binding it
 targets. Prompting a running Goose session uses ACP `session/prompt` only when that session is idle;
 otherwise the event waits or is refused by policy. Goose's `_goose/unstable/session/steer` is not
-used in the first path (unstable namespace). This is planning scope for #528; not v0.2.1.
+used in the dev experiment (unstable namespace). This is planning scope for #528; not v0.2.1.
 
 **One core for every entry.** Each call, whatever the entry, becomes one OpenBox invocation:
 
@@ -290,7 +290,7 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    or secrets file (base.rs#L88-L92). `GOOSE_DISABLE_KEYRING=1` keeps Goose away from the user's
    system keychain, which `GOOSE_PATH_ROOT` does not isolate; no `secrets.yaml` is written. Every child
    of Goose would inherit that variable. Prevention is disabling every route that spawns children
-   (this section and §9); in the first path Goose should have none, since the gateway is HTTP. The
+   (this section and §9); in the dev experiment Goose should have none, since the gateway is HTTP. The
    supervisor additionally scans the process table and fails the run if it sees a Goose child, but
    that is **after-the-fact detection with blind spots** on macOS: it misses short-lived children and
    children that leave the process group with `setsid`, and any child it does catch already holds
@@ -298,7 +298,7 @@ G = `https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf203514
    The provider credential path is owned by #523 (0.2.1; recorded by the schedule PM,
    [#523 comment](https://github.com/haoxiang-xu/PuPu/issues/523#issuecomment-7417955153)). Limits
    recorded by the security review: `_goose/unstable/config/read-all` does not show every
-   environment-variable effective value, so the clean environment, the reported mode and the tool
+   environment-variable effective value ([security review](https://github.com/haoxiang-xu/OpenBox/pull/10#pullrequestreview-6193159559)), so the clean environment, the reported mode and the tool
    list are checked separately; a process scan cannot prove a child never inherited the key; after a
    restart the old gateway token and approvals are invalid; and cleaning up local processes does not
    revoke the provider API key. Offline steps A and B in §13 use a
@@ -563,7 +563,7 @@ before dispatch with a typed reason.
 
 ### 9.1 Execution routes
 
-| Route | Evidence | Runs where | First path |
+| Route | Evidence | Runs where | Dev experiment |
 | --- | --- | --- | --- |
 | Default builtin `developer` (shell, file edit/write, tree) selected by `goose acp` when no `--with-builtin` is given; recipe extensions are added to it, not instead of it | [acp/server.rs#L262-L266](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/acp/server.rs#L262-L266), [#L613-L668](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/acp/server.rs#L613-L668), upstream tests at #L2858, #L3032 | in the Goose process; children of Goose | Config `extensions.developer.enabled: false` (upstream test #L2905); readback `developer_absent`; refuse otherwise |
 | Other platform extensions (`analyze`, `apps`, `ext_manager`, `scheduler`, `summon`, `tom`, `todo`, `chatrecall`, `summarize`, `code_execution`) | [platform_extensions/mod.rs#L44-L198](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/agents/platform_extensions/mod.rs#L44-L198) | Goose process | Not in the session set on either path (§6.4); readback `extensions_equal_gateway` |
@@ -585,7 +585,7 @@ before dispatch with a typed reason.
 
 ### 9.2 Configuration, secrets and network egress
 
-| Item | Evidence | First path |
+| Item | Evidence | Dev experiment |
 | --- | --- | --- |
 | Config keys overridable by environment | [config/base.rs#L773-L775](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/base.rs#L773-L775) | Environment allowlist (§6.1) |
 | Extra config files via `GOOSE_ADDITIONAL_CONFIG_FILES`; system config `/etc/goose/config.yaml` | [#L157-L179](https://github.com/aaif-goose/goose/blob/66a0e6ce7c1cbe7da735779adcbf2035144f2906/crates/goose/src/config/base.rs#L157-L179) | Variable not passed; `no_system_config`; `config_matches_generated` |
@@ -628,7 +628,7 @@ binary is admitted. OS-level containment and egress enforcement are #520.
 
 A pinned Python venv or a separate Rust binary separates dependencies. It does not restrict file,
 network or process access. Every environment record carries `isolation.requested` and
-`isolation.effective`; the first path is `host-process` and PuPu shows that. A definition that requests
+`isolation.effective`; the dev experiment is `host-process` and PuPu shows that. A definition that requests
 isolation the backend cannot provide is refused, not downgraded. The vfkit lab results in
 [validation.md](validation.md) stay lab evidence, not a production backend.
 
