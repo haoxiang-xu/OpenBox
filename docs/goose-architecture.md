@@ -733,19 +733,18 @@ Step C does not start until A and B pass on the same artifacts. A changed artifa
 ## 15. Owner decisions
 
 The earlier D1–D5 were framed as production choices for v0.2.1 (Default on Goose, Goose mode, real
-model run, mid-run messages, hooks pool). The owner's dev-only direction **withdraws that framing**:
-none of them is an approved production plan, and no current feature changes. What remains is how
-the dev experiment behaves:
+model run, mid-run messages, hooks pool). The owner answered them by choosing dev-only validation,
+so that framing is **withdrawn**: none is an approved production plan, no current feature changes,
+and the same questions are not asked again. Within the approved dev scope #522 uses a conservative
+configuration (details in `goose-522-readiness.md`):
 
-1. **Default in dev mode.** The original Default stays as it is for everyone. Whether the dev
-   experiment offers a Goose agent without Explore is a dev-scope question Codex has put to the
-   owner; until answered, the dev slice uses a plain single-Agent Builder definition.
-2. **Goose mode in dev mode.** Proposed: `approve` with Host auto-answers (§6.7) and the user's
-   decision at the OpenBox core. Pending the owner's confirmation.
-3. **Real-model run (§13 step C).** Provider, model and budget are decided separately after steps A
-   and B pass; nothing here authorizes a model run.
-4. **Mid-run messages and hooks** affect only the dev experiment (queue only; hooks pool refused in
-   dev mode). Normal chat FYI/BTW and Builder hooks keep working on their current route.
+1. **Agent:** a plain experimental single-Agent Builder definition; the original Default is untouched.
+2. **Goose mode:** `approve` with the Host's one-shot guard (§6.7) and the real user decision at the
+   OpenBox core.
+3. **Real-model run (§13 step C):** provider, model and budget are decided in a later authorized
+   window after steps A and B pass; nothing here authorizes a model run.
+4. **Mid-run messages and hooks:** queue only, and the hooks pool is refused, both only inside the dev
+   experiment. Normal chat FYI/BTW and Builder hooks keep working on their current route.
 
 ## 16. Planned contracts
 
