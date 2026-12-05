@@ -44,7 +44,52 @@ pub const GOOSE_BINARY_SHA256: &str =
     "87dce2da28a0bfc5f3bba51c41469c57d2cecddc1f61da4b924ed7fceb281732";
 /// Named provider allowlist for the dev experiment (API key only).
 pub const PROVIDER_ALLOWLIST: &[&str] = &["openai", "anthropic"];
-const OFFLINE_PROFILE: &str = "(version 1) (allow default) (deny network*) (allow network-outbound (remote ip \"localhost:*\"))";
+/// Offline sandbox: no network at all except the two loopback ports Goose needs
+/// (the provider and the OpenBox gateway). Any other local service, a redirect
+/// to another port, and every non-loopback address are refused by the kernel.
+fn offline_profile(provider_port: u16, gateway_port: u16) -> String {
+    format!(
+        "(version 1) (allow default) (deny network*) \
+         (allow network-outbound (remote ip \"localhost:{provider_port}\")) \
+         (allow network-outbound (remote ip \"localhost:{gateway_port}\"))"
+    )
+}
+
+/// The port of a URL that is exactly `http://127.0.0.1:<port>[/...]`.
+pub fn loopback_port(url: &str) -> Option<u16> {
+    let rest = url.strip_prefix("http://127.0.0.1:")?;
+    let port = rest.split('/').next()?;
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port.parse().ok().filter(|p| *p != 0)
+}
+
+/// A relative provider path such as `v1/chat/completions`: lowercase letters,
+/// digits, `/ _ . -` only, no `:`, no `..`, not starting with `/`.
+pub fn is_relative_base_path(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 128
+        && !p.starts_with('/')
+        && !p.contains("..")
+        && p.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_.-".contains(&b))
+}
+
+/// The final provider URL Goose will request, from the checked host and base
+/// path, and whether its origin is exactly the checked host's.
+pub fn provider_target(host: &str, base_path: Option<&str>) -> Option<String> {
+    let port = loopback_port(host)?;
+    if host != format!("http://127.0.0.1:{port}") {
+        return None;
+    }
+    let path = base_path.unwrap_or("v1/chat/completions");
+    if !is_relative_base_path(path) {
+        return None;
+    }
+    let target = format!("{host}/{path}");
+    (loopback_port(&target) == Some(port)).then_some(target)
+}
 const GENERATED_CONFIG: &str = "GOOSE_MODE: approve\nGOOSE_TELEMETRY_ENABLED: false\nextensions:\n  developer:\n    enabled: false\n    type: builtin\n    name: developer\n";
 /// Tools Goose offers the model that are not extensions and cannot be turned
 /// off by configuration at 66a0e6c: `load_skill` (always registered by
@@ -176,17 +221,6 @@ pub struct Goose {
     last_preflight: std::sync::Mutex<Value>,
 }
 
-/// A relative provider path such as `v1/chat/completions`: lowercase letters,
-/// digits, `/ _ . -` only, no `:`, no `..`, not starting with `/`.
-pub fn is_relative_base_path(p: &str) -> bool {
-    !p.is_empty()
-        && p.len() <= 128
-        && !p.starts_with('/')
-        && !p.contains("..")
-        && p.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_.-".contains(&b))
-}
-
 /// Every folder Goose reads skills or plugins from, for a start dir and home.
 pub fn skill_and_plugin_dirs(start_dir: &Path, home: &Path) -> Vec<PathBuf> {
     vec![
@@ -206,14 +240,19 @@ pub fn skill_and_plugin_dirs(start_dir: &Path, home: &Path) -> Vec<PathBuf> {
 /// skill and plugin folders, so a skill or plugin written there mid-turn (by a
 /// same-user process outside OpenBox) is never read by Goose even between the
 /// per-prompt checks.
-fn sandbox_profile(start_dir: &Path, home: &Path) -> Result<String, Refusal> {
+fn sandbox_profile(
+    start_dir: &Path,
+    home: &Path,
+    provider_port: u16,
+    gateway_port: u16,
+) -> Result<String, Refusal> {
     let start = start_dir
         .canonicalize()
         .map_err(|e| refuse("goose_unavailable", e.to_string()))?;
     let home = home
         .canonicalize()
         .map_err(|e| refuse("goose_unavailable", e.to_string()))?;
-    let mut profile = OFFLINE_PROFILE.to_owned();
+    let mut profile = offline_profile(provider_port, gateway_port);
     for d in skill_and_plugin_dirs(&start, &home) {
         let d = d.to_string_lossy();
         if d.contains('"') || d.contains('\\') {
@@ -277,7 +316,13 @@ impl Goose {
                 "only the offline, network-sandboxed mode is available",
             ));
         }
-        if !is_loopback_host(&spec.provider.host) {
+        // The provider's final target must keep the checked origin: a base_path
+        // that is itself a URL (Goose joins it over the host) or climbs out is
+        // refused. Redirects to anything but the provider and gateway ports are
+        // blocked by the network sandbox.
+        if !is_loopback_host(&spec.provider.host)
+            || provider_target(&spec.provider.host, spec.provider.base_path.as_deref()).is_none()
+        {
             return Err(refuse(
                 "real_provider_not_authorized",
                 "offline mode accepts only a loopback provider host",
@@ -343,8 +388,17 @@ impl Goose {
             .map_err(|e| refuse("goose_unavailable", e.to_string()))?;
         let mut cmd = if spec.offline {
             let mut c = Command::new("/usr/bin/sandbox-exec");
+            let (Some(pp), Some(gp)) = (
+                loopback_port(&spec.provider.host),
+                loopback_port(&spec.gateway_url),
+            ) else {
+                return Err(refuse(
+                    "real_provider_not_authorized",
+                    "provider and gateway must be loopback URLs",
+                ));
+            };
             c.arg("-p")
-                .arg(sandbox_profile(&start_dir, &home)?)
+                .arg(sandbox_profile(&start_dir, &home, pp, gp)?)
                 .arg(&spec.binary);
             c
         } else {

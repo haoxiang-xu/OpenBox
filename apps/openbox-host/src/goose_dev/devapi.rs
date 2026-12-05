@@ -110,7 +110,9 @@ struct Run {
     attempt_id: String,
     status: String,
     refusal: Option<Refusal>,
-    first_record: usize,
+    /// Every invocation is attributed to exactly one run: the gateway records
+    /// this key as the caller of each call made while the run is active.
+    caller_key: String,
     text_offset: usize,
     user_text: String,
     output: Option<String>,
@@ -206,7 +208,11 @@ impl Dev {
         let runs = self.runs.lock().expect("runs");
         let r = runs.get(run_id)?;
         let records = self.core.records();
-        let mine: Vec<_> = records.iter().skip(r.first_record).cloned().collect();
+        let mine: Vec<_> = records
+            .iter()
+            .filter(|x| x.caller.id == r.caller_key)
+            .cloned()
+            .collect();
         let pending = mine
             .iter()
             .find(|x| x.approval.as_ref().is_some_and(|a| a.decision == "pending"))
@@ -412,7 +418,7 @@ async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) 
             }
         }
     }
-    let first_record = d.core.records().len();
+    let caller_key = format!("{}/{}/{}", b.session_id, b.run_id, attempt_id);
     d.runs.lock().expect("runs").insert(
         b.run_id.clone(),
         Run {
@@ -426,7 +432,7 @@ async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) 
                 "starting".into()
             },
             refusal: refusal.clone(),
-            first_record,
+            caller_key,
             text_offset: 0,
             user_text: text.clone(),
             output: None,
@@ -537,6 +543,7 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
         // The tool restriction stays until the next session is opened: a
         // Builder session stays open after its run, so lifting it here would
         // widen what that session could reach.
+        d.gateway.set_caller(None);
         *d.active.lock().expect("active") = None;
     };
     let budget = match &job {
@@ -589,6 +596,13 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
         r.status = "running".into();
         r.text_offset = offset;
     });
+    let key = d
+        .runs
+        .lock()
+        .expect("runs")
+        .get(&run_id)
+        .map(|r| r.caller_key.clone());
+    d.gateway.set_caller(key);
     let result = goose.prompt(&text).await;
     let all = goose.observed()["assistant_text"]
         .as_str()
@@ -635,7 +649,7 @@ async fn respond(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes
         "deny" => Decision::Deny,
         _ => return bad(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
     };
-    let first = {
+    let key = {
         let runs = d.runs.lock().expect("runs");
         match runs.get(&b.run_id) {
             Some(r)
@@ -643,15 +657,18 @@ async fn respond(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes
                     && r.session_id == b.session_id
                     && r.attempt_id == b.attempt_id =>
             {
-                r.first_record
+                r.caller_key.clone()
             }
             _ => return bad(StatusCode::CONFLICT, "approval_foreign"),
         }
     };
-    let Some(rec) = d.core.records().into_iter().skip(first).find(|r| {
-        r.approval
-            .as_ref()
-            .is_some_and(|a| a.approval_id == b.interaction_id)
+    // Only an approval of an invocation attributed to this run can be answered
+    // with this run's identity.
+    let Some(rec) = d.core.records().into_iter().find(|r| {
+        r.caller.id == key
+            && r.approval
+                .as_ref()
+                .is_some_and(|a| a.approval_id == b.interaction_id)
     }) else {
         return bad(StatusCode::CONFLICT, "approval_foreign");
     };
@@ -671,20 +688,23 @@ async fn respond(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes
 
 async fn cancel(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) -> Response {
     let b: RunRef = guard!(d, h, raw, RunRef);
-    let first = {
+    let key = {
         let runs = d.runs.lock().expect("runs");
         match runs.get(&b.run_id) {
             Some(r) if r.session_id == b.session_id && b.profile_id == d.cfg.profile_id => {
-                r.first_record
+                r.caller_key.clone()
             }
             _ => return bad(StatusCode::NOT_FOUND, "unknown_run"),
         }
     };
-    if let Some(g) = d.goose.lock().await.clone() {
+    // Stop the shared Goose turn only when this run is the active one; a
+    // finished run's cancel must not stop another run.
+    let active = d.active.lock().expect("active").as_deref() == Some(b.run_id.as_str());
+    if active && let Some(g) = d.goose.lock().await.clone() {
         g.cancel().await;
     }
-    for r in d.core.records().into_iter().skip(first) {
-        if r.outcome.is_none() {
+    for r in d.core.records() {
+        if r.caller.id == key && r.outcome.is_none() {
             d.core.cancel(&r.invocation_id);
         }
     }
@@ -806,6 +826,8 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
         Some(pairing.clone()),
     )
     .await?;
+    // No run is active yet: Goose calls are refused until a run starts.
+    gateway.set_caller(None);
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let authority = listener.local_addr()?.to_string();
     let dev = Arc::new(Dev {

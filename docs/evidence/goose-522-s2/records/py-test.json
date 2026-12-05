@@ -1,11 +1,11 @@
 {
   "closure": {
-    "closure_sha256": "49cd026ce547460334897a6483304e826b200d3ce7b0904a73e5d261d24cbb8a",
+    "closure_sha256": "044785b8f41ad37dbef1032e5fd33f54f4f530900d0fb25abbefec1b6cea2936",
     "lock_kind": "uv.lock",
     "lock_sha256": "671010697d5e3449ba19a4853bf184840c6ddd7d1a11c565808b968ca95a0813"
   },
   "entrypoint": [
-    "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g6/envs/py/venv/bin/python",
+    "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/envs/py/venv/bin/python",
     "-I",
     "-m",
     "openbox_py_worker"
@@ -20,7 +20,7 @@
   },
   "language": "python",
   "platform": "darwin-arm64",
-  "revision": "sha256:828bb202bf1b2558ddcc9b5f8140f2e67fa935f9b5a694cc20ed07505a922ecb",
+  "revision": "sha256:0b91edf6975b1d82e8d6d3edbc822f6a4a342a8e7f05a29602e0d04ed4505da5",
   "runtime": {
     "executable_sha256": "c11e68dd69e6b98e7475cc8b5801327ce3a924123ac06b2ccbeb8cbba33849cf",
     "python": "3.12.10"

@@ -12,6 +12,7 @@ Script (one step per request, in order):
                                                  of the JSON in the last tool message
   {"calls": [{"tool": ..., "arguments": ...}, ...]} -> several tool calls in one response
   {"text": "..."}                             -> a final assistant message
+  {"redirect": "<url>"}                       -> HTTP 307 to <url> (tests that Goose cannot follow it)
 
 Usage as a library: `server = create(script)`; `server.serve_forever()` in a thread;
 `server.requests` is the list of recorded bodies. Binds 127.0.0.1 only.
@@ -91,6 +92,12 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if srv.delay:
             time.sleep(srv.delay)
+        if 0 <= index < len(srv.script) and "redirect" in srv.script[index]:
+            self.send_response(307)
+            self.send_header("Location", srv.script[index]["redirect"])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if index < 0:
             step = {"text": "Fixture title"}
         elif index >= len(srv.script):
