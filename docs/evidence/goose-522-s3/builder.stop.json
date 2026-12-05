@@ -1,0 +1,288 @@
+{
+  "exits": [
+    {
+      "exit": "exited",
+      "pid": 93246,
+      "role": "goose"
+    },
+    {
+      "environment_id": "env.python.core",
+      "exit": "exited",
+      "pid": 93067,
+      "role": "worker"
+    },
+    {
+      "environment_id": "env.rust.core",
+      "exit": "exited",
+      "pid": 93072,
+      "role": "worker"
+    }
+  ],
+  "goose_observed": {
+    "assistant_text": "Done: the hash is in notes/hash.txt.The write was denied, so nothing was written.fixture: tool write not offered exactly once; offered ['load_skill', 'openbox__read']write is not availableok",
+    "available_commands": [
+      "prompts",
+      "prompt",
+      "compact",
+      "clear",
+      "skills",
+      "doctor",
+      "goal",
+      "grind",
+      "status",
+      "goose-doc-guide",
+      "web-search"
+    ],
+    "first_preflight": [
+      {
+        "check": "developer_absent",
+        "detail": [
+          "openbox"
+        ],
+        "pass": true
+      },
+      {
+        "check": "extensions_equal_gateway",
+        "detail": [
+          "openbox"
+        ],
+        "pass": true
+      },
+      {
+        "check": "tools_all_gateway",
+        "detail": [
+          "openbox__file_sha256",
+          "openbox__read",
+          "openbox__write"
+        ],
+        "pass": true
+      },
+      {
+        "check": "permission_store_empty",
+        "detail": false,
+        "pass": true
+      },
+      {
+        "check": "no_plugins",
+        "detail": [
+          "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/start/.agents/plugins",
+          "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/home/.agents/plugins"
+        ],
+        "pass": true
+      },
+      {
+        "check": "no_skills",
+        "detail": {
+          "checked": [
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/start/.agents/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/start/.goose/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/start/.claude/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/home/.agents/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/home/config/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/home/.claude/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/home/.config/agents/skills"
+          ],
+          "non_empty": []
+        },
+        "pass": true
+      },
+      {
+        "check": "config_matches_generated",
+        "detail": {
+          "GOOSE_MODE": "approve",
+          "GOOSE_MODEL": "gpt-4o",
+          "GOOSE_PROVIDER": "openai",
+          "developer_enabled": false,
+          "file_matches_generated": true
+        },
+        "pass": true
+      },
+      {
+        "check": "no_slash_commands",
+        "detail": null,
+        "pass": true
+      },
+      {
+        "check": "mode_is_approve",
+        "detail": "approve",
+        "pass": true
+      },
+      {
+        "check": "provider_allowlisted",
+        "detail": "openai",
+        "pass": true
+      },
+      {
+        "check": "no_system_config",
+        "detail": "/etc/goose/config.yaml",
+        "pass": true
+      },
+      {
+        "check": "no_custom_providers",
+        "detail": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/home/config/custom_providers",
+        "pass": true
+      },
+      {
+        "check": "budget_effective",
+        "detail": {
+          "GOOSE_CONTEXT_LIMIT": 1047576,
+          "GOOSE_MAX_TOKENS": 512,
+          "confirmed_by": "wire capture"
+        },
+        "pass": true
+      }
+    ],
+    "permissions": [
+      {
+        "answer": "allow_once",
+        "tool": "openbox__file_sha256",
+        "tool_call_id": "call_fixture_0_0"
+      },
+      {
+        "answer": "allow_once",
+        "tool": "openbox__write",
+        "tool_call_id": "call_fixture_1_0"
+      },
+      {
+        "answer": "allow_once",
+        "tool": "openbox__write",
+        "tool_call_id": "call_fixture_3_0"
+      }
+    ],
+    "tool_calls": [
+      {
+        "arguments_sha256": "e9705078211f44bd50f53e3ac2cefd3af5e0d69d1d1cf2172653506baf34045a",
+        "tool": "openbox__file_sha256",
+        "tool_call_id": "call_fixture_0_0"
+      },
+      {
+        "arguments_sha256": "ec00fca8e51a4d0bc972fdf0ccad231d72b1c7aaf31accb86b79885535e93943",
+        "tool": "openbox__write",
+        "tool_call_id": "call_fixture_1_0"
+      },
+      {
+        "arguments_sha256": "08884f6694c3e2ead73c84cff47cb58b939148a0b847f3c721da9817c46ba61e",
+        "tool": "openbox__write",
+        "tool_call_id": "call_fixture_3_0"
+      }
+    ],
+    "updates": 47
+  },
+  "records": [
+    {
+      "admitted_at": "1796507727.213",
+      "approval": {
+        "approval_id": "57e87642cf21e184e511449ceefdb34d",
+        "arguments_sha256": "e9705078211f44bd50f53e3ac2cefd3af5e0d69d1d1cf2172653506baf34045a",
+        "decided_at": "1796507727.252",
+        "decision": "approved",
+        "expires_at": "1796507787.219",
+        "requested_at": "1796507727.219"
+      },
+      "arguments_sha256": "e9705078211f44bd50f53e3ac2cefd3af5e0d69d1d1cf2172653506baf34045a",
+      "binding_generation": 1,
+      "binding_id": "dev-profile-s2-binding",
+      "binding_rev": "dev-profile-s2-g1",
+      "caller": {
+        "id": "goose-dev-session",
+        "kind": "goose_gateway"
+      },
+      "dispatch": {
+        "intent_written_at": "1796507727.256",
+        "sent": true
+      },
+      "env_rev": "sha256:4197f0a69139fefae8b285040d30e44f44fe7c7e87083e71acd80eaeb2a3e298",
+      "environment_id": "env.rust.core",
+      "goose_call_id": "call_fixture_0_0",
+      "invocation_id": "d378d01abe2b37a463f6bb3fc1c92aa2",
+      "late": false,
+      "outcome": {
+        "error": null,
+        "recorded_at": "1796507727.265",
+        "result_sha256": "5e1870bf64ce4c6061e8470c2e77fca7f69885ab74abdf176d770120a50b498a",
+        "status": "completed"
+      },
+      "policy": "needs_approval",
+      "policy_rev": "policy-s2",
+      "schema": "openbox.invocation.v1",
+      "tool": "file_sha256"
+    },
+    {
+      "admitted_at": "1796507727.277",
+      "approval": {
+        "approval_id": "7c2a05951700b04247cdb77d1876be5c",
+        "arguments_sha256": "ec00fca8e51a4d0bc972fdf0ccad231d72b1c7aaf31accb86b79885535e93943",
+        "decided_at": "1796507727.358",
+        "decision": "approved",
+        "expires_at": "1796507787.282",
+        "requested_at": "1796507727.282"
+      },
+      "arguments_sha256": "ec00fca8e51a4d0bc972fdf0ccad231d72b1c7aaf31accb86b79885535e93943",
+      "binding_generation": 1,
+      "binding_id": "dev-profile-s2-binding",
+      "binding_rev": "dev-profile-s2-g1",
+      "caller": {
+        "id": "goose-dev-session",
+        "kind": "goose_gateway"
+      },
+      "dispatch": {
+        "intent_written_at": "1796507727.363",
+        "sent": true
+      },
+      "env_rev": "sha256:b1f3e55ceaff11be4d245a8bf8b112235da82bdf1c9db7a1a2dd58e89dfdd590",
+      "environment_id": "env.python.core",
+      "goose_call_id": "call_fixture_1_0",
+      "invocation_id": "b14412a1f28c8247692f2f9c3518d0ca",
+      "late": false,
+      "outcome": {
+        "error": null,
+        "recorded_at": "1796507727.374",
+        "result_sha256": "48d8959997c36289a01cec7137f4aeaf1c80a3274dc194633df8bb6c0b953b90",
+        "status": "completed"
+      },
+      "policy": "needs_approval",
+      "policy_rev": "policy-s2",
+      "schema": "openbox.invocation.v1",
+      "tool": "write"
+    },
+    {
+      "admitted_at": "1796507727.481",
+      "approval": {
+        "approval_id": "5eed4ce200760cae62f505c2c46e2f2b",
+        "arguments_sha256": "08884f6694c3e2ead73c84cff47cb58b939148a0b847f3c721da9817c46ba61e",
+        "decided_at": "1796507727.573",
+        "decision": "denied",
+        "expires_at": "1796507787.486",
+        "requested_at": "1796507727.486"
+      },
+      "arguments_sha256": "08884f6694c3e2ead73c84cff47cb58b939148a0b847f3c721da9817c46ba61e",
+      "binding_generation": 1,
+      "binding_id": "dev-profile-s2-binding",
+      "binding_rev": "dev-profile-s2-g1",
+      "caller": {
+        "id": "goose-dev-session",
+        "kind": "goose_gateway"
+      },
+      "dispatch": null,
+      "env_rev": "sha256:b1f3e55ceaff11be4d245a8bf8b112235da82bdf1c9db7a1a2dd58e89dfdd590",
+      "environment_id": "env.python.core",
+      "goose_call_id": "call_fixture_3_0",
+      "invocation_id": "136d5ae4ec71b72af7ed359d4fa3fbd4",
+      "late": false,
+      "outcome": {
+        "error": {
+          "code": "denied",
+          "message": "denied by the user"
+        },
+        "recorded_at": "1796507727.578",
+        "result_sha256": null,
+        "status": "denied"
+      },
+      "policy": "needs_approval",
+      "policy_rev": "policy-s2",
+      "schema": "openbox.invocation.v1",
+      "tool": "write"
+    }
+  ],
+  "schema": "openbox.goose_dev.stop.v1"
+}

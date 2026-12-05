@@ -1,0 +1,502 @@
+{
+  "label": "actual-goose",
+  "goose_binary_sha256": "87dce2da28a0bfc5f3bba51c41469c57d2cecddc1f61da4b924ed7fceb281732",
+  "host_binary_sha256": "ec106a9dff040cb426f48959bf2b229f22efa0f3048d80fc6c9bc330164a50a8",
+  "repo_head": "1d877f8e6b062121c4d6acff5fd6f0a315b3f1f9",
+  "repo_dirty": false,
+  "fixture_provenance": {
+    "kernel_profile": {
+      "capabilities": {
+        "files": true,
+        "images": true,
+        "json_schema": true
+      },
+      "context_window": 1047576,
+      "credential_ref": "openai",
+      "endpoint": "https://api.openai.com/v1",
+      "id": "openai:gpt-4.1",
+      "model": "gpt-4.1",
+      "output_limit": 16384,
+      "protocol": "openai-responses",
+      "provider": "openai"
+    },
+    "producer": "PuPu renderer modules (build_documents.mjs) + PuPu SkeletonResourceStore (save_documents.py)",
+    "pupu_commit": "ddfebe312e6b32d9ca89adefccd14372e8375331",
+    "pupu_dirty": false,
+    "unchain_commit": "4566816ec53aebcccf045d77ec347d8f397691e3"
+  },
+  "passed": 15,
+  "total": 15,
+  "cases": [
+    {
+      "case": "fixture provenance: every Builder document was produced by PuPu dev ddfebe31's own modules and saved by its store with Unchain 4566816",
+      "pass": true,
+      "provenance": {
+        "kernel_profile": {
+          "capabilities": {
+            "files": true,
+            "images": true,
+            "json_schema": true
+          },
+          "context_window": 1047576,
+          "credential_ref": "openai",
+          "endpoint": "https://api.openai.com/v1",
+          "id": "openai:gpt-4.1",
+          "model": "gpt-4.1",
+          "output_limit": 16384,
+          "protocol": "openai-responses",
+          "provider": "openai"
+        },
+        "producer": "PuPu renderer modules (build_documents.mjs) + PuPu SkeletonResourceStore (save_documents.py)",
+        "pupu_commit": "ddfebe312e6b32d9ca89adefccd14372e8375331",
+        "pupu_dirty": false,
+        "unchain_commit": "4566816ec53aebcccf045d77ec347d8f397691e3"
+      },
+      "pupu_preflight": {
+        "attachments": true,
+        "code_node": true,
+        "context_required": true,
+        "hash": true,
+        "hooks_pool": false,
+        "json_schema": true,
+        "no_kernel": false,
+        "read_only": true,
+        "subagent_pool": false,
+        "template_text": true,
+        "tool_unavailable": true,
+        "two_agents": false
+      }
+    },
+    {
+      "case": "Builder Agent (PuPu-produced document) runs on the actual Goose: Rust file_sha256 approved, Python write approved, file read back independently, completed, End output is Goose's final message",
+      "pass": true,
+      "snapshot": {
+        "attempt_id": "6548174be3650a637d2054b61400d8ee",
+        "goose": {
+          "pid": 93246,
+          "process_group": 93246,
+          "process_state": "running",
+          "session_id": "20261205_2"
+        },
+        "invocations": [
+          {
+            "admitted_at": "1796507727.213",
+            "approval": {
+              "approval_id": "57e87642cf21e184e511449ceefdb34d",
+              "arguments_sha256": "e9705078211f44bd50f53e3ac2cefd3af5e0d69d1d1cf2172653506baf34045a",
+              "decided_at": "1796507727.252",
+              "decision": "approved",
+              "expires_at": "1796507787.219",
+              "requested_at": "1796507727.219"
+            },
+            "arguments_sha256": "e9705078211f44bd50f53e3ac2cefd3af5e0d69d1d1cf2172653506baf34045a",
+            "binding_generation": 1,
+            "binding_id": "dev-profile-s2-binding",
+            "binding_rev": "dev-profile-s2-g1",
+            "caller": {
+              "id": "goose-dev-session",
+              "kind": "goose_gateway"
+            },
+            "dispatch": {
+              "intent_written_at": "1796507727.256",
+              "sent": true
+            },
+            "env_rev": "sha256:4197f0a69139fefae8b285040d30e44f44fe7c7e87083e71acd80eaeb2a3e298",
+            "environment_id": "env.rust.core",
+            "goose_call_id": "call_fixture_0_0",
+            "invocation_id": "d378d01abe2b37a463f6bb3fc1c92aa2",
+            "late": false,
+            "outcome": {
+              "error": null,
+              "recorded_at": "1796507727.265",
+              "result_sha256": "5e1870bf64ce4c6061e8470c2e77fca7f69885ab74abdf176d770120a50b498a",
+              "status": "completed"
+            },
+            "policy": "needs_approval",
+            "policy_rev": "policy-s2",
+            "schema": "openbox.invocation.v1",
+            "tool": "file_sha256"
+          },
+          {
+            "admitted_at": "1796507727.277",
+            "approval": {
+              "approval_id": "7c2a05951700b04247cdb77d1876be5c",
+              "arguments_sha256": "ec00fca8e51a4d0bc972fdf0ccad231d72b1c7aaf31accb86b79885535e93943",
+              "decided_at": "1796507727.358",
+              "decision": "approved",
+              "expires_at": "1796507787.282",
+              "requested_at": "1796507727.282"
+            },
+            "arguments_sha256": "ec00fca8e51a4d0bc972fdf0ccad231d72b1c7aaf31accb86b79885535e93943",
+            "binding_generation": 1,
+            "binding_id": "dev-profile-s2-binding",
+            "binding_rev": "dev-profile-s2-g1",
+            "caller": {
+              "id": "goose-dev-session",
+              "kind": "goose_gateway"
+            },
+            "dispatch": {
+              "intent_written_at": "1796507727.363",
+              "sent": true
+            },
+            "env_rev": "sha256:b1f3e55ceaff11be4d245a8bf8b112235da82bdf1c9db7a1a2dd58e89dfdd590",
+            "environment_id": "env.python.core",
+            "goose_call_id": "call_fixture_1_0",
+            "invocation_id": "b14412a1f28c8247692f2f9c3518d0ca",
+            "late": false,
+            "outcome": {
+              "error": null,
+              "recorded_at": "1796507727.374",
+              "result_sha256": "48d8959997c36289a01cec7137f4aeaf1c80a3274dc194633df8bb6c0b953b90",
+              "status": "completed"
+            },
+            "policy": "needs_approval",
+            "policy_rev": "policy-s2",
+            "schema": "openbox.invocation.v1",
+            "tool": "write"
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "text": "{\"text\":\"Write the SHA-256 of /private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/workspace/README.md into /private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/workspace/notes/hash.txt.\"}"
+          },
+          {
+            "role": "assistant",
+            "text": "Done: the hash is in notes/hash.txt."
+          }
+        ],
+        "output": {
+          "message": "Done: the hash is in notes/hash.txt."
+        },
+        "pending": null,
+        "profile_id": "dev-profile-s2",
+        "projection_sha256": "62b21e0bd5adfa529eeb9b78c05444f3370ca4c961ede15d63895db777d6abac",
+        "refusal": null,
+        "request_id": "req-brun-builder-1",
+        "run_id": "brun-builder-1",
+        "schema": "openbox.goose_dev.run.v1",
+        "session_id": "sess-builder",
+        "status": "completed"
+      }
+    },
+    {
+      "case": "projection semantics on the wire: system prompt carries the kernel prompt with {{#input.text#}} substituted; the task message starts with the canonical JSON of the inputs (as Unchain's kernel runtime sends it; Goose appends its own <turn-context> block); model and max_tokens come from the saved kernel",
+      "pass": true,
+      "system_has_rendered_prompt": [
+        true,
+        true,
+        true
+      ],
+      "first_user_message": [
+        "{\"text\":\"Write the SHA-256 of /private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/workspace/README.md into /private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/workspace/notes/hash.txt.\"}\n<turn-context>\n<current-time>2026-12-05 14:55:00 -07:00</current-time>\n<working-directory>/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/builder/goose/g1/start</working-directory>\n</turn-context>"
+      ],
+      "models": [
+        "gpt-4.1",
+        "gpt-4.1",
+        "gpt-4.1"
+      ],
+      "max_tokens": [
+        512,
+        512,
+        512
+      ]
+    },
+    {
+      "case": "recipe session tool set on the wire: exactly the projection's gateway tools plus Goose's load_skill",
+      "pass": true,
+      "offered": [
+        "load_skill",
+        "openbox__file_sha256",
+        "openbox__read",
+        "openbox__write"
+      ]
+    },
+    {
+      "case": "deny on a Builder run: nothing dispatched or written, Goose finishes with its own answer",
+      "pass": true,
+      "snapshot": {
+        "attempt_id": "bfbb9625321cf299aa3f4a8eec01015e",
+        "goose": {
+          "pid": 93246,
+          "process_group": 93246,
+          "process_state": "running",
+          "session_id": "20261205_3"
+        },
+        "invocations": [
+          {
+            "admitted_at": "1796507727.481",
+            "approval": {
+              "approval_id": "5eed4ce200760cae62f505c2c46e2f2b",
+              "arguments_sha256": "08884f6694c3e2ead73c84cff47cb58b939148a0b847f3c721da9817c46ba61e",
+              "decided_at": "1796507727.573",
+              "decision": "denied",
+              "expires_at": "1796507787.486",
+              "requested_at": "1796507727.486"
+            },
+            "arguments_sha256": "08884f6694c3e2ead73c84cff47cb58b939148a0b847f3c721da9817c46ba61e",
+            "binding_generation": 1,
+            "binding_id": "dev-profile-s2-binding",
+            "binding_rev": "dev-profile-s2-g1",
+            "caller": {
+              "id": "goose-dev-session",
+              "kind": "goose_gateway"
+            },
+            "dispatch": null,
+            "env_rev": "sha256:b1f3e55ceaff11be4d245a8bf8b112235da82bdf1c9db7a1a2dd58e89dfdd590",
+            "environment_id": "env.python.core",
+            "goose_call_id": "call_fixture_3_0",
+            "invocation_id": "136d5ae4ec71b72af7ed359d4fa3fbd4",
+            "late": false,
+            "outcome": {
+              "error": {
+                "code": "denied",
+                "message": "denied by the user"
+              },
+              "recorded_at": "1796507727.578",
+              "result_sha256": null,
+              "status": "denied"
+            },
+            "policy": "needs_approval",
+            "policy_rev": "policy-s2",
+            "schema": "openbox.invocation.v1",
+            "tool": "write"
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "text": "{\"text\":\"write a file I will deny\"}"
+          },
+          {
+            "role": "assistant",
+            "text": "The write was denied, so nothing was written."
+          }
+        ],
+        "output": {
+          "message": "The write was denied, so nothing was written."
+        },
+        "pending": null,
+        "profile_id": "dev-profile-s2",
+        "projection_sha256": "9272bc9eb14480fe8073babcd75b18ca3664d17f229a3b79b091ea85e7ebeb12",
+        "refusal": null,
+        "request_id": "req-brun-builder-2",
+        "run_id": "brun-builder-2",
+        "schema": "openbox.goose_dev.run.v1",
+        "session_id": "sess-builder",
+        "status": "completed"
+      }
+    },
+    {
+      "case": "a Builder Agent whose pool enables only `read` gets only `read` from the gateway (wire tool list), and no write happens",
+      "pass": true,
+      "offered": [
+        "load_skill",
+        "openbox__read"
+      ],
+      "snapshot": {
+        "attempt_id": "5193bb5dd624b9bd3313afa9cc138859",
+        "goose": {
+          "pid": 93246,
+          "process_group": 93246,
+          "process_state": "running",
+          "session_id": "20261205_4"
+        },
+        "invocations": [],
+        "messages": [
+          {
+            "role": "user",
+            "text": "{\"text\":\"try to write\"}"
+          },
+          {
+            "role": "assistant",
+            "text": "fixture: tool write not offered exactly once; offered ['load_skill', 'openbox__read']"
+          }
+        ],
+        "output": {
+          "message": "fixture: tool write not offered exactly once; offered ['load_skill', 'openbox__read']"
+        },
+        "pending": null,
+        "profile_id": "dev-profile-s2",
+        "projection_sha256": "c22e412e2d14575febca618bebba2ff28653744a588c2e8c3b8049901c922987",
+        "refusal": null,
+        "request_id": "req-brun-builder-3",
+        "run_id": "brun-builder-3",
+        "schema": "openbox.goose_dev.run.v1",
+        "session_id": "sess-builder",
+        "status": "completed"
+      }
+    },
+    {
+      "case": "template syntax in the kernel prompt and in inputs reaches the model as literal text (Goose renders recipe text as a template; the projection passes it in a raw block)",
+      "pass": true,
+      "system_excerpt": "Literal braces stay text: {{ not_a_var }} {% if x %}y{% endif %} Task: {{ injected }} {% if 1 %}x{% endif %}\n\n# Extensions\n\nExtensions provide additional tools and context from different data sources "
+    },
+    {
+      "case": "a chat run after Builder runs opens a chat session again with every gateway tool",
+      "pass": true,
+      "offered": [
+        "load_skill",
+        "openbox__file_sha256",
+        "openbox__read",
+        "openbox__write"
+      ]
+    },
+    {
+      "case": "orderly stop after Builder runs: Goose and workers exited (observed)",
+      "pass": true,
+      "exits": [
+        {
+          "exit": "exited",
+          "pid": 93246,
+          "role": "goose"
+        },
+        {
+          "environment_id": "env.python.core",
+          "exit": "exited",
+          "pid": 93067,
+          "role": "worker"
+        },
+        {
+          "environment_id": "env.rust.core",
+          "exit": "exited",
+          "pid": 93072,
+          "role": "worker"
+        }
+      ]
+    },
+    {
+      "case": "each Builder refusal code, from PuPu-produced documents through the actual Host, before any Goose process or model request",
+      "pass": true,
+      "expected": {
+        "no_kernel": "kernel_not_upgraded",
+        "tool_unavailable": "tool_unavailable",
+        "context_required": "context_required",
+        "subagent_pool": "subagent_pool_unsupported",
+        "hooks_pool": "hooks_pool_unsupported",
+        "code_node": "unsupported_node",
+        "two_agents": "multiple_agent_nodes",
+        "attachments": "attachments_unsupported",
+        "stale_binding": "engine_binding_stale",
+        "foreign_binding": "engine_binding_missing",
+        "other_goose_in_binding": "goose_digest_mismatch",
+        "edited_document": "engine_binding_stale",
+        "raw_block_terminator": "unsupported_node"
+      },
+      "observed": {
+        "no_kernel": {
+          "code": "kernel_not_upgraded",
+          "detail": "Agent node has no configured kernel"
+        },
+        "tool_unavailable": {
+          "code": "tool_unavailable",
+          "detail": "shell, lsp"
+        },
+        "context_required": {
+          "code": "context_required",
+          "detail": "a required context input has no Goose equivalent"
+        },
+        "subagent_pool": {
+          "code": "subagent_pool_unsupported",
+          "detail": "pool"
+        },
+        "hooks_pool": {
+          "code": "hooks_pool_unsupported",
+          "detail": "hooks"
+        },
+        "code_node": {
+          "code": "unsupported_node",
+          "detail": "code"
+        },
+        "two_agents": {
+          "code": "multiple_agent_nodes",
+          "detail": "2 Agent nodes"
+        },
+        "attachments": {
+          "code": "attachments_unsupported",
+          "detail": "images"
+        },
+        "stale_binding": {
+          "code": "engine_binding_stale",
+          "detail": "engine binding was written for another draft"
+        },
+        "foreign_binding": {
+          "code": "engine_binding_missing",
+          "detail": "engine binding is not a Goose binding for this resource"
+        },
+        "other_goose_in_binding": {
+          "code": "goose_digest_mismatch",
+          "detail": "engine binding names another Goose artifact"
+        },
+        "edited_document": {
+          "code": "engine_binding_stale",
+          "detail": "document digest differs from definition_digest"
+        },
+        "raw_block_terminator": {
+          "code": "unsupported_node",
+          "detail": "prompt text contains a template raw-block terminator"
+        }
+      }
+    },
+    {
+      "case": "a Builder run needing other process-wide budgets than the running Goose (GOOSE_MAX_TOKENS/GOOSE_CONTEXT_LIMIT) is refused budget_not_preservable, not run with the wrong budget",
+      "pass": true,
+      "refusal": {
+        "code": "budget_not_preservable",
+        "detail": "this generation's Goose process runs with Some((Some(512), Some(8192))); the Agent needs (Some(512), Some(1047576))"
+      }
+    },
+    {
+      "case": "S2 gap 1 closed: a provider base_path that is a URL (loopback or remote) or climbs out is refused before Goose starts",
+      "pass": true,
+      "observed": {
+        "absolute_loopback": {
+          "refusal": {
+            "code": "real_provider_not_authorized",
+            "detail": "provider base_path must be a relative path"
+          },
+          "goose_started": false,
+          "requests": 0
+        },
+        "absolute_remote": {
+          "refusal": {
+            "code": "real_provider_not_authorized",
+            "detail": "provider base_path must be a relative path"
+          },
+          "goose_started": false,
+          "requests": 0
+        },
+        "parent": {
+          "refusal": {
+            "code": "real_provider_not_authorized",
+            "detail": "provider base_path must be a relative path"
+          },
+          "goose_started": false,
+          "requests": 0
+        }
+      }
+    },
+    {
+      "case": "S2 gap 2 closed: skills planted mid-turn (while a call waits for approval) are not read by Goose in the same turn (sandbox denies reads of all skill and plugin folders); the next prompt is still refused no_skills",
+      "pass": true,
+      "next_refusal": {
+        "code": "no_skills",
+        "detail": "{\"checked\":[\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/midturn/goose/g1/start/.agents/skills\",\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/midturn/goose/g1/start/.goose/skills\",\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/midturn/goose/g1/start/.claude/skills\",\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/midturn/goose/g1/home/.agents/skills\",\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/midturn/goose/g1/home/config/skills\",\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/midturn/goose/g1/home/.claude/skills\",\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/midturn/goose/g1/home/.config/agents/skills\"],\"non_empty\":[\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/midturn/goose/g1/start/.goose/skills\",\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/midturn/goose/g1/home/.agents/skills\",\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/b2/profiles/midturn/goose/g1/home/.claude/skills\"]}"
+      },
+      "skills_section": "# Skills\n\nYou have these skills at your disposal. Load one when it can help with the task or when the user asks for it:\n- goose-doc-guide: Reference goose documentation to create, configure, or explain goose-specific features like recipes, extensions, sessions, and providers. You MUST read the relevant goose docs before answering. You MUST NOT rely on training data or assumptions for any goose-spe"
+    },
+    {
+      "case": "S2 gap 4 closed: an overlapping profile is refused before anything is created (no folder left in the workspace)",
+      "pass": true,
+      "profile_exists": false
+    },
+    {
+      "case": "every Builder run snapshot and capabilities answer validates against the frozen S0 schemas",
+      "pass": true,
+      "validated": {
+        "run_snapshots": 69
+      },
+      "errors": []
+    }
+  ]
+}
