@@ -241,7 +241,7 @@ def main() -> None:
     h = DevHost(ctx, "main", prov)
     code, caps = h.post("/v1/dev/goose/capabilities", {})
     CAPABILITIES.append(caps)
-    case("capabilities: live instance answer names the pinned Goose and its verified digest, worker revisions, chat only, no real provider", code == 200 and caps["goose"]["verified"] is True and caps["goose"]["binary_sha256"] == goose_sha and caps["matrix"] == {"chat": True, "builder_single_agent": False} and caps["real_provider"] is False, capabilities=caps)
+    case("capabilities: live instance answer names the pinned Goose and its verified digest, worker revisions, chat and single-Agent Builder runs (S3), no real provider", code == 200 and caps["goose"]["verified"] is True and caps["goose"]["binary_sha256"] == goose_sha and caps["matrix"] == {"chat": True, "builder_single_agent": True} and caps["real_provider"] is False, capabilities=caps)
     snap = h.run("Write the SHA-256 of README.md into notes/hash.txt.")
     obs_stop = None
     recs = snap["invocations"]

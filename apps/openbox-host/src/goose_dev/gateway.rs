@@ -47,6 +47,9 @@ struct Gate {
     call_timeout: Duration,
     /// Goose tool-call IDs offered by the adapter; evidence only.
     pairing: Option<Arc<super::adapter::Pairing>>,
+    /// The current run's tool set (a Builder run serves only the tools its
+    /// projection names); `None` serves every tool of the binding.
+    allowed: Arc<std::sync::RwLock<Option<Vec<String>>>>,
 }
 
 pub struct Gateway {
@@ -73,6 +76,16 @@ fn authorized(h: &HeaderMap, g: &Gate) -> bool {
         && !h.contains_key("origin")
         && h.get_all("authorization").iter().count() == 1
         && h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&auth)
+}
+
+impl Gate {
+    fn permits(&self, tool: &str) -> bool {
+        self.allowed
+            .read()
+            .expect("allowed")
+            .as_ref()
+            .is_none_or(|set| set.iter().any(|t| t == tool))
+    }
 }
 
 fn rpc(id: &Value, result: Value) -> Response {
@@ -107,7 +120,7 @@ async fn mcp(State(g): State<Gate>, headers: HeaderMap, Json(v): Json<Value>) ->
         "ping" => rpc(&id, json!({})),
         "tools/list" => rpc(
             &id,
-            json!({"tools": g.core.tools().iter().map(|d| json!({
+            json!({"tools": g.core.tools().iter().filter(|d| g.permits(d["name"].as_str().unwrap_or(""))).map(|d| json!({
                 "name": d["name"], "description": d["description"], "inputSchema": d["input_schema"],
             })).collect::<Vec<_>>()}),
         ),
@@ -122,6 +135,9 @@ async fn mcp(State(g): State<Gate>, headers: HeaderMap, Json(v): Json<Value>) ->
                 return rpc_err(&id, -32602, "Invalid arguments");
             }
             let args = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if !g.permits(name) {
+                return rpc_err(&id, -32602, "Tool not available in this run");
+            }
             let caller = Caller {
                 kind: "goose_gateway".into(),
                 id: g.caller_id.to_string(),
@@ -353,6 +369,7 @@ impl Gateway {
             revoked: Arc::new(AtomicBool::new(false)),
             call_timeout,
             pairing,
+            allowed: Arc::new(std::sync::RwLock::new(None)),
         };
         let control = Gate {
             core,
@@ -364,6 +381,7 @@ impl Gateway {
             revoked: Arc::new(AtomicBool::new(false)),
             call_timeout,
             pairing: None,
+            allowed: Arc::new(std::sync::RwLock::new(None)),
         };
         let mcp_router = Router::new()
             .route("/mcp", post(mcp))
@@ -397,6 +415,11 @@ impl Gateway {
     /// The gateway token (also inside `declaration`). Authorizes `/mcp` only.
     pub fn token(&self) -> &str {
         &self.gate.token
+    }
+
+    /// Restrict the gateway to one run's tool set, or lift the restriction.
+    pub fn restrict(&self, tools: Option<Vec<String>>) {
+        *self.gate.allowed.write().expect("allowed") = tools;
     }
 
     /// The control token. Never part of any Goose-visible configuration.

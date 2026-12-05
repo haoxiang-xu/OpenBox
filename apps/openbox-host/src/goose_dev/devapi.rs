@@ -21,6 +21,7 @@ use super::core::{Core, CoreConfig, Decision, Policy, Respond, Route, recover};
 use super::env::read_record;
 use super::gateway::Gateway;
 use super::probe::{confirm_previous_children, start_time};
+use super::projection::{Projection, ProjectionInput, project};
 use super::worker::{Worker, WorkerSpec};
 use axum::{
     Json, Router,
@@ -112,6 +113,12 @@ struct Run {
     text_offset: usize,
     user_text: String,
     output: Option<String>,
+    projection_sha256: Option<String>,
+}
+
+enum Job {
+    Chat(String),
+    Builder(Box<Projection>),
 }
 
 struct Dev {
@@ -128,6 +135,11 @@ struct Dev {
     runs: std::sync::Mutex<HashMap<String, Run>>,
     active: std::sync::Mutex<Option<String>>,
     goose_session_owner: std::sync::Mutex<Option<String>>,
+    /// "chat" or "builder": the kind of the Goose session currently open.
+    session_kind: std::sync::Mutex<&'static str>,
+    /// (GOOSE_MAX_TOKENS, GOOSE_CONTEXT_LIMIT) the Goose process was started
+    /// with; these are process-wide, so a run needing others is refused.
+    process_budget: std::sync::Mutex<Option<(Option<u64>, Option<u64>)>>,
     children_path: PathBuf,
     token: String,
     authority: String,
@@ -182,7 +194,7 @@ impl Dev {
             "host": {"version": env!("CARGO_PKG_VERSION"), "commit": option_env!("OPENBOX_HOST_COMMIT").unwrap_or("unknown"),
                      "binary_sha256": std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).map(|b| super::canon::sha256_hex(&b)).unwrap_or_default()},
             "environments": self.workers.iter().map(|w| json!({"environment_id": w.environment_id, "revision": w.env_rev})).collect::<Vec<_>>(),
-            "matrix": {"chat": true, "builder_single_agent": false},
+            "matrix": {"chat": true, "builder_single_agent": true},
             "real_provider": false,
             "refusal_codes": REFUSAL_CODES,
         })
@@ -223,12 +235,12 @@ impl Dev {
             "invocations": mine,
             "messages": messages,
             "goose": {
-                "session_id": goose.as_ref().map(|g| g.session_id.clone()),
+                "session_id": goose.as_ref().map(|g| g.session_id()),
                 "pid": goose.as_ref().map(|g| g.pid),
                 "process_group": goose.as_ref().map(|g| g.pid),
                 "process_state": match &goose { None => "not_started", Some(g) if g.alive() => "running", Some(_) => "exited" },
             },
-            "projection_sha256": null,
+            "projection_sha256": r.projection_sha256,
             "output": if r.status == "completed" { r.output.as_ref().map(|o| json!({"message": o})) } else { None },
         }))
     }
@@ -253,6 +265,18 @@ struct StartBody {
     chat: Option<ChatBody>,
     #[serde(default)]
     builder: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuilderBody {
+    resource_id: String,
+    #[allow(dead_code)]
+    edit_token: String,
+    definition_digest: String,
+    document: Value,
+    engine_binding: Value,
+    inputs: Value,
 }
 
 #[derive(Deserialize)]
@@ -323,9 +347,34 @@ async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) 
             "dev_profile_required",
             "workspace is not the declared dev workspace",
         );
-    } else if b.builder.is_some() || b.chat.is_none() {
-        // Builder runs are S3.
-        refusal = refuse_now("run_busy", "builder runs are not available in this slice");
+    }
+    if b.builder.is_some() == b.chat.is_some() {
+        return bad(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
+    }
+    let mut projection: Option<Projection> = None;
+    if let (None, Some(builder)) = (&refusal, &b.builder) {
+        let Ok(bb) = serde_json::from_value::<BuilderBody>(builder.clone()) else {
+            return bad(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
+        };
+        let tools: Vec<String> = d
+            .core
+            .tools()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect();
+        match project(&ProjectionInput {
+            resource_id: &bb.resource_id,
+            definition_digest: &bb.definition_digest,
+            document: &bb.document,
+            engine_binding: Some(&bb.engine_binding),
+            inputs: &bb.inputs,
+            gateway_tools: &tools,
+            gateway_url: &d.gateway.endpoint,
+            gateway_authorization: &format!("Bearer {}", d.gateway.token()),
+        }) {
+            Ok(p) => projection = Some(p),
+            Err(r) => refusal = Some(r),
+        }
     }
     {
         let runs = d.runs.lock().expect("runs");
@@ -334,7 +383,11 @@ async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) 
         }
     }
     let attempt_id = random_id().unwrap_or_default();
-    let text = b.chat.as_ref().map(|c| c.text.clone()).unwrap_or_default();
+    let text = match (&b.chat, &projection) {
+        (Some(c), _) => c.text.clone(),
+        (None, Some(p)) => p.task.clone(),
+        _ => String::new(),
+    };
     if refusal.is_none() {
         let mut active = d.active.lock().expect("active");
         if active.is_some() {
@@ -373,18 +426,39 @@ async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) 
             text_offset: 0,
             user_text: text.clone(),
             output: None,
+            projection_sha256: projection.as_ref().map(|p| p.projection_sha256.clone()),
         },
     );
     if refusal.is_none() {
         let dev = d.clone();
         let run_id = b.run_id.clone();
-        tokio::spawn(async move { drive(dev, run_id, text).await });
+        let job = match projection {
+            Some(p) => Job::Builder(Box::new(p)),
+            None => Job::Chat(text),
+        };
+        tokio::spawn(async move { drive(dev, run_id, job).await });
     }
     Json(d.snapshot(&b.run_id).await).into_response()
 }
 
-async fn ensure_goose(d: &Arc<Dev>) -> Result<Arc<Goose>, Refusal> {
+async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Goose>, Refusal> {
     let mut slot = d.goose.lock().await;
+    let wanted = match budget {
+        Some((t, c)) => (Some(t), Some(c)),
+        None => (d.cfg.max_tokens, d.cfg.context_limit),
+    };
+    if slot.is_some()
+        && budget.is_some()
+        && *d.process_budget.lock().expect("budget") != Some(wanted)
+    {
+        return Err(Refusal {
+            code: "budget_not_preservable".into(),
+            detail: format!(
+                "this generation's Goose process runs with {:?}; the Agent needs {wanted:?}",
+                *d.process_budget.lock().expect("budget")
+            ),
+        });
+    }
     if let Some(r) = d.goose_refusal.lock().expect("refusal").clone() {
         return Err(r);
     }
@@ -412,8 +486,8 @@ async fn ensure_goose(d: &Arc<Dev>) -> Result<Arc<Goose>, Refusal> {
             base_path: p.base_path.clone(),
             api_key: p.api_key.clone(),
         },
-        max_tokens: d.cfg.max_tokens,
-        context_limit: d.cfg.context_limit,
+        max_tokens: wanted.0,
+        context_limit: wanted.1,
         // This slice is offline only: there is no configuration that reaches a
         // real provider (D3 is not authorized). The adapter accepts only a
         // loopback provider host and runs Goose network-sandboxed.
@@ -439,6 +513,7 @@ async fn ensure_goose(d: &Arc<Dev>) -> Result<Arc<Goose>, Refusal> {
         }
     };
     d.record_children(Some(&g));
+    *d.process_budget.lock().expect("budget") = Some(wanted);
     *slot = Some(g.clone());
     Ok(g)
 }
@@ -449,17 +524,48 @@ fn set_run<F: FnOnce(&mut Run)>(d: &Dev, run_id: &str, f: F) {
     }
 }
 
-async fn drive(d: Arc<Dev>, run_id: String, text: String) {
+async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
     let finish = |d: &Dev, status: &str, refusal: Option<Refusal>| {
         set_run(d, &run_id, |r| {
             r.status = status.into();
             r.refusal = refusal;
         });
+        d.gateway.restrict(None);
         *d.active.lock().expect("active") = None;
     };
-    let goose = match ensure_goose(&d).await {
+    let budget = match &job {
+        Job::Builder(p) => Some((p.max_tokens, p.context_limit)),
+        Job::Chat(_) => None,
+    };
+    let goose = match ensure_goose(&d, budget).await {
         Ok(g) => g,
         Err(r) => return finish(&d, "refused", Some(r)),
+    };
+    let text = match job {
+        Job::Chat(text) => {
+            d.gateway.restrict(None);
+            let kind = *d.session_kind.lock().expect("kind");
+            if kind != "chat" {
+                if let Err(r) = goose.open_chat_session().await {
+                    return finish(&d, "refused", Some(r));
+                }
+                *d.session_kind.lock().expect("kind") = "chat";
+            }
+            text
+        }
+        Job::Builder(p) => {
+            // One new recipe session per Builder run; the gateway serves only the
+            // projection's tools for its duration.
+            d.gateway.restrict(Some(p.tools.clone()));
+            *d.session_kind.lock().expect("kind") = "builder";
+            if let Err(r) = goose
+                .open_session(json!({"recipeDeeplink": p.deeplink}), p.tools.clone())
+                .await
+            {
+                return finish(&d, "refused", Some(r));
+            }
+            p.task
+        }
     };
     let offset = goose.observed()["assistant_text"]
         .as_str()
@@ -570,23 +676,39 @@ async fn cancel(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes)
     Json(d.snapshot(&b.run_id).await).into_response()
 }
 
+/// Canonical form of a path that may not exist yet: the nearest existing
+/// ancestor is canonicalized (resolving symlinks) and the rest appended.
+fn resolve_maybe_missing(p: &std::path::Path) -> std::io::Result<PathBuf> {
+    if let Ok(c) = p.canonicalize() {
+        return Ok(c);
+    }
+    let parent = p
+        .parent()
+        .ok_or_else(|| std::io::Error::other("path has no existing ancestor"))?;
+    let name = p
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("path ends in '..'"))?;
+    Ok(resolve_maybe_missing(parent)?.join(name))
+}
+
 pub async fn run(args: &[String]) -> std::io::Result<()> {
     let [config] = args else {
         return Err(std::io::Error::other("usage: --dev-goose <config.json>"));
     };
     let cfg: DevConfig = serde_json::from_slice(&std::fs::read(config)?)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    std::fs::create_dir_all(&cfg.profile_root)?;
     // The dev workspace and the Host-owned profile (which holds the Goose start
     // dir and Goose home) must not overlap: a gateway tool could otherwise write
-    // skills, plugins or config that Goose reads.
+    // skills, plugins or config that Goose reads. Checked before anything is
+    // created, so a refused config leaves nothing behind.
     let ws = cfg.workspace_root.canonicalize()?;
-    let profile = cfg.profile_root.canonicalize()?;
+    let profile = resolve_maybe_missing(&cfg.profile_root)?;
     if ws.starts_with(&profile) || profile.starts_with(&ws) {
         return Err(std::io::Error::other(
             "workspace_root and profile_root overlap; refused",
         ));
     }
+    std::fs::create_dir_all(&cfg.profile_root)?;
     let children_path = cfg.profile_root.join("children.json");
     let journal = cfg.profile_root.join("invocations.jsonl");
     let previous_children = confirm_previous_children(&children_path);
@@ -675,6 +797,8 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
         runs: std::sync::Mutex::new(HashMap::new()),
         active: std::sync::Mutex::new(None),
         goose_session_owner: std::sync::Mutex::new(None),
+        session_kind: std::sync::Mutex::new("chat"),
+        process_budget: std::sync::Mutex::new(None),
         children_path,
         token: random_id()?,
         authority: authority.clone(),

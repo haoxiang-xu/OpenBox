@@ -158,10 +158,14 @@ struct Observed {
 
 pub struct Goose {
     pub pid: u32,
-    pub session_id: String,
+    session_id: std::sync::Mutex<String>,
     pub start_dir: PathBuf,
     pub home: PathBuf,
-    pub modes: Value,
+    modes: std::sync::Mutex<Value>,
+    /// Gateway tools the current session may use (all of them for chat, the
+    /// projection's set for a Builder recipe session). The guard and the
+    /// `tools_all_gateway` readback both use it.
+    session_tools: Arc<std::sync::Mutex<Vec<String>>>,
     child: Mutex<Child>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: Pending,
@@ -169,6 +173,58 @@ pub struct Goose {
     observed: Arc<std::sync::Mutex<Observed>>,
     spec: GooseSpec,
     first_preflight: std::sync::Mutex<Value>,
+    last_preflight: std::sync::Mutex<Value>,
+}
+
+/// A relative provider path such as `v1/chat/completions`: lowercase letters,
+/// digits, `/ _ . -` only, no `:`, no `..`, not starting with `/`.
+pub fn is_relative_base_path(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 128
+        && !p.starts_with('/')
+        && !p.contains("..")
+        && p.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_.-".contains(&b))
+}
+
+/// Every folder Goose reads skills or plugins from, for a start dir and home.
+pub fn skill_and_plugin_dirs(start_dir: &Path, home: &Path) -> Vec<PathBuf> {
+    vec![
+        start_dir.join(".agents/skills"),
+        start_dir.join(".goose/skills"),
+        start_dir.join(".claude/skills"),
+        home.join(".agents/skills"),
+        home.join("config/skills"),
+        home.join(".claude/skills"),
+        home.join(".config/agents/skills"),
+        start_dir.join(".agents/plugins"),
+        home.join(".agents/plugins"),
+    ]
+}
+
+/// The offline sandbox: no network except loopback, and no reads at all of the
+/// skill and plugin folders, so a skill or plugin written there mid-turn (by a
+/// same-user process outside OpenBox) is never read by Goose even between the
+/// per-prompt checks.
+fn sandbox_profile(start_dir: &Path, home: &Path) -> Result<String, Refusal> {
+    let start = start_dir
+        .canonicalize()
+        .map_err(|e| refuse("goose_unavailable", e.to_string()))?;
+    let home = home
+        .canonicalize()
+        .map_err(|e| refuse("goose_unavailable", e.to_string()))?;
+    let mut profile = OFFLINE_PROFILE.to_owned();
+    for d in skill_and_plugin_dirs(&start, &home) {
+        let d = d.to_string_lossy();
+        if d.contains('"') || d.contains('\\') {
+            return Err(refuse(
+                "goose_unavailable",
+                "unsupported character in a Goose path",
+            ));
+        }
+        profile.push_str(&format!(" (deny file-read* (subpath \"{d}\"))"));
+    }
+    Ok(profile)
 }
 
 /// Exactly `http://127.0.0.1:<port>` (no userinfo, path or other host form).
@@ -227,6 +283,16 @@ impl Goose {
                 "offline mode accepts only a loopback provider host",
             ));
         }
+        // `OPENAI_BASE_PATH` may itself be a full URL to Goose; only a plain
+        // relative path is accepted, so the checked host is the only address.
+        if let Some(bp) = &spec.provider.base_path
+            && !is_relative_base_path(bp)
+        {
+            return Err(refuse(
+                "real_provider_not_authorized",
+                "provider base_path must be a relative path",
+            ));
+        }
         let start_dir = spec.generation_root.join("start");
         let home = spec.generation_root.join("home");
         for d in [&start_dir, &home] {
@@ -277,7 +343,9 @@ impl Goose {
             .map_err(|e| refuse("goose_unavailable", e.to_string()))?;
         let mut cmd = if spec.offline {
             let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(OFFLINE_PROFILE).arg(&spec.binary);
+            c.arg("-p")
+                .arg(sandbox_profile(&start_dir, &home)?)
+                .arg(&spec.binary);
             c
         } else {
             Command::new(&spec.binary)
@@ -330,9 +398,10 @@ impl Goose {
         let stdout = child.stdout.take().expect("piped");
         let pending: Pending = Arc::default();
         let observed: Arc<std::sync::Mutex<Observed>> = Arc::default();
+        let session_tools = Arc::new(std::sync::Mutex::new(spec.gateway_tools.clone()));
         {
             let (pending, observed, stdin) = (pending.clone(), observed.clone(), stdin.clone());
-            let tools = spec.gateway_tools.clone();
+            let tools = session_tools.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -396,7 +465,7 @@ impl Goose {
                             .unwrap_or_default();
                         let gateway_tool = name
                             .strip_prefix("openbox__")
-                            .is_some_and(|t| tools.iter().any(|x| x == t));
+                            .is_some_and(|t| tools.lock().expect("tools").iter().any(|x| x == t));
                         let kind = if gateway_tool {
                             "allow_once"
                         } else {
@@ -438,12 +507,13 @@ impl Goose {
                 }
             });
         }
-        let mut goose = Self {
+        let goose = Self {
             pid,
-            session_id: String::new(),
+            session_id: std::sync::Mutex::new(String::new()),
             start_dir: start_dir.clone(),
             home: home.clone(),
-            modes: Value::Null,
+            modes: std::sync::Mutex::new(Value::Null),
+            session_tools,
             child: Mutex::new(child),
             stdin,
             pending,
@@ -451,6 +521,7 @@ impl Goose {
             observed,
             spec,
             first_preflight: std::sync::Mutex::new(Value::Null),
+            last_preflight: std::sync::Mutex::new(Value::Null),
         };
         let init = goose
             .request(
@@ -466,46 +537,72 @@ impl Goose {
                 format!("initialize failed: {init}"),
             ));
         }
-        let mut ext = json!([{"type":"mcp","server":{"type":"http","name":"openbox","url":goose.spec.gateway_url,
-            "headers":[{"name":"Authorization","value":goose.spec.gateway_authorization}]}}]);
-        if fault.as_deref() == Some("extra_extension") {
+        let goose = Arc::new(goose);
+        if let Err(r) = goose.open_chat_session().await {
+            let _ = goose.stop().await;
+            return Err(r);
+        }
+        *goose.first_preflight.lock().expect("preflight") =
+            goose.last_preflight.lock().expect("preflight").clone();
+        Ok(goose)
+    }
+
+    /// A chat session: `_meta.enabledExtensions` is exactly the gateway, with
+    /// every gateway tool of the binding.
+    pub async fn open_chat_session(&self) -> Result<String, Refusal> {
+        let mut ext = json!([{"type":"mcp","server":{"type":"http","name":"openbox","url":self.spec.gateway_url,
+            "headers":[{"name":"Authorization","value":self.spec.gateway_authorization}]}}]);
+        if test_fault().as_deref() == Some("extra_extension") {
             ext.as_array_mut()
                 .expect("array")
                 .push(json!({"type":"builtin","name":"developer"}));
         }
-        let new = goose
+        self.open_session(
+            json!({"enabledExtensions": ext}),
+            self.spec.gateway_tools.clone(),
+        )
+        .await
+    }
+
+    pub fn session_id(&self) -> String {
+        self.session_id.lock().expect("session").clone()
+    }
+
+    /// `session/new` (chat: `_meta.enabledExtensions` = the gateway; Builder:
+    /// `_meta.recipeDeeplink` = the projected recipe) and the full preflight
+    /// readback for that session. A failed check is a typed refusal; the Goose
+    /// process stays up for later sessions.
+    pub async fn open_session(&self, meta: Value, tools: Vec<String>) -> Result<String, Refusal> {
+        *self.session_tools.lock().expect("tools") = tools;
+        let new = self
             .request(
                 "session/new",
-                json!({"cwd": start_dir, "mcpServers": [], "_meta": {"enabledExtensions": ext}}),
+                json!({"cwd": self.start_dir, "mcpServers": [], "_meta": meta}),
                 Duration::from_secs(120),
             )
             .await;
         let Some(sid) = new["result"]["sessionId"].as_str() else {
-            let _ = goose.stop().await;
             return Err(refuse(
                 "goose_unavailable",
                 format!("session/new failed: {new}"),
             ));
         };
-        goose.session_id = sid.to_owned();
-        goose.modes = new["result"]["modes"].clone();
-        let goose = Arc::new(goose);
-        let checks = goose.preflight(true).await;
-        *goose.first_preflight.lock().expect("preflight") = json!(checks);
+        *self.session_id.lock().expect("session") = sid.to_owned();
+        *self.modes.lock().expect("modes") = new["result"]["modes"].clone();
+        let checks = self.preflight(true).await;
+        *self.last_preflight.lock().expect("preflight") = json!(checks);
         let failed: Vec<&Value> = checks.iter().filter(|c| c["pass"] != true).collect();
         if let Some(fail) = failed.first() {
             // The code is the first failing check; the detail names every
             // failing check, since one fault can trip several.
-            let r = refuse(
+            return Err(refuse(
                 fail["check"].as_str().unwrap_or("preflight"),
                 json!({"failed_checks": failed.iter().map(|c| c["check"].clone()).collect::<Vec<_>>(),
                        "first_detail": fail["detail"]})
                 .to_string(),
-            );
-            let _ = goose.stop().await;
-            return Err(r);
+            ));
         }
-        Ok(goose)
+        Ok(sid.to_owned())
     }
 
     async fn request(&self, method: &str, params: Value, wait: Duration) -> Value {
@@ -534,7 +631,7 @@ impl Goose {
         let mut check = |name: &str, pass: bool, detail: Value| {
             checks.push(json!({"check": name, "pass": pass, "detail": detail}));
         };
-        let sid = json!({"sessionId": self.session_id});
+        let sid = json!({"sessionId": self.session_id()});
         let exts = self
             .request(
                 "_goose/unstable/session/extensions/list",
@@ -575,8 +672,9 @@ impl Goose {
             .collect();
         tnames.sort();
         let mut want: Vec<String> = self
-            .spec
-            .gateway_tools
+            .session_tools
+            .lock()
+            .expect("tools")
             .iter()
             .map(|t| format!("openbox__{t}"))
             .collect();
@@ -642,11 +740,9 @@ impl Goose {
             c.get("slash_commands").is_none(),
             json!(c.get("slash_commands")),
         );
-        check(
-            "mode_is_approve",
-            self.modes["currentModeId"] == "approve",
-            self.modes["currentModeId"].clone(),
-        );
+        // One lock, released before `check` runs (a std Mutex is not reentrant).
+        let mode = self.modes.lock().expect("modes")["currentModeId"].clone();
+        check("mode_is_approve", mode == "approve", mode);
         check(
             "provider_allowlisted",
             PROVIDER_ALLOWLIST.contains(&self.spec.provider.name.as_str()),
@@ -680,24 +776,13 @@ impl Goose {
     /// the config dir (both inside the Goose home). Plugin skill dirs need a
     /// plugin, which `no_plugins` refuses.
     pub fn skill_dirs(&self) -> Vec<PathBuf> {
-        vec![
-            self.start_dir.join(".agents/skills"),
-            self.start_dir.join(".goose/skills"),
-            self.start_dir.join(".claude/skills"),
-            self.home.join(".agents/skills"),
-            self.home.join("config/skills"),
-            self.home.join(".claude/skills"),
-            self.home.join(".config/agents/skills"),
-        ]
+        skill_and_plugin_dirs(&self.start_dir, &self.home)[..7].to_vec()
     }
 
     /// Plugin roots Goose reads: project plugins under the start dir and the
     /// installed-plugins dir under the Goose home (`Paths::plugins_dir`).
     pub fn plugin_dirs(&self) -> Vec<PathBuf> {
-        vec![
-            self.start_dir.join(".agents/plugins"),
-            self.home.join(".agents/plugins"),
-        ]
+        skill_and_plugin_dirs(&self.start_dir, &self.home)[7..].to_vec()
     }
 
     /// `goose_command_prefix`: any `!` text, and `/` text whose first word is a
@@ -734,7 +819,7 @@ impl Goose {
         let r = self
             .request(
                 "session/prompt",
-                json!({"sessionId": self.session_id, "prompt": [{"type":"text","text":text}]}),
+                json!({"sessionId": self.session_id(), "prompt": [{"type":"text","text":text}]}),
                 Duration::from_secs(1800),
             )
             .await;
@@ -746,7 +831,7 @@ impl Goose {
     pub async fn cancel(&self) {
         let _ = write_line(
             &self.stdin,
-            &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session_id}}),
+            &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session_id()}}),
         )
         .await;
     }

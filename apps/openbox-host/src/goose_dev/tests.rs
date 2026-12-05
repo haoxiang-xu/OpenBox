@@ -536,3 +536,20 @@ fn only_a_plain_loopback_provider_host_is_accepted() {
         assert!(!is_loopback_host(bad), "{bad}");
     }
 }
+
+#[test]
+fn only_a_relative_provider_base_path_is_accepted() {
+    use super::adapter::is_relative_base_path;
+    assert!(is_relative_base_path("v1/chat/completions"));
+    for bad in [
+        "http://127.0.0.1:9/v1/chat/completions",
+        "https://api.openai.com/v1/chat/completions",
+        "/v1/chat/completions",
+        "../x",
+        "v1/chat:completions",
+        "V1/Chat",
+        "",
+    ] {
+        assert!(!is_relative_base_path(bad), "{bad}");
+    }
+}
