@@ -30,6 +30,9 @@ pub const SUPPORTED_PRODUCERS: [(&str, &str); 1] =
 const EVENT_SCHEMA: &str = "unchain.journal_event.v1";
 const EVENT_DIGEST: &str = "unchain.context.checkpoints.checkpoint_event_sha256";
 const SECRET_HANDLE_SCHEMA: &str = "unchain.opaque_secret_handle.v1";
+/// Schema prefix of any opaque secret handle version, matched as a plain
+/// substring in forwarded text (no parsing).
+const SECRET_HANDLE_MARK: &str = "unchain.opaque_secret_handle";
 
 pub const MAX_EVENTS: usize = 4096;
 pub const MAX_BUDGET_BYTES: u64 = 1 << 20;
@@ -123,7 +126,6 @@ struct JournalEvent {
     store_seq: u64,
     payload: Value,
     #[serde(default)]
-    #[allow(dead_code)]
     resource_refs: Vec<Value>,
 }
 
@@ -395,6 +397,7 @@ struct Event {
     kind: String,
     attempt_id: String,
     payload: Value,
+    resource_refs: Vec<Value>,
 }
 
 struct Source {
@@ -532,6 +535,7 @@ fn validate_source(raw: &Value) -> Result<Source> {
             kind: ev.event_type,
             attempt_id: ev.attempt.attempt_id,
             payload: ev.payload,
+            resource_refs: ev.resource_refs,
         });
     }
     let last = events.last().expect("non-empty");
@@ -558,7 +562,7 @@ struct Call {
     arguments: Value,
     refs: Vec<u64>,
     started: bool,
-    result: Option<(u64, ToolResultPayload)>,
+    result: Option<(u64, ToolResultPayload, ResultShape)>,
 }
 
 struct Item {
@@ -592,6 +596,7 @@ struct Withheld {
 /// producer): larger results are replaced by an out-of-line reference.
 const MAX_INLINE_RESULT_BYTES: u64 = 16_000;
 
+#[derive(Clone, Copy)]
 enum ResultShape {
     /// `result` is the complete (producer-sanitized) result.
     Inline,
@@ -600,7 +605,10 @@ enum ResultShape {
     OutOfLine,
 }
 
-fn result_shape(p: &ToolResultPayload) -> std::result::Result<ResultShape, &'static str> {
+fn result_shape(
+    p: &ToolResultPayload,
+    raw_ref: &Value,
+) -> std::result::Result<ResultShape, &'static str> {
     if p.result_bytes <= MAX_INLINE_RESULT_BYTES {
         return Ok(ResultShape::Inline);
     }
@@ -621,8 +629,7 @@ fn result_shape(p: &ToolResultPayload) -> std::result::Result<ResultShape, &'sta
         || !wrapper["preview"].is_string()
         || wrapper["content_bytes"].as_u64() != Some(p.result_bytes)
         || wrapper["content_sha256"].as_str() != Some(p.result_sha256.as_str())
-        || wrapper["full_output_ref"]["kind"] != "artifact"
-        || wrapper["full_output_ref"]["id"].as_str() != Some(p.full_output_ref.id.as_str())
+        || &wrapper["full_output_ref"] != raw_ref
     {
         return Err("out-of-line result does not match its evidence reference");
     }
@@ -631,7 +638,23 @@ fn result_shape(p: &ToolResultPayload) -> std::result::Result<ResultShape, &'sta
 
 /// User and assistant text is never cut: a correction's tail can be the part
 /// that matters, and no digest would let the target recover it.
+/// Refuses text that names the handle schema. Checked on the whole text
+/// before any clipping, because canonical key order puts a descriptor's
+/// `handle_id` and `label` before its `schema`, so a cut could keep them
+/// and drop the mark.
+fn no_handle_text(text: &str, seq: u64, what: &str) -> Result<()> {
+    if text.contains(SECRET_HANDLE_MARK) {
+        return Err(ProjectionError::at(
+            "secret_handle_in_text",
+            seq,
+            format!("{what} names {SECRET_HANDLE_MARK}"),
+        ));
+    }
+    Ok(())
+}
+
 fn whole(text: &str, seq: u64, what: &str) -> Result<(String, bool)> {
+    no_handle_text(text, seq, what)?;
     if text.len() > MAX_MESSAGE_BYTES {
         return Err(ProjectionError::at(
             "content_too_large",
@@ -936,7 +959,17 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                         "tool result evidence reference",
                     ));
                 }
-                result_shape(&p)
+                // The producer writes the same reference into the event's
+                // resource_refs; the payload must point at that artifact.
+                let raw_ref = &ev.payload["full_output_ref"];
+                if !ev.resource_refs.iter().any(|r| r == raw_ref) {
+                    return Err(ProjectionError::at(
+                        "schema_invalid",
+                        seq,
+                        "tool result reference is not among the event's resource_refs",
+                    ));
+                }
+                let shape = result_shape(&p, raw_ref)
                     .map_err(|detail| ProjectionError::at("schema_invalid", seq, detail))?;
                 call.refs.push(seq);
                 withheld.push(Withheld {
@@ -944,7 +977,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                     field: "execution_subject".into(),
                     reason: "execution_authority",
                 });
-                call.result = Some((seq, p));
+                call.result = Some((seq, p, shape));
             }
             k if LIFECYCLE.contains(&k) => {
                 let map = ev.payload.as_object().expect("object payload");
@@ -981,6 +1014,7 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
                     } else {
                         format!("{k}: {reason}")
                     };
+                    no_handle_text(&label, seq, "termination reason")?;
                     let (outcome, cut) = bounded(&label, MAX_REASON_BYTES);
                     terminals.insert(
                         ev.attempt_id.clone(),
@@ -1011,15 +1045,20 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
         // Truncated arguments stay checkable against this digest of the
         // canonical (secret-withheld) argument object.
         let args_sha = sha256_hex(args.as_bytes());
+        no_handle_text(&args, call.call_seq, "tool arguments")?;
+        no_handle_text(&call.tool_name, call.call_seq, "tool name")?;
+        no_handle_text(&call_id, call.call_seq, "call id")?;
         let (args, args_cut) = bounded(&args, MAX_ARGUMENT_BYTES);
         let mut refs = call.refs.clone();
-        if let Some((_, p)) = &call.result {
+        if let Some((_, p, shape)) = &call.result {
             need(target, "tool_exchange", call.call_seq)?;
             let result_seq = refs[refs.len() - 1];
-            let (res, res_cut, complete) = match result_shape(p).expect("checked") {
+            let (res, res_cut, complete) = match shape {
                 ResultShape::Inline => {
                     let visible = withhold_secrets(&p.result, result_seq, "result", &mut withheld);
-                    let (res, cut) = bounded(&canonical_text(&visible), MAX_RESULT_BYTES);
+                    let full = canonical_text(&visible);
+                    no_handle_text(&full, result_seq, "tool result")?;
+                    let (res, cut) = bounded(&full, MAX_RESULT_BYTES);
                     (res, cut, true)
                 }
                 ResultShape::OutOfLine => {
@@ -1152,6 +1191,26 @@ pub fn preview(source: &Value, request: &Value) -> Result<Value> {
         env.chat_id,
         &src.producer_commit[..12]
     );
+    // A handle descriptor that reached *text* (a tool, the runtime or the
+    // model serialised it) cannot be stripped without parsing arbitrary
+    // strings, so any forwarded text that names the handle schema refuses the
+    // whole selection. Structured handle objects were already withheld and
+    // the out-of-line producer preview is never forwarded.
+    for (_, item) in &items {
+        if item.text.contains(SECRET_HANDLE_MARK) {
+            return Err(ProjectionError::at(
+                "secret_handle_in_text",
+                item.refs[0],
+                format!("{} text names {SECRET_HANDLE_MARK}", item.kind),
+            ));
+        }
+    }
+    if header.contains(SECRET_HANDLE_MARK) {
+        return Err(ProjectionError::new(
+            "secret_handle_in_text",
+            "chat id names the handle schema",
+        ));
+    }
     let footer = "[end of handoff preview]";
     let wire = render_wire(target, &header, footer, &items);
     let wire_bytes = canonical_bytes(&wire);

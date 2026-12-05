@@ -266,6 +266,57 @@ def main() -> int:
         chat.event("final_message", content="The config and the audit log are attached.")
         chat.event("run_completed", status="completed")
         export(chat, "chat-c", "chat-c")
+
+    # Sample 4: a handle descriptor that a tool, the runtime or the model put
+    # into *text*, in every place B0 forwards text, plus real-producer results
+    # exactly at (16,000 bytes, inline) and just above (16,001, out of line)
+    # the inline limit. One attempt per place so tests can select each alone.
+    text_handle = json.dumps(handle, sort_keys=True)
+    canonical = lambda value: json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                         separators=(",", ":")).encode("utf-8")
+
+    def sized(n: int) -> dict:
+        value = {"h": handle, "pad": ""}
+        value["pad"] = "p" * (n - len(canonical(value)))
+        assert len(canonical(value)) == n
+        return value
+
+    with tempfile.TemporaryDirectory() as root:
+        store = SQLiteContextV2Store(database_path=Path(root) / "journal.sqlite3",
+                                     object_directory=Path(root) / "objects")
+        chat = Chat("execution-chat-d", store.bind_execution("execution-chat-d"))
+
+        def tool_turn(prompt, name, args, result, terminal="completed", error=None, answer="Done."):
+            chat.begin()
+            chat.event("run_started")
+            chat.user(prompt)
+            call_id = f"call-{chat.turn}"
+            intent = chat.call(name, call_id, args)
+            auth = chat.start(intent, name, call_id, args)
+            chat.result(auth, result)
+            if terminal == "completed":
+                chat.event("final_message", content=answer)
+                chat.event("run_completed", status="completed")
+            else:
+                chat.event("run_failed", error=error)
+
+        # attempt-1: handle text in tool arguments (never moved out of line).
+        tool_turn("Store a note.", "save_note", {"note": text_handle}, {"ok": True})
+        # attempt-2: handle text in an inline result string.
+        tool_turn("Print the token.", "print_token", {}, {"stdout": "token=" + text_handle})
+        # attempt-3: handle text in a string inside a list.
+        tool_turn("List the lines.", "list_lines", {}, ["line", text_handle])
+        # attempt-4: handle text in a termination reason.
+        tool_turn("Look up the vault.", "vault_lookup", {}, {"ok": False}, terminal="failed",
+                  error="vault lookup failed for " + text_handle)
+        # attempt-5: an assistant message that names the handle (no schema text).
+        tool_turn("Which credential?", "noop", {}, {"ok": True},
+                  answer="Using handle vault-handle-0042 (production db password)")
+        # attempt-6: a structured handle in a result of exactly 16,000 bytes (inline).
+        tool_turn("Fetch the 16,000-byte record.", "fetch", {"n": 16000}, sized(16_000))
+        # attempt-7: the same at 16,001 bytes (out of line).
+        tool_turn("Fetch the 16,001-byte record.", "fetch", {"n": 16001}, sized(16_001))
+        export(chat, "chat-d", "chat-d")
     return 0
 
 

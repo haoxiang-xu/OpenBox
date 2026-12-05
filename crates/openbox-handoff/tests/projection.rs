@@ -637,14 +637,17 @@ fn tool_result_and_start_must_match_their_call() {
     // the digest; see the chat-c sample from Unchain's SQLite store).
     reject(
         &edit("a", 4, |e| {
-            e["payload"]["full_output_ref"]["id"] = json!(" artifact")
+            e["payload"]["full_output_ref"]["id"] = json!(" artifact");
+            e["resource_refs"][0]["id"] = json!(" artifact");
         }),
         &req,
         "schema_invalid",
     );
     reject(
         &edit("a", 4, |e| {
-            e["payload"]["full_output_ref"]["kind"] = json!("task_state")
+            // Same change in resource_refs, so only the kind check can refuse.
+            e["payload"]["full_output_ref"]["kind"] = json!("task_state");
+            e["resource_refs"][0]["kind"] = json!("task_state");
         }),
         &req,
         "schema_invalid",
@@ -1114,4 +1117,257 @@ fn p2_out_of_line_wrapper_must_match_its_reference() {
     let p = preview(&src, &req).unwrap();
     let all = String::from_utf8(canonical::canonical_bytes(&p)).unwrap();
     assert!(!all.contains(HANDLE_ID));
+}
+
+// ------------------------------------------------------------------------
+// Acceptance pass 4 (after Codex's P2): handle descriptors in *text*, and the
+// 16,000-byte inline boundary, all from Unchain's real SQLite store (chat-d,
+// one attempt per place).
+
+fn attempt_request(src: &Value, attempt: &str, target: &str) -> Value {
+    let seqs: Vec<u64> = src["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["event"]["attempt"]["attempt_id"] == attempt)
+        .map(|w| w["event"]["store_seq"].as_u64().unwrap())
+        .collect();
+    json!({"schema": "openbox.handoff.preview_request.v1", "target": target, "budget_bytes": 65536,
+           "chat_id": "chat-d", "binding": {"binding_id": "binding-chat-d", "revision": "rev-1"},
+           "range": {"start_store_seq": seqs[0], "end_store_seq": seqs[seqs.len() - 1]}})
+}
+
+const TARGETS: [&str; 3] = ["codex-acp", "claude-acp", "openbox-native"];
+
+fn assert_no_handle(p: &Value, context: &str) {
+    let all = String::from_utf8(canonical::canonical_bytes(p)).unwrap();
+    assert!(!all.contains(HANDLE_ID), "{context}: handle id leaked");
+    assert!(
+        !all.contains("production db password"),
+        "{context}: handle label leaked"
+    );
+    assert!(
+        !all.contains("unchain.opaque_secret_handle"),
+        "{context}: handle schema leaked"
+    );
+}
+
+#[test]
+fn r1_handle_descriptors_in_text_are_refused_in_every_place() {
+    let src = source("d");
+    // arguments, inline result string, string in a list, termination reason
+    for attempt in ["attempt-1", "attempt-2", "attempt-3", "attempt-4"] {
+        for target in TARGETS {
+            let req = attempt_request(&src, attempt, target);
+            reject(&src, &req, "secret_handle_in_text");
+        }
+    }
+    // The literal anywhere else B0 forwards text is refused too.
+    let req = request("a", "codex-acp");
+    let mut s = source("a");
+    set_user_text(&mut s, 1, "see unchain.opaque_secret_handle.v1 please");
+    reject(&s, &req, "secret_handle_in_text");
+    reject(
+        &edit("a", 5, |e| {
+            e["payload"]["content"] = json!("unchain.opaque_secret_handle.v1")
+        }),
+        &req,
+        "secret_handle_in_text",
+    );
+    reject(
+        &edit("a", 4, |e| {
+            e["payload"]["result"] = json!({"unchain.opaque_secret_handle.v1": 1})
+        }),
+        &req,
+        "secret_handle_in_text",
+    );
+    reject(
+        &edit("a", 2, |e| {
+            e["payload"]["arguments"] =
+                json!({"k": ["x", {"y": "unchain.opaque_secret_handle.v2"}]})
+        }),
+        &req,
+        "secret_handle_in_text",
+    );
+}
+
+#[test]
+fn inline_boundary_and_structured_handles_through_the_real_producer() {
+    let src = source("d");
+    for target in TARGETS {
+        // 16,000 bytes: inline, structured handle withheld, clipped by B0.
+        let p = preview(&src, &attempt_request(&src, "attempt-6", target)).unwrap();
+        assert_no_handle(&p, target);
+        let item = p["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "tool_exchange")
+            .unwrap();
+        assert_eq!(item["source_complete"], true);
+        assert_eq!(item["truncated"], true);
+        assert!(
+            p["withheld"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["field"] == "result.h" && w["reason"] == "secret")
+        );
+        // 16,001 bytes: out of line, preview withheld, source partial.
+        let p = preview(&src, &attempt_request(&src, "attempt-7", target)).unwrap();
+        assert_no_handle(&p, target);
+        let item = p["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "tool_exchange")
+            .unwrap();
+        assert_eq!(item["source_complete"], false);
+        assert_eq!(item["truncated"], false);
+    }
+}
+
+#[test]
+fn result_reference_matches_the_event_resource_refs() {
+    let req = request("c", "codex-acp");
+    reject(
+        &edit("c", 4, |e| {
+            e["resource_refs"][0]["id"] = json!("artifact-other")
+        }),
+        &req,
+        "schema_invalid",
+    );
+    reject(
+        &edit("c", 4, |e| {
+            e["resource_refs"] = json!([]);
+        }),
+        &req,
+        "schema_invalid",
+    );
+    // The wrapper's reference is compared as a whole object.
+    reject(
+        &edit("c", 4, |e| {
+            e["payload"]["result"]["full_output_ref"]["revision"] = json!(2)
+        }),
+        &req,
+        "schema_invalid",
+    );
+    reject(
+        &edit("c", 4, |e| {
+            e["payload"]["result"]["full_output_ref"]["fragment"] = json!("x")
+        }),
+        &req,
+        "schema_invalid",
+    );
+}
+
+#[test]
+fn r1_the_mark_is_found_before_clipping() {
+    // Canonical key order puts handle_id and label before schema; a long
+    // prefix would let a clip keep them and drop the mark.
+    let src = source("d");
+    let descriptor = format!(
+        "{{\"handle_id\":\"{HANDLE_ID}\",\"label\":\"production db password\",\"schema\":\"unchain.opaque_secret_handle.v1\",\"scope\":\"chat-d\"}}"
+    );
+    let req = attempt_request(&src, "attempt-4", "codex-acp");
+    let index = src["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|w| w["event"]["event_type"] == "run_failed")
+        .unwrap();
+    let mut s = src.clone();
+    let prefix = "r".repeat(200);
+    s["events"][index]["event"]["payload"]["error"] = json!(format!("{prefix}{descriptor}"));
+    reseal(&mut s, index);
+    reject(&s, &req, "secret_handle_in_text");
+
+    let req = request("a", "codex-acp");
+    let long_args = edit("a", 2, |e| {
+        e["payload"]["arguments"] = json!({"a": "x".repeat(1_000), "b": descriptor})
+    });
+    reject(&long_args, &req, "secret_handle_in_text");
+    let long_result = edit("a", 4, |e| {
+        e["payload"]["result"] = json!({"a": "x".repeat(2_000), "b": descriptor})
+    });
+    reject(&long_result, &req, "secret_handle_in_text");
+}
+
+#[test]
+fn r1_forwarded_field_set_is_complete() {
+    // Every forwarded field, one by one: user text, assistant text, tool
+    // arguments (values and keys, nested), inline results (values, keys,
+    // lists), tool names, call ids, termination reasons and the chat id.
+    let mark = "unchain.opaque_secret_handle.v1";
+    let req = request("a", "codex-acp");
+    let mut s = source("a");
+    set_user_text(&mut s, 1, mark);
+    reject(&s, &req, "secret_handle_in_text");
+    for (index, edit_fn) in [
+        (
+            5usize,
+            Box::new(|e: &mut Value| e["payload"]["content"] = json!(mark))
+                as Box<dyn Fn(&mut Value)>,
+        ),
+        (
+            2,
+            Box::new(|e: &mut Value| e["payload"]["arguments"] = json!({"k": mark})),
+        ),
+        (
+            2,
+            Box::new(|e: &mut Value| e["payload"]["arguments"] = json!({mark: 1})),
+        ),
+        (
+            2,
+            Box::new(|e: &mut Value| e["payload"]["arguments"] = json!({"k": [{"n": mark}]})),
+        ),
+        (
+            4,
+            Box::new(|e: &mut Value| e["payload"]["result"] = json!({"k": mark})),
+        ),
+        (
+            4,
+            Box::new(|e: &mut Value| e["payload"]["result"] = json!({mark: 1})),
+        ),
+        (
+            4,
+            Box::new(|e: &mut Value| e["payload"]["result"] = json!(["x", mark])),
+        ),
+        (
+            15,
+            Box::new(|e: &mut Value| e["payload"]["error"] = json!(mark)),
+        ),
+    ] {
+        reject(
+            &edit("a", index, |e| edit_fn(e)),
+            &req,
+            "secret_handle_in_text",
+        );
+    }
+    // Tool name and call id (call, start and result agree).
+    for field in ["tool_name", "call_id"] {
+        let mut s = source("a");
+        for index in [2usize, 3, 4] {
+            s["events"][index]["event"]["payload"][field] = json!(mark);
+            reseal(&mut s, index);
+        }
+        reject(&s, &req, "secret_handle_in_text");
+    }
+    // Chat id (it reaches the header).
+    let mut s = source("b");
+    let mut r = request("b", "codex-acp");
+    s["chat_id"] = json!(format!("chat-{mark}"));
+    r["chat_id"] = s["chat_id"].clone();
+    reject(&s, &r, "secret_handle_in_text");
+}
+
+#[test]
+fn not_claimed_a_bare_handle_id_in_free_text_is_forwarded() {
+    // Documented limit (BC-046 / capability matrix): exact known-ID matching
+    // is not implemented, so an assistant message that names a handle ID
+    // without the schema mark is forwarded as written.
+    let src = source("d");
+    let p = preview(&src, &attempt_request(&src, "attempt-5", "codex-acp")).unwrap();
+    let all = String::from_utf8(canonical::canonical_bytes(&p)).unwrap();
+    assert!(all.contains(HANDLE_ID));
 }

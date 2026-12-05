@@ -1,5 +1,12 @@
 {
   "schema": "openbox.handoff.capability_matrix.v1",
+  "secret_handles": {
+    "never_forwarded": "the producer's partial preview of results above 16,000 bytes",
+    "not_claimed": "text that names a handle id, label or scope without the schema mark (unknown, transformed or split identifiers, arbitrary labels); plaintext secret values in free text (the producer sanitizer's job); this is not general text DLP. Historical text never carries credential or approval authority into a new binding.",
+    "not_implemented": "exact known handle-ID matching in text (optional supplementary defense, deliberately omitted)",
+    "refused": "any forwarded text (user, assistant, tool arguments and results at any depth including keys, tool names, call ids, termination reasons, chat id) that contains `unchain.opaque_secret_handle`, checked before clipping (secret_handle_in_text)",
+    "withheld": "structured unchain.opaque_secret_handle.* objects anywhere in tool arguments and inline results"
+  },
   "statuses": [
     "representable",
     "wire_verified",
@@ -16,6 +23,7 @@
         "interaction": "unknown",
         "native_tool_replay": "unsupported",
         "run_interrupted": "representable",
+        "secret_handle_text": "unsupported",
         "tool_exchange": "representable",
         "tool_result_out_of_line": "representable",
         "tool_unfinished": "representable",
@@ -35,6 +43,7 @@
         "interaction": "unknown",
         "native_tool_replay": "unsupported",
         "run_interrupted": "representable",
+        "secret_handle_text": "unsupported",
         "tool_exchange": "representable",
         "tool_result_out_of_line": "representable",
         "tool_unfinished": "representable",
@@ -54,6 +63,7 @@
         "interaction": "unknown",
         "native_tool_replay": "unsupported",
         "run_interrupted": "representable",
+        "secret_handle_text": "unsupported",
         "tool_exchange": "representable",
         "tool_result_out_of_line": "representable",
         "tool_unfinished": "representable",

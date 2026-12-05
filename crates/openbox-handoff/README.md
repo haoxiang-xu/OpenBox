@@ -15,7 +15,7 @@ cargo run -p openbox-handoff --bin openbox-handoff-preview -- --matrix
 
 | Path | Content |
 | --- | --- |
-| `fixtures/unchain-9fa2496/` | Fixed producer samples (`openbox.handoff.source.v1`); chat-c is written through Unchain's SQLite store and has results above the 16,000-byte inline limit |
+| `fixtures/unchain-9fa2496/` | Fixed producer samples (`openbox.handoff.source.v1`); chat-c and chat-d are written through Unchain's SQLite store: results above and exactly at the 16,000-byte inline limit, and handle descriptors in text |
 | `fixtures/generate_unchain_samples.py` | Regenerates them from a clean Unchain checkout at 9fa2496 |
 | `fixtures/requests/`, `fixtures/expected/` | Preview requests and golden previews per target |
 | `fixtures/capability-matrix.json` | Published capability matrix |
@@ -31,7 +31,7 @@ Error codes: `schema_version_unsupported`, `schema_invalid`, `producer_unsupport
 `target_unsupported`, `budget_invalid`, `source_missing`, `range_invalid`,
 `digest_mismatch`, `duplicate_event`, `watermark_mismatch`, `cross_scope`,
 `binding_revision_mismatch`, `lifecycle_invalid`, `incomplete_tool_pair`, `run_in_progress`,
-`unsupported_content`, `content_too_large`, `over_budget`.
+`unsupported_content`, `content_too_large`, `secret_handle_in_text`, `over_budget`.
 
 Mutation check (every listed validation must be caught by the tests):
 

@@ -74,7 +74,7 @@ impl Status {
 }
 
 /// Content kinds a selection can contain.
-pub const CONTENT_KINDS: [&str; 12] = [
+pub const CONTENT_KINDS: [&str; 13] = [
     "framing_text",
     "user_text",
     "assistant_text",
@@ -87,6 +87,7 @@ pub const CONTENT_KINDS: [&str; 12] = [
     "interaction",
     "native_tool_replay",
     "execution_authority",
+    "secret_handle_text",
 ];
 
 pub fn status(target: Target, kind: &str) -> Status {
@@ -116,6 +117,8 @@ pub fn status(target: Target, kind: &str) -> Status {
         (_, "native_tool_replay") => Unsupported,
         // Approvals, fences, leases and credentials are never transferred.
         (_, "execution_authority") => Unsupported,
+        // Text that names the handle schema is refused, never stripped.
+        (_, "secret_handle_text") => Unsupported,
         _ => Unknown,
     }
 }
@@ -134,6 +137,13 @@ pub fn matrix_json() -> Value {
     json!({
         "schema": "openbox.handoff.capability_matrix.v1",
         "statuses": ["representable", "wire_verified", "unsupported", "unknown"],
+        "secret_handles": {
+            "withheld": "structured unchain.opaque_secret_handle.* objects anywhere in tool arguments and inline results",
+            "refused": "any forwarded text (user, assistant, tool arguments and results at any depth including keys, tool names, call ids, termination reasons, chat id) that contains `unchain.opaque_secret_handle`, checked before clipping (secret_handle_in_text)",
+            "never_forwarded": "the producer's partial preview of results above 16,000 bytes",
+            "not_implemented": "exact known handle-ID matching in text (optional supplementary defense, deliberately omitted)",
+            "not_claimed": "text that names a handle id, label or scope without the schema mark (unknown, transformed or split identifiers, arbitrary labels); plaintext secret values in free text (the producer sanitizer's job); this is not general text DLP. Historical text never carries credential or approval authority into a new binding."
+        },
         "wire_verified_evidence": {
             "framing_text": "AC-056: text session/prompt blocks accepted by both pinned ACP CLIs (carrier only, not history semantics)"
         },
