@@ -99,8 +99,6 @@ struct DevConfig {
     provider: ProviderConfig,
     max_tokens: Option<u64>,
     context_limit: Option<u64>,
-    /// Offline experiment: loopback provider only, Goose network-sandboxed.
-    offline: bool,
 }
 
 struct Run {
@@ -416,7 +414,10 @@ async fn ensure_goose(d: &Arc<Dev>) -> Result<Arc<Goose>, Refusal> {
         },
         max_tokens: d.cfg.max_tokens,
         context_limit: d.cfg.context_limit,
-        offline: d.cfg.offline,
+        // This slice is offline only: there is no configuration that reaches a
+        // real provider (D3 is not authorized). The adapter accepts only a
+        // loopback provider host and runs Goose network-sandboxed.
+        offline: true,
         gateway_url: d.gateway.endpoint.clone(),
         gateway_authorization: format!("Bearer {}", d.gateway.token()),
         gateway_tools: d
@@ -576,6 +577,16 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
     let cfg: DevConfig = serde_json::from_slice(&std::fs::read(config)?)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     std::fs::create_dir_all(&cfg.profile_root)?;
+    // The dev workspace and the Host-owned profile (which holds the Goose start
+    // dir and Goose home) must not overlap: a gateway tool could otherwise write
+    // skills, plugins or config that Goose reads.
+    let ws = cfg.workspace_root.canonicalize()?;
+    let profile = cfg.profile_root.canonicalize()?;
+    if ws.starts_with(&profile) || profile.starts_with(&ws) {
+        return Err(std::io::Error::other(
+            "workspace_root and profile_root overlap; refused",
+        ));
+    }
     let children_path = cfg.profile_root.join("children.json");
     let journal = cfg.profile_root.join("invocations.jsonl");
     let previous_children = confirm_previous_children(&children_path);

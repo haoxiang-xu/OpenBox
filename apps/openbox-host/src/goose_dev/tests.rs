@@ -520,3 +520,19 @@ fn pairing_takes_only_unambiguous_matches() {
     assert_eq!(p.take("read", "b"), None, "ambiguous stays unknown");
     assert_eq!(p.take("read", "x"), None);
 }
+
+#[test]
+fn only_a_plain_loopback_provider_host_is_accepted() {
+    use super::adapter::is_loopback_host;
+    assert!(is_loopback_host("http://127.0.0.1:8080"));
+    for bad in [
+        "https://api.openai.com",
+        "http://127.0.0.1:443@api.openai.com",
+        "http://127.0.0.1:80/../x",
+        "http://localhost:8080",
+        "http://127.0.0.1.example.com:80",
+        "http://127.0.0.1:",
+    ] {
+        assert!(!is_loopback_host(bad), "{bad}");
+    }
+}

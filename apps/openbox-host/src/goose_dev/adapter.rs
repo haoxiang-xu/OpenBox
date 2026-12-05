@@ -49,9 +49,14 @@ const GENERATED_CONFIG: &str = "GOOSE_MODE: approve\nGOOSE_TELEMETRY_ENABLED: fa
 /// Tools Goose offers the model that are not extensions and cannot be turned
 /// off by configuration at 66a0e6c: `load_skill` (always registered by
 /// `SkillOperation`, crates/goose/src/agents/state_machine_builder.rs#L135-L137).
-/// It only reads skill sources, which `no_skills` requires to be empty. Any
-/// other non-gateway tool in a captured request fails the run.
+/// It reads skill sources: the two skills built into the Goose binary
+/// (`BUILTIN_SKILLS`) plus every directory in `skill_dirs`, which `no_skills`
+/// requires to be empty before every prompt. Any other non-gateway tool in a
+/// captured request fails the run.
 pub const INERT_PLATFORM_TOOLS: &[&str] = &["load_skill"];
+/// Skills compiled into Goose at 66a0e6c (crates/goose/src/skills/builtins);
+/// always listed to the model, not removable by configuration.
+pub const BUILTIN_SKILLS: &[&str] = &["goose-doc-guide", "web-search"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
@@ -166,6 +171,13 @@ pub struct Goose {
     first_preflight: std::sync::Mutex<Value>,
 }
 
+/// Exactly `http://127.0.0.1:<port>` (no userinfo, path or other host form).
+pub fn is_loopback_host(host: &str) -> bool {
+    host.strip_prefix("http://127.0.0.1:").is_some_and(|port| {
+        !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 fn dir_empty_or_absent(p: &Path) -> bool {
     std::fs::read_dir(p).map_or(true, |mut d| d.next().is_none())
 }
@@ -201,10 +213,15 @@ impl Goose {
                 spec.provider.name.clone(),
             ));
         }
-        if spec.offline
-            && !(spec.provider.host.starts_with("http://127.0.0.1:")
-                || spec.provider.host.starts_with("http://localhost:"))
-        {
+        // No path to a real provider in this slice (D3 not authorized): the
+        // network sandbox is mandatory and the provider host must be loopback.
+        if !spec.offline {
+            return Err(refuse(
+                "real_provider_not_authorized",
+                "only the offline, network-sandboxed mode is available",
+            ));
+        }
+        if !is_loopback_host(&spec.provider.host) {
             return Err(refuse(
                 "real_provider_not_authorized",
                 "offline mode accepts only a loopback provider host",
@@ -573,6 +590,24 @@ impl Goose {
         let perm_empty = std::fs::read_to_string(&perm)
             .map_or(true, |s| s.trim().is_empty() || s.trim() == "{}");
         check("permission_store_empty", perm_empty, json!(perm.exists()));
+        // Plugins and skills can appear on disk at any time, so both are checked
+        // before every prompt, not only at start.
+        let plugin_dirs = self.plugin_dirs();
+        check(
+            "no_plugins",
+            plugin_dirs.iter().all(|d| dir_empty_or_absent(d)),
+            json!(plugin_dirs),
+        );
+        let skill_dirs = self.skill_dirs();
+        let non_empty: Vec<&PathBuf> = skill_dirs
+            .iter()
+            .filter(|d| !dir_empty_or_absent(d))
+            .collect();
+        check(
+            "no_skills",
+            non_empty.is_empty(),
+            json!({"checked": skill_dirs, "non_empty": non_empty}),
+        );
         if !full {
             return checks;
         }
@@ -628,24 +663,6 @@ impl Goose {
             dir_empty_or_absent(&custom),
             json!(custom),
         );
-        let plugin_dirs = [
-            self.start_dir.join(".agents/plugins"),
-            self.home.join(".agents/plugins"),
-        ];
-        check(
-            "no_plugins",
-            plugin_dirs.iter().all(|d| dir_empty_or_absent(d)),
-            json!(plugin_dirs),
-        );
-        let skill_dirs = [
-            self.start_dir.join(".agents/skills"),
-            self.home.join(".agents/skills"),
-        ];
-        check(
-            "no_skills",
-            skill_dirs.iter().all(|d| dir_empty_or_absent(d)),
-            json!(skill_dirs),
-        );
         // The output cap and context limit are passed as GOOSE_MAX_TOKENS and
         // GOOSE_CONTEXT_LIMIT; that they are what Goose applies is confirmed by
         // the provider wire capture in the evidence (`budget_effective` there).
@@ -655,6 +672,32 @@ impl Goose {
             json!({"GOOSE_MAX_TOKENS": self.spec.max_tokens, "GOOSE_CONTEXT_LIMIT": self.spec.context_limit, "confirmed_by": "wire capture"}),
         );
         checks
+    }
+
+    /// Every directory Goose reads skills from for this session
+    /// (crates/goose/src/skills/mod.rs `all_skill_dirs_with_config`, 66a0e6c):
+    /// three under the session working dir (the start dir), and under HOME and
+    /// the config dir (both inside the Goose home). Plugin skill dirs need a
+    /// plugin, which `no_plugins` refuses.
+    pub fn skill_dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.start_dir.join(".agents/skills"),
+            self.start_dir.join(".goose/skills"),
+            self.start_dir.join(".claude/skills"),
+            self.home.join(".agents/skills"),
+            self.home.join("config/skills"),
+            self.home.join(".claude/skills"),
+            self.home.join(".config/agents/skills"),
+        ]
+    }
+
+    /// Plugin roots Goose reads: project plugins under the start dir and the
+    /// installed-plugins dir under the Goose home (`Paths::plugins_dir`).
+    pub fn plugin_dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.start_dir.join(".agents/plugins"),
+            self.home.join(".agents/plugins"),
+        ]
     }
 
     /// `goose_command_prefix`: any `!` text, and `/` text whose first word is a

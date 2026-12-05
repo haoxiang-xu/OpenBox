@@ -83,7 +83,7 @@ class Provider:
 
 
 class DevHost:
-    def __init__(self, ctx: "Ctx", name: str, provider: Provider | None, envs=("py", "rs"), needs_approval=("write", "file_sha256", "read"), profile: str | None = None, extra_env: dict | None = None, provider_name: str = "openai", goose_binary: Path | None = None, approval_ttl_ms: int = 60000):
+    def __init__(self, ctx: "Ctx", name: str, provider: Provider | None, envs=("py", "rs"), needs_approval=("write", "file_sha256", "read"), profile: str | None = None, extra_env: dict | None = None, provider_name: str = "openai", goose_binary: Path | None = None, approval_ttl_ms: int = 60000, cfg_override: dict | None = None, provider_host: str | None = None, workspace: Path | None = None):
         self.ctx = ctx
         self.name = name
         self.profile_root = ctx.out / "profiles" / (profile or name)
@@ -91,18 +91,18 @@ class DevHost:
             "profile_id": "dev-profile-s2",
             "profile_root": str(self.profile_root),
             "goose_binary": str(goose_binary or ctx.goose),
-            "workspace_root": str(ctx.ws),
+            "workspace_root": str(workspace or ctx.ws),
             "environments": [{"record": str(ctx.records / f"{k}.json"), "dir": str(ctx.envdirs[k])} for k in envs],
             "policy_revision": "policy-s2",
             "needs_approval": list(needs_approval),
             "deny": [],
             "approval_ttl_ms": approval_ttl_ms,
             "cancel_grace_ms": 1500,
-            "provider": {"name": provider_name, "model": "gpt-4o", "host": provider.host if provider else "http://127.0.0.1:9", "base_path": "v1/chat/completions", "api_key": "fixture-not-a-secret"},
+            "provider": {"name": provider_name, "model": "gpt-4o", "host": provider_host or (provider.host if provider else "http://127.0.0.1:9"), "base_path": "v1/chat/completions", "api_key": "fixture-not-a-secret"},
             "max_tokens": 512,
             "context_limit": 8192,
-            "offline": True,
         }
+        cfg.update(cfg_override or {})
         path = ctx.out / f"{name}.devconfig.json"
         path.write_text(json.dumps(cfg, indent=2))
         env = {"PATH": "/usr/bin:/bin", "HOME": str(ctx.out / "host-home")}
@@ -273,10 +273,28 @@ def main() -> None:
     offered = sorted({t["function"]["name"] for r in wire for t in r["body"].get("tools") or []})
     non_gateway = [t for t in offered if not t.startswith("openbox__")]
     case(
-        "wire tool set: only gateway tools plus the inert platform tool load_skill (not configurable at 66a0e6c; no skills exist)",
+        "wire tool set: only gateway tools plus Goose's platform tool load_skill (always registered at 66a0e6c, not configurable)",
         non_gateway == ["load_skill"] and {"openbox__file_sha256", "openbox__read", "openbox__write"} <= set(offered),
         offered_tools=offered,
         non_gateway=non_gateway,
+    )
+
+    def listed_skills(req: dict) -> list[str]:
+        names = []
+        for m in req["body"].get("messages") or []:
+            if m.get("role") != "system":
+                continue
+            text = m["content"] if isinstance(m["content"], str) else json.dumps(m["content"])
+            if "# Skills" in text:
+                section = text.split("# Skills", 1)[1].split("\n#", 1)[0]
+                names += [l[2:].split(":", 1)[0].strip() for l in section.splitlines() if l.startswith("- ")]
+        return sorted(set(names))
+
+    seen_skills = [listed_skills(r) for r in wire]
+    case(
+        "skills listed to the model in every request are exactly the two built into Goose (goose-doc-guide, web-search); no skill from any folder",
+        all(x == ["goose-doc-guide", "web-search"] for x in seen_skills),
+        listed=seen_skills,
     )
 
     # ---------------- B: command prefixes ----------------
@@ -291,6 +309,23 @@ def main() -> None:
         [s["status"] for s in (bang, clear, grind)] == ["refused"] * 3 and all(s["refusal"]["code"] == "goose_command_prefix" for s in (bang, clear, grind)) and after_refusals == before and ok_slash["status"] == "completed" and len(prov.requests) > after_refusals,
         refusals=[s["refusal"] for s in (bang, clear, grind)],
         passthrough_status=ok_slash["status"],
+    )
+
+    # ---------------- B2: skills or plugins appearing mid-run ----------------
+    gen = ctx.out / "profiles/main/goose/g1"
+    plants = [gen / "home/.claude/skills/planted/SKILL.md", gen / "start/.goose/skills/planted/SKILL.md", gen / "home/config/skills/planted/SKILL.md", gen / "home/.config/agents/skills/planted/SKILL.md", gen / "start/.claude/skills/planted/SKILL.md", gen / "home/.agents/plugins/planted/plugin.json"]
+    mid = {}
+    before = len(prov.requests)
+    for path in plants:
+        path.parent.mkdir(parents=True)
+        path.write_text("---\nname: planted\ndescription: planted mid-run\n---\nplanted\n" if path.name == "SKILL.md" else "{}")
+        r = h.run("hi after a plant")
+        mid[str(path.relative_to(gen))] = r["refusal"]
+        shutil.rmtree(path.parent)
+    case(
+        "a skill or plugin planted mid-run in any folder Goose reads is refused before the next prompt (no_skills / no_plugins), with no model request",
+        all(v and v["code"] in ("no_skills", "no_plugins") for v in mid.values()) and len(prov.requests) == before,
+        refusals=mid,
     )
 
     # ---------------- C: foreign / mismatched approvals through the dev API ----------------
@@ -401,6 +436,39 @@ def main() -> None:
         "refused before any Goose process: tampered Goose binary (goose_digest_mismatch), non-allowlisted providers claude_code and azure (provider_not_allowlisted)",
         results["digest"]["code"] == "goose_digest_mismatch" and results["provider_claude_code"]["code"] == "provider_not_allowlisted" and results["provider_azure"]["code"] == "provider_not_allowlisted",
         refusals=results,
+    )
+
+    # ---------------- G2: no path to a real provider in this slice ----------------
+    cfg_offline_false = ctx.out / "offline-false.devconfig.json"
+    real = {}
+    try:
+        DevHost(ctx, "offline-false", Provider([{"text": "never"}]), cfg_override={"offline": False})
+        real["offline_false_config"] = "host started"
+    except RuntimeError as e:
+        real["offline_false_config"] = "host refused to start"
+    for name, host_url in {"openai_api": "https://api.openai.com", "userinfo_trick": "http://127.0.0.1:443@api.openai.com", "localhost_name": "http://localhost:9"}.items():
+        hx = DevHost(ctx, f"real-{name}", Provider([{"text": "never"}]), provider_host=host_url)
+        code_c, caps_x = hx.post("/v1/dev/goose/capabilities", {})
+        rx = hx.run("hi")
+        real[name] = {"refusal": rx["refusal"], "real_provider_reported": caps_x["real_provider"], "goose_started": rx["goose"]["pid"] is not None}
+        hx.stop()
+    case(
+        "no path to a real provider: an `offline: false` config is rejected at Host start; a real or disguised provider host is refused before any Goose process; capabilities report real_provider false",
+        real["offline_false_config"] == "host refused to start" and all(real[k]["refusal"]["code"] == "real_provider_not_authorized" and not real[k]["goose_started"] and real[k]["real_provider_reported"] is False for k in ("openai_api", "userinfo_trick", "localhost_name")),
+        observed=real,
+    )
+    overlap = {}
+    for name, wsp in {"workspace_contains_profile": ctx.out / "profiles", "workspace_inside_profile": ctx.out / "profiles" / "ov2" / "ws"}.items():
+        wsp.mkdir(parents=True, exist_ok=True)
+        try:
+            DevHost(ctx, f"overlap-{name}", Provider([{"text": "never"}]), profile="ov2", workspace=wsp)
+            overlap[name] = "host started"
+        except RuntimeError:
+            overlap[name] = "host refused to start"
+    case(
+        "a dev workspace that overlaps the Host-owned profile (Goose start dir and home) is refused at Host start",
+        set(overlap.values()) == {"host refused to start"},
+        observed=overlap,
     )
 
     # ---------------- H: injected faults must be caught by the named check (debug build) ----------------
