@@ -1,0 +1,71 @@
+[
+  {
+    "probe": "B1 approval with the Goose-side bearer token (the one in the extension declaration)",
+    "finding": false,
+    "respond_http": 401,
+    "respond_body": {},
+    "file_written": false,
+    "mcp_reply": [
+      200,
+      {
+        "id": 1,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"error\":{\"code\":\"denied\",\"message\":\"approval expired\"},\"invocation_id\":\"59700cf2eab3a82a19ecdaa4d0ac6be8\",\"status\":\"denied\"}",
+              "type": "text"
+            }
+          ],
+          "isError": true
+        }
+      }
+    ]
+  },
+  {
+    "probe": "B1b policy rewrite with the Goose-side token, then write runs with no approval",
+    "finding": false,
+    "policy_http": 401,
+    "policy_body": {},
+    "file_written": false,
+    "reply": "timed out waiting (call still needs approval)"
+  },
+  {
+    "probe": "B2 caller disconnected while approval pending; approval stays open and the effect runs afterwards",
+    "finding": false,
+    "approval_after_disconnect": "cancelled",
+    "respond_http": 409,
+    "respond": {
+      "refused": "approval_already_decided"
+    },
+    "file_written": false,
+    "final_outcome": {
+      "error": {
+        "code": "cancelled",
+        "message": "caller stopped waiting before dispatch"
+      },
+      "recorded_at": "1796496767.101",
+      "result_sha256": null,
+      "status": "cancelled"
+    },
+    "late": false
+  },
+  {
+    "probe": "B3 worker SIGKILL leaves the tool's child process running (orphan) through Host stop and next start",
+    "finding": false,
+    "outcome": {
+      "error": {
+        "code": "unavailable",
+        "message": "worker exited"
+      },
+      "recorded_at": "1796496775.773",
+      "result_sha256": null,
+      "status": "unknown"
+    },
+    "child_pid": 58571,
+    "alive_after_worker_kill": false,
+    "alive_after_host_stop": false,
+    "alive_after_next_start": false,
+    "previous_children": []
+  }
+]
