@@ -2132,6 +2132,171 @@
    },
    "saved": true
   },
+  "rust_tool": {
+   "diagnostics": [],
+   "document": {
+    "edges": [
+     {
+      "id": "flow-start-agent",
+      "kind": "flow",
+      "source_node_id": "start",
+      "source_port_id": "out",
+      "target_node_id": "agent",
+      "target_port_id": "in"
+     },
+     {
+      "id": "flow-agent-end",
+      "kind": "flow",
+      "source_node_id": "agent",
+      "source_port_id": "out",
+      "target_node_id": "end",
+      "target_port_id": "in"
+     },
+     {
+      "id": "attach-tools-agent",
+      "kind": "attach",
+      "source_node_id": "tools",
+      "source_port_id": "attach_top",
+      "target_node_id": "agent",
+      "target_port_id": "attach_bot"
+     }
+    ],
+    "id": "goose-dev-rust-tool",
+    "kind": "agent",
+    "name": "goose-dev-rust-tool",
+    "nodes": [
+     {
+      "config": {
+       "execution": {
+        "outputs": [
+         {
+          "name": "text",
+          "source": {
+           "kind": "result",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ]
+       }
+      },
+      "id": "start",
+      "type": "start"
+     },
+     {
+      "config": {
+       "execution": {
+        "inputs": [
+         {
+          "missing": "error",
+          "name": "text",
+          "value": {
+           "kind": "ref",
+           "node_id": "start",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ],
+        "outputs": [
+         {
+          "name": "message",
+          "source": {
+           "kind": "result",
+           "path": [
+            "message"
+           ]
+          }
+         }
+        ]
+       },
+       "kernel": {
+        "history": "root",
+        "json_schema": null,
+        "max_iterations": 12,
+        "output_tokens": 512,
+        "overflow": "error",
+        "profile": {
+         "capabilities": {
+          "files": true,
+          "images": true,
+          "json_schema": true
+         },
+         "context_window": 1047576,
+         "credential_ref": "openai",
+         "endpoint": "https://api.openai.com/v1",
+         "id": "openai:gpt-4.1",
+         "model": "gpt-4.1",
+         "output_limit": 16384,
+         "protocol": "openai-responses",
+         "provider": "openai"
+        },
+        "prompt": "You are a careful file assistant. Do exactly what the task asks. Task: {{#input.text#}}",
+        "schema_version": 1
+       }
+      },
+      "id": "agent",
+      "type": "agent"
+     },
+     {
+      "config": {
+       "execution": {
+        "inputs": [
+         {
+          "missing": "error",
+          "name": "message",
+          "value": {
+           "kind": "ref",
+           "node_id": "agent",
+           "path": [
+            "message"
+           ]
+          }
+         }
+        ],
+        "outputs": [
+         {
+          "name": "message",
+          "source": {
+           "kind": "input",
+           "path": [
+            "message"
+           ]
+          }
+         }
+        ]
+       }
+      },
+      "id": "end",
+      "type": "end"
+     },
+     {
+      "config": {
+       "merge_with_user_selected": false,
+       "toolkits": [
+        {
+         "enabled_tools": [
+          "file_sha256"
+         ],
+         "id": "openbox.dev"
+        }
+       ]
+      },
+      "id": "tools",
+      "type": "toolkit_pool"
+     }
+    ],
+    "schema_version": 1
+   },
+   "draft_digest": "6e4a18ad696bd45b082af9bbfd88cd0435ded4d60ada03711da387a7571bbe43",
+   "preflight": {
+    "definition_digest": "6e4a18ad696bd45b082af9bbfd88cd0435ded4d60ada03711da387a7571bbe43",
+    "ok": true
+   },
+   "saved": true
+  },
   "subagent_pool": {
    "diagnostics": [],
    "document": {

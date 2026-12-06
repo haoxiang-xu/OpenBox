@@ -152,6 +152,9 @@ struct Dev {
     goose_session_owner: std::sync::Mutex<Option<String>>,
     /// "chat" or "builder": the kind of the Goose session currently open.
     session_kind: std::sync::Mutex<&'static str>,
+    /// Goose processes replaced in this generation because a run needed other
+    /// process-wide budgets.
+    goose_restarts: std::sync::atomic::AtomicU64,
     /// (GOOSE_MAX_TOKENS, GOOSE_CONTEXT_LIMIT) the Goose process was started
     /// with; these are process-wide, so a run needing others is refused.
     process_budget: std::sync::Mutex<Option<(Option<u64>, Option<u64>)>>,
@@ -477,17 +480,29 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
         Some((t, c)) => (Some(t), Some(c)),
         None => (d.cfg.max_tokens, d.cfg.context_limit),
     };
-    // Every reuse of the generation's Goose process, chat or Builder, must run
-    // with the budget it wants: the budget is process-wide (GOOSE_MAX_TOKENS,
-    // GOOSE_CONTEXT_LIMIT), so a mismatch is refused before any prompt.
+    // The budget is process-wide (GOOSE_MAX_TOKENS, GOOSE_CONTEXT_LIMIT): a run
+    // never reuses a Goose process started with other budgets. The dev profile
+    // admits one run at a time and this is that run, so nothing else is using
+    // the process: it is stopped (exit observed) and a new one is started with
+    // the wanted budgets below. Its Goose sessions (chat history) do not carry
+    // over. If the old process's exit cannot be confirmed, the run is refused
+    // and no second process is started.
     if slot.is_some() && *d.process_budget.lock().expect("budget") != Some(wanted) {
-        return Err(Refusal {
-            code: "budget_not_preservable".into(),
-            detail: format!(
-                "this generation's Goose process runs with {:?}; the Agent needs {wanted:?}",
-                *d.process_budget.lock().expect("budget")
-            ),
-        });
+        let old = slot.take().expect("slot");
+        let exit = old.stop().await;
+        d.record_children(None);
+        d.goose_restarts.fetch_add(1, Ordering::SeqCst);
+        if exit != "exited" {
+            let r = Refusal {
+                code: "goose_unavailable".into(),
+                detail: format!("replacing Goose for other budgets: previous process exit {exit}"),
+            };
+            *d.goose_refusal.lock().expect("refusal") = Some(r.clone());
+            return Err(r);
+        }
+        // The new process opens a chat session with every gateway tool.
+        d.gateway.restrict(None);
+        *d.session_kind.lock().expect("kind") = "chat";
     }
     if let Some(r) = d.goose_refusal.lock().expect("refusal").clone() {
         return Err(r);
@@ -506,11 +521,10 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
     let p = &d.cfg.provider;
     let spec = GooseSpec {
         binary: d.cfg.goose_binary.clone(),
-        generation_root: d
-            .cfg
-            .profile_root
-            .join("goose")
-            .join(format!("g{}", d.generation)),
+        generation_root: d.cfg.profile_root.join("goose").join(goose_dir_name(
+            d.generation,
+            d.goose_restarts.load(Ordering::SeqCst),
+        )),
         provider: ProviderSpec {
             name: p.name.clone(),
             model: p.model.clone(),
@@ -532,10 +546,10 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
             .iter()
             .filter_map(|t| t["name"].as_str().map(str::to_owned))
             .collect(),
-        stderr_log: d
-            .cfg
-            .profile_root
-            .join(format!("goose-g{}.stderr.log", d.generation)),
+        stderr_log: d.cfg.profile_root.join(format!(
+            "goose-{}.stderr.log",
+            goose_dir_name(d.generation, d.goose_restarts.load(Ordering::SeqCst))
+        )),
     };
     let g = match Goose::start(spec, d.pairing.clone()).await {
         Ok(g) => g,
@@ -548,6 +562,16 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
     *d.process_budget.lock().expect("budget") = Some(wanted);
     *slot = Some(g.clone());
     Ok(g)
+}
+
+/// `g<generation>` for the generation's first Goose process, then
+/// `g<generation>-p<n>` for the n-th replacement (other budgets).
+fn goose_dir_name(generation: u64, restarts: u64) -> String {
+    if restarts == 0 {
+        format!("g{generation}")
+    } else {
+        format!("g{generation}-p{restarts}")
+    }
 }
 
 fn set_run<F: FnOnce(&mut Run)>(d: &Dev, run_id: &str, f: F) {
@@ -764,7 +788,8 @@ async fn cancel(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes)
 fn toolkit_for_environment(env: &str) -> String {
     match env {
         "env.python.core" => "core".into(),
-        "env.rust.core" => "openbox.rust".into(),
+        // PuPu lists OpenBox's Rust tool under its dev toolkit `openbox.dev`.
+        "env.rust.core" => "openbox.dev".into(),
         other => other.into(),
     }
 }
@@ -893,6 +918,7 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
         active: std::sync::Mutex::new(None),
         goose_session_owner: std::sync::Mutex::new(None),
         session_kind: std::sync::Mutex::new("chat"),
+        goose_restarts: std::sync::atomic::AtomicU64::new(0),
         process_budget: std::sync::Mutex::new(None),
         children_path,
         token: random_id()?,
@@ -960,4 +986,14 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
         "goose_observed": goose.as_ref().map(|g| g.observed()), "records": core.records()})
     )?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn replacement_goose_processes_get_their_own_directory() {
+        assert_eq!(super::goose_dir_name(3, 0), "g3");
+        assert_eq!(super::goose_dir_name(3, 1), "g3-p1");
+        assert_eq!(super::goose_dir_name(3, 2), "g3-p2");
+    }
 }

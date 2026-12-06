@@ -373,7 +373,9 @@ impl Gateway {
     /// The MCP gateway plus the `/v1/dev/tools/*` control surface (records,
     /// respond, cancel, direct, policy) with its own token. Test surface of the
     /// S1 tools probe only (`--goose-dev-tools-probe`); never mounted by
-    /// `--dev-goose`.
+    /// `--dev-goose`. Compiled into debug builds and tests only: a release Host
+    /// has no way to mount it.
+    #[cfg(any(test, debug_assertions))]
     pub async fn start_with_test_control(
         core: Arc<Core>,
         caller_id: &str,
