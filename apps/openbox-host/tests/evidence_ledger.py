@@ -29,16 +29,24 @@ def _start_time(pid: int) -> str | None:
 
 
 def register(proc: subprocess.Popen, profile_root: Path | str, role: str) -> None:
+    """Record ownership first (pid = pgid, profile root), fsynced, before any
+    probe that could fail; then add the start time as a second line. A
+    failure to write the ownership line raises, so the script stops and the
+    supervisor cleans up instead of the Host going unrecorded."""
     ledger = os.environ.get("OPENBOX_EVIDENCE_LEDGER")
     if not ledger:
         return
-    entry = {
-        "role": role,
-        "pid": proc.pid,
-        "pgid": proc.pid,  # started with start_new_session
-        "start_time": _start_time(proc.pid),
-        "profile_root": str(Path(profile_root).resolve()),
-    }
+    base = {"role": role, "pid": proc.pid, "pgid": proc.pid, "profile_root": str(Path(profile_root).resolve())}
+    _append(ledger, {**base, "start_time": None})
+    try:
+        started = _start_time(proc.pid)
+    except Exception:
+        started = None
+    if started:
+        _append(ledger, {**base, "start_time": started})
+
+
+def _append(ledger: str, entry: dict) -> None:
     with open(ledger, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
         f.flush()
