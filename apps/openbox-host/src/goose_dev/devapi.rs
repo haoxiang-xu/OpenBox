@@ -1319,7 +1319,7 @@ mod tests {
     /// possibly-sent prompt keeps the run's own identity whatever is current.
     #[test]
     fn a_run_reports_goose_identity_only_for_a_written_prompt() {
-        use super::adapter::{DISPATCH_NONE, DISPATCH_SENT, DISPATCH_UNKNOWN};
+        use super::super::adapter::{DISPATCH_NONE, DISPATCH_SENT, DISPATCH_UNKNOWN};
         let cand = ("sess-a".to_owned(), 100u32);
         let other = Some(("sess-b".to_owned(), 200u32));
         let state = |pid: u32| if pid == 100 { "unknown" } else { "running" };
