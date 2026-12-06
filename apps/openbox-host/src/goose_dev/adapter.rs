@@ -1029,7 +1029,8 @@ impl Goose {
                 r = &mut rx => break r.ok(),
                 () = tokio::time::sleep(Duration::from_secs(1)) => {
                     if self.output_ended.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline {
-                        break None;
+                        // A reply that arrived just before the output ended still counts.
+                        break rx.try_recv().ok();
                     }
                 }
             }

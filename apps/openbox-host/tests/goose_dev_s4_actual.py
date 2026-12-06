@@ -12,7 +12,8 @@ Cases (each owed by the project review / Code Owner for PR 16):
   R4  Unknown-outcome retirement: the old run's pending approval is refused
       afterwards and nothing is dispatched;
   R5  release Host: refuses the tools probe, has no control route string, and
-      a release `--dev-goose` Host completes a chat run on the fixture.
+      a release `--dev-goose` Host completes a chat run on the fixture;
+  R6  a refusal before the prompt (command prefix) shows no Goose identity.
 
 Usage: python3 -I apps/openbox-host/tests/goose_dev_s4_actual.py \
          <debug openbox-host> <release openbox-host> <goose> <unchain repo> <python3.12> <out dir>
@@ -78,14 +79,20 @@ def main() -> None:
     b = s3.builder_start(h1, "copy", {"text": "write r1"})
     b = h1.wait(b["run_id"], lambda x: x.get("pending") is not None, 60)
     forged_code, forged = h1.respond(b, "approve", run_id=chat["run_id"], attempt_id=chat["attempt_id"])
+    # The old run sees none of the new run's calls, and its Stop leaves them alone.
+    old_view = h1.poll(chat["run_id"])
+    h1.cancel(chat["run_id"])
     still_pending = h1.poll(b["run_id"])
     ok_code, _ = h1.respond(still_pending, "approve")
     done = h1.wait(b["run_id"], lambda x: x["status"] not in ("starting", "running", "waiting"), 60)
     h1.stop()
     case(
-        "R1: after a Builder run replaced the chat's Goose, the old chat run's identity cannot answer the new run's approval (refused, nothing dispatched); the run's own answer then dispatches once",
+        "R1: after a Builder run replaced the chat's Goose, the old chat run's identity cannot answer the new run's approval (refused, nothing dispatched), the old run sees none of the new run's calls, and Stop on the old run leaves the new run's pending approval in place; the run's own answer then dispatches once",
         chat["status"] == "completed" and b["goose"]["pid"] != chat["goose"]["pid"] and forged_code == 409
-        and still_pending.get("pending") is not None and ok_code == 200 and done["status"] == "completed"
+        and all(inv["invocation_id"] not in {i["invocation_id"] for i in still_pending["invocations"]} for inv in old_view["invocations"])
+        and old_view["invocations"] == []
+        and still_pending.get("pending") is not None and still_pending["status"] == "waiting"
+        and ok_code == 200 and done["status"] == "completed"
         and [r["dispatch"] is not None for r in done["invocations"]] == [True] and target.read_text() == "r1\n",
         forged_answer={"code": forged_code, "body": forged}, final=done["status"], invocations=len(done["invocations"]),
     )
@@ -130,15 +137,18 @@ def main() -> None:
     h3 = s2.DevHost(ctx, "r3", p3, profile="r3")
     c3 = h3.run("chat")
     b3 = s3.builder_run(h3, "copy", {"text": "answer"})
-    pids = [c3["goose"]["pid"], b3["goose"]["pid"]] + [w["pid"] for w in h3.boot["workers"]]
+    workers3 = [w["pid"] for w in h3.boot["workers"]]
+    pids = [c3["goose"]["pid"], b3["goose"]["pid"]] + workers3
     h3.kill()
     gone = s2.wait_gone(pids, 15)
     h3b = s2.DevHost(ctx, "r3-restart", s2.Provider([{"text": "x"}]), profile="r3")
     prev = h3b.boot["previous_children"]
     h3b.stop()
     case(
-        "R3: Host SIGKILL after a replacement: the replaced and the current Goose and the workers are gone, and the next start confirms every recorded child gone (none unknown)",
+        "R3: Host SIGKILL after a replacement: the replaced and the current Goose and the workers are gone; the next start's previous-children record is non-empty, lists the current Goose and every worker, and confirms each gone (none unknown)",
         c3["goose"]["pid"] != b3["goose"]["pid"] and all_gone(gone)
+        and len(prev) > 0
+        and {(p.get("previous") or {}).get("pid") for p in prev} >= {b3["goose"]["pid"], *workers3}
         and all(str(p.get("termination", "")).startswith(("confirmed_gone", "signalled_and_confirmed_gone")) for p in prev),
         gone=gone, previous_children=prev,
     )
@@ -161,6 +171,20 @@ def main() -> None:
         end4["status"] == "outcome_unknown" and late_code == 409 and inv.get("dispatch") is None
         and (inv.get("approval") or {}).get("decision") == "cancelled" and not target4.exists() and not alive(end4["goose"]["pid"]),
         status=end4["status"], late_answer={"code": late_code, "body": late}, invocation=inv,
+    )
+
+    # ---------------- R6: a refusal before the prompt shows no Goose identity ----------------
+    p6 = s2.Provider([{"text": "never"}])
+    h6 = s2.DevHost(ctx, "r6", p6)
+    warm = h6.run("start Goose with a plain chat")
+    r6 = h6.run("!ls")
+    h6.stop()
+    case(
+        "R6: a chat refused goose_command_prefix (after Goose is running) reports process_state not_started with no Goose session or pid, and sends no prompt",
+        warm["status"] == "completed" and r6["status"] == "refused" and (r6["refusal"] or {}).get("code") == "goose_command_prefix"
+        and r6["goose"] == {"session_id": None, "pid": None, "process_group": None, "process_state": "not_started"}
+        and len(p6.scripted()) == 1,
+        refusal=r6["refusal"], goose=r6["goose"],
     )
 
     # ---------------- R5: release Host ----------------
