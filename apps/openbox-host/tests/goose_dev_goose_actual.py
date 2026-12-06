@@ -83,6 +83,11 @@ class Provider:
         return [r for r in self.requests if r["scripted"]]
 
 
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location("evidence_ledger", Path(__file__).resolve().parent / "evidence_ledger.py")
+evidence_ledger = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(evidence_ledger)
+
 LIVE_HOSTS: list = []
 
 
@@ -132,6 +137,7 @@ class DevHost:
         env.update(extra_env or {})
         self.proc = subprocess.Popen([str(ctx.host), "--dev-goose", str(path)], stdout=subprocess.PIPE, stderr=open(ctx.out / f"{name}.host.stderr.log", "w"), text=True, env=env, start_new_session=True)
         LIVE_HOSTS.append(self.proc)
+        evidence_ledger.register(self.proc, self.profile_root, f"host:{name}")
         line = self.proc.stdout.readline()
         if not line:
             raise RuntimeError(f"dev host {name} did not start")

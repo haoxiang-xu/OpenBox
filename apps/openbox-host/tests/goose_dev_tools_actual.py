@@ -60,6 +60,11 @@ def wait_gone(pids: list[int], seconds: float) -> dict:
     return {str(p): (not alive(p)) for p in pids}
 
 
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location("evidence_ledger", Path(__file__).resolve().parent / "evidence_ledger.py")
+evidence_ledger = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(evidence_ledger)
+
 LIVE_HOSTS: list = []
 
 
@@ -93,6 +98,7 @@ class Probe:
             start_new_session=True,
         )
         LIVE_HOSTS.append(self.proc)
+        evidence_ledger.register(self.proc, config["profile_root"], f"probe:{name}")
         line = self.proc.stdout.readline()
         if not line:
             raise RuntimeError(f"probe {name} did not start")
