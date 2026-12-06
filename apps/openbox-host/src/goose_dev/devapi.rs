@@ -607,6 +607,25 @@ fn after_replaced_stop(
     })
 }
 
+/// The children record written at Host shutdown: every child whose exit was
+/// not observed (stopped now with another result, or a replaced Goose that
+/// never confirmed its exit) stays, so the next Host start finds and stops it;
+/// children whose exit was observed are dropped. Returns what was written.
+fn write_shutdown_children(
+    path: &std::path::Path,
+    stopped: &[(Value, &str)],
+    unconfirmed: &[Value],
+) -> std::io::Result<Vec<Value>> {
+    let kept: Vec<Value> = stopped
+        .iter()
+        .filter(|(_, exit)| *exit != "exited")
+        .map(|(record, _)| record.clone())
+        .collect();
+    let kept = children_record(kept, unconfirmed);
+    std::fs::write(path, serde_json::to_vec_pretty(&kept).unwrap_or_default())?;
+    Ok(kept)
+}
+
 /// The children record: the current workers and Goose, plus every replaced
 /// Goose whose exit was not confirmed (so the next Host start finds them).
 fn children_record(mut current: Vec<Value>, unconfirmed: &[Value]) -> Vec<Value> {
@@ -1023,14 +1042,28 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
     dev.gateway.revoke();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut exits = vec![];
+    // Each child's record (pid + start time) is taken before it is stopped;
+    // an entry stays in the children record unless its exit was observed.
+    let mut stopped: Vec<(Value, &'static str)> = vec![];
     if let Some(g) = &goose {
-        exits.push(json!({"role":"goose","pid":g.pid,"exit":g.stop().await}));
+        let record = json!({"role":"goose","pid":g.pid,"pgid":g.pid,"start_time":start_time(g.pid),
+                            "generation":generation,"binary_sha256":GOOSE_BINARY_SHA256});
+        let exit = g.stop().await;
+        exits.push(json!({"role":"goose","pid":g.pid,"exit":exit}));
+        stopped.push((record, exit));
     }
     for w in &workers {
-        exits.push(json!({"role":"worker","environment_id":w.environment_id,"pid":w.pid,"exit":w.stop().await}));
+        let record = json!({"role":"worker","environment_id":w.environment_id,"pid":w.pid,"pgid":w.pid,
+                            "start_time":start_time(w.pid),"generation":generation});
+        let exit = w.stop().await;
+        exits.push(
+            json!({"role":"worker","environment_id":w.environment_id,"pid":w.pid,"exit":exit}),
+        );
+        stopped.push((record, exit));
     }
     server.abort();
-    std::fs::write(&dev.children_path, b"[]")?;
+    let unconfirmed = dev.unconfirmed_goose.lock().expect("unconfirmed").clone();
+    write_shutdown_children(&dev.children_path, &stopped, &unconfirmed)?;
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
@@ -1060,6 +1093,38 @@ mod tests {
         let worker = serde_json::json!({"role":"worker","pid":10});
         let rec = super::children_record(vec![worker.clone()], &unconfirmed[..1]);
         assert_eq!(rec, vec![worker, old]);
+    }
+
+    /// The function the Host's shutdown path calls: a replaced Goose that
+    /// never confirmed its exit, and any child whose stop did not observe an
+    /// exit, survive an ordinary shutdown in the children record; observed
+    /// exits are dropped.
+    #[test]
+    fn shutdown_keeps_every_child_whose_exit_was_not_observed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("children.json");
+        let old_goose =
+            serde_json::json!({"role":"goose","pid":4242,"start_time":"t0","generation":1});
+        let goose = serde_json::json!({"role":"goose","pid":5000,"start_time":"t1","generation":1});
+        let worker_ok =
+            serde_json::json!({"role":"worker","pid":5001,"start_time":"t2","generation":1});
+        let worker_unknown =
+            serde_json::json!({"role":"worker","pid":5002,"start_time":"t3","generation":1});
+        let stopped = vec![
+            (goose.clone(), "exited"),
+            (worker_ok.clone(), "exited"),
+            (worker_unknown.clone(), "unknown"),
+        ];
+        let written =
+            super::write_shutdown_children(&path, &stopped, &[old_goose.clone()]).unwrap();
+        let on_disk: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk, written);
+        assert_eq!(on_disk, vec![worker_unknown, old_goose]);
+        // Everything observed: the record is empty.
+        let none = super::write_shutdown_children(&path, &[(goose, "exited")], &[]).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
     }
 
     #[test]
