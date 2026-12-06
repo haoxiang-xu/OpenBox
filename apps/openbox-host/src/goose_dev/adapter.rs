@@ -178,7 +178,7 @@ impl Pairing {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+pub(crate) type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
 /// Test-only fault injection for the negative cases of goose-architecture.md
 /// §13 item 5, read from `OPENBOX_GOOSE_DEV_TEST_FAULT` in debug builds only. A
@@ -236,7 +236,7 @@ pub async fn test_hold(phase: &str) {
 }
 
 #[derive(Default)]
-struct Observed {
+pub(crate) struct Observed {
     commands: Vec<String>,
     tool_calls: HashMap<String, (String, Value)>,
     updates: Vec<Value>,
@@ -328,6 +328,123 @@ async fn write_line(stdin: &Mutex<Option<ChildStdin>>, v: &Value) -> Result<(), 
     line.push(b'\n');
     s.write_all(&line).await.map_err(|e| e.to_string())?;
     s.flush().await.map_err(|e| e.to_string())
+}
+
+/// Read Goose's stdout until it ends or cannot be read: replies go to their
+/// pending request, session updates to `observed`, permission requests get
+/// the one-shot guard answer, anything else is refused.
+pub(crate) async fn read_goose_output<R: tokio::io::AsyncRead + Unpin>(
+    stdout: R,
+    pending: Pending,
+    observed: Arc<std::sync::Mutex<Observed>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    tools: Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let mut lines = BufReader::new(stdout).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(m) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let method = m["method"].as_str().unwrap_or("").to_owned();
+        if method.is_empty() {
+            if let Some(id) = m["id"].as_u64()
+                && let Some(tx) = pending.lock().await.remove(&id)
+            {
+                let _ = tx.send(m);
+            }
+            continue;
+        }
+        if method == "session/update" {
+            let u = &m["params"]["update"];
+            let mut o = observed.lock().expect("observed");
+            match u["sessionUpdate"].as_str() {
+                Some("available_commands_update") => {
+                    o.commands = u["availableCommands"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c["name"].as_str().map(str::to_lowercase))
+                        .collect();
+                }
+                Some("tool_call") => {
+                    let name = u["_meta"]["goose"]["toolCall"]["toolName"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    let id = u["toolCallId"].as_str().unwrap_or("").to_owned();
+                    let args = u["rawInput"].clone();
+                    if let Some(t) = name.strip_prefix("openbox__") {
+                        pairing.offer(t, &value_sha256(&args), &id);
+                    }
+                    o.tool_calls.insert(id, (name, args));
+                }
+                Some("agent_message_chunk") => {
+                    if let Some(t) = u["content"]["text"].as_str() {
+                        o.assistant_text.push_str(t);
+                    }
+                }
+                _ => {}
+            }
+            o.updates.push(u.clone());
+            continue;
+        }
+        if method == "session/request_permission" {
+            // Guard only: the user's decision is taken by the OpenBox
+            // core at the gateway.
+            let p = &m["params"];
+            let call_id = p["toolCall"]["toolCallId"].as_str().unwrap_or("");
+            let name = observed
+                .lock()
+                .expect("observed")
+                .tool_calls
+                .get(call_id)
+                .map(|(n, _)| n.clone())
+                .unwrap_or_default();
+            let gateway_tool = name
+                .strip_prefix("openbox__")
+                .is_some_and(|t| tools.lock().expect("tools").iter().any(|x| x == t));
+            let kind = if gateway_tool {
+                "allow_once"
+            } else {
+                "reject_once"
+            };
+            let option = p["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|o| o["kind"] == kind)
+                .and_then(|o| o["optionId"].as_str())
+                .map(str::to_owned);
+            let result = match option {
+                Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
+                None => json!({"outcome":{"outcome":"cancelled"}}),
+            };
+            observed.lock().expect("observed").permissions.push(json!({
+                "tool_call_id": call_id, "tool": name, "answer": kind,
+            }));
+            let _ = write_line(
+                &stdin,
+                &json!({"jsonrpc":"2.0","id":m["id"],"result":result}),
+            )
+            .await;
+            continue;
+        }
+        // Any other client request (fs/terminal are not advertised):
+        // refuse explicitly so Goose does not wait.
+        if !m["id"].is_null() {
+            let _ = write_line(
+                &stdin,
+                &json!({"jsonrpc":"2.0","id":m["id"],"error":{"code":-32601,"message":"not supported by the OpenBox dev client"}}),
+            )
+            .await;
+        }
+    }
+    // Goose exited or its output could not be read: every request still waiting
+    // gets a transport failure (never a plain error), so a prompt that was
+    // written settles as outcome_unknown.
+    for (_, tx) in pending.lock().await.drain() {
+        let _ = tx.send(json!({"error":{"code":-32000,"message":"goose output ended"},"openbox_transport_error":true}));
+    }
 }
 
 impl Goose {
@@ -500,110 +617,7 @@ impl Goose {
         {
             let (pending, observed, stdin) = (pending.clone(), observed.clone(), stdin.clone());
             let tools = session_tools.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let Ok(m) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    let method = m["method"].as_str().unwrap_or("").to_owned();
-                    if method.is_empty() {
-                        if let Some(id) = m["id"].as_u64()
-                            && let Some(tx) = pending.lock().await.remove(&id)
-                        {
-                            let _ = tx.send(m);
-                        }
-                        continue;
-                    }
-                    if method == "session/update" {
-                        let u = &m["params"]["update"];
-                        let mut o = observed.lock().expect("observed");
-                        match u["sessionUpdate"].as_str() {
-                            Some("available_commands_update") => {
-                                o.commands = u["availableCommands"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|c| c["name"].as_str().map(str::to_lowercase))
-                                    .collect();
-                            }
-                            Some("tool_call") => {
-                                let name = u["_meta"]["goose"]["toolCall"]["toolName"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .to_owned();
-                                let id = u["toolCallId"].as_str().unwrap_or("").to_owned();
-                                let args = u["rawInput"].clone();
-                                if let Some(t) = name.strip_prefix("openbox__") {
-                                    pairing.offer(t, &value_sha256(&args), &id);
-                                }
-                                o.tool_calls.insert(id, (name, args));
-                            }
-                            Some("agent_message_chunk") => {
-                                if let Some(t) = u["content"]["text"].as_str() {
-                                    o.assistant_text.push_str(t);
-                                }
-                            }
-                            _ => {}
-                        }
-                        o.updates.push(u.clone());
-                        continue;
-                    }
-                    if method == "session/request_permission" {
-                        // Guard only: the user's decision is taken by the OpenBox
-                        // core at the gateway.
-                        let p = &m["params"];
-                        let call_id = p["toolCall"]["toolCallId"].as_str().unwrap_or("");
-                        let name = observed
-                            .lock()
-                            .expect("observed")
-                            .tool_calls
-                            .get(call_id)
-                            .map(|(n, _)| n.clone())
-                            .unwrap_or_default();
-                        let gateway_tool = name
-                            .strip_prefix("openbox__")
-                            .is_some_and(|t| tools.lock().expect("tools").iter().any(|x| x == t));
-                        let kind = if gateway_tool {
-                            "allow_once"
-                        } else {
-                            "reject_once"
-                        };
-                        let option = p["options"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .find(|o| o["kind"] == kind)
-                            .and_then(|o| o["optionId"].as_str())
-                            .map(str::to_owned);
-                        let result = match option {
-                            Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
-                            None => json!({"outcome":{"outcome":"cancelled"}}),
-                        };
-                        observed.lock().expect("observed").permissions.push(json!({
-                            "tool_call_id": call_id, "tool": name, "answer": kind,
-                        }));
-                        let _ = write_line(
-                            &stdin,
-                            &json!({"jsonrpc":"2.0","id":m["id"],"result":result}),
-                        )
-                        .await;
-                        continue;
-                    }
-                    // Any other client request (fs/terminal are not advertised):
-                    // refuse explicitly so Goose does not wait.
-                    if !m["id"].is_null() {
-                        let _ = write_line(
-                            &stdin,
-                            &json!({"jsonrpc":"2.0","id":m["id"],"error":{"code":-32601,"message":"not supported by the OpenBox dev client"}}),
-                        )
-                        .await;
-                    }
-                }
-                for (_, tx) in pending.lock().await.drain() {
-                    let _ = tx.send(json!({"error":{"code":-32000,"message":"goose exited"}}));
-                }
-            });
+            tokio::spawn(read_goose_output(stdout, pending, observed, stdin, tools));
         }
         let goose = Self {
             pid,
@@ -732,13 +746,13 @@ impl Goose {
         let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         if let Err(e) = write_line(&self.stdin, &msg).await {
             self.pending.lock().await.remove(&id);
-            return json!({"error":{"code":-32000,"message":e}});
+            return json!({"error":{"code":-32000,"message":e},"openbox_transport_error":true});
         }
         match timeout(wait, rx).await {
             Ok(Ok(v)) => v,
             _ => {
                 self.pending.lock().await.remove(&id);
-                json!({"error":{"code":-32000,"message":"timeout"}})
+                json!({"error":{"code":-32000,"message":"timeout"},"openbox_transport_error":true})
             }
         }
     }

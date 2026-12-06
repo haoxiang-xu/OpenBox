@@ -1632,6 +1632,45 @@ mod tests {
         assert_eq!(obs2.state(c, &|_| Ok(Some("x".into()))), "unknown");
     }
 
+    /// The real output-reading path: Goose's stdout ends (or cannot be read)
+    /// while a written prompt waits -> the reply the reader hands back is a
+    /// transport failure -> the run settles outcome_unknown, not failed.
+    #[tokio::test]
+    async fn goose_output_ending_mid_prompt_settles_unknown() {
+        use super::super::adapter::{DISPATCH_SENT, read_goose_output};
+        use tokio::io::AsyncWriteExt;
+        for tail in [&b""[..], &[0xff_u8, 0xfe, b'\n'][..]] {
+            let (mut writer, reader) = tokio::io::duplex(1024);
+            let pending: super::super::adapter::Pending = Default::default();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pending.lock().await.insert(7, tx);
+            // A reply to another request is routed normally first.
+            let (tx_other, rx_other) = tokio::sync::oneshot::channel();
+            pending.lock().await.insert(8, tx_other);
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}\n")
+                .await
+                .unwrap();
+            writer.write_all(tail).await.unwrap();
+            drop(writer); // Goose exits
+            read_goose_output(
+                reader,
+                pending.clone(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )
+            .await;
+            assert_eq!(rx_other.await.unwrap()["result"], serde_json::json!({}));
+            let reply = rx.await.unwrap();
+            assert_eq!(reply["openbox_transport_error"], true);
+            assert_eq!(
+                super::settle_prompt(Ok(reply), DISPATCH_SENT).0,
+                "outcome_unknown"
+            );
+        }
+    }
+
     #[test]
     fn replacement_goose_processes_get_their_own_directory() {
         assert_eq!(super::goose_dir_name(3, 0), "g3");
