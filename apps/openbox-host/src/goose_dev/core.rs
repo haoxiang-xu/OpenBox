@@ -209,6 +209,10 @@ struct State {
     records: HashMap<String, Record>,
     approvals: HashMap<String, Waiting>,
     cancels: HashMap<String, Arc<Notify>>,
+    /// Cancellation latch: invocations whose cancel was accepted. Checked under
+    /// the same lock that writes dispatch intent, so an accepted cancel and
+    /// dispatch admission are linearized.
+    cancelled: HashSet<String>,
     closed: bool,
 }
 
@@ -420,6 +424,42 @@ impl Core {
         Ok((invocation_id, rx))
     }
 
+    /// Write dispatch intent unless a cancel or close was accepted first. An
+    /// invocation that needed approval is admitted only with an approved
+    /// decision on its record.
+    fn admit_dispatch(&self, id: &str) -> Result<Record, ErrorInfo> {
+        let cancelled = |message: &str| ErrorInfo {
+            code: "cancelled".into(),
+            message: message.into(),
+        };
+        let snapshot = {
+            let mut s = self.state.lock().expect("state");
+            if s.closed {
+                return Err(cancelled("binding closed before dispatch"));
+            }
+            if s.cancelled.contains(id) {
+                return Err(cancelled("cancelled before dispatch"));
+            }
+            let r = s.records.get_mut(id).expect("admitted");
+            if r.policy == "needs_approval"
+                && r.approval.as_ref().is_none_or(|a| a.decision != "approved")
+            {
+                return Err(ErrorInfo {
+                    code: "denied".into(),
+                    message: "no approved decision at dispatch".into(),
+                });
+            }
+            r.dispatch = Some(Dispatch {
+                intent_written_at: now(),
+                sent: false,
+            });
+            r.clone()
+        };
+        journal_append(&self.journal, &snapshot);
+        self.bump();
+        Ok(snapshot)
+    }
+
     fn finish(
         &self,
         id: &str,
@@ -442,7 +482,11 @@ impl Core {
                 }
             })
             .expect("record exists");
-        self.state.lock().expect("state").cancels.remove(id);
+        {
+            let mut s = self.state.lock().expect("state");
+            s.cancels.remove(id);
+            s.cancelled.remove(id);
+        }
         snap
     }
 
@@ -517,23 +561,23 @@ impl Core {
             return self.reply_or_late(&id, tx, "cancelled", None, Some(e));
         }
         let route = self.routes.get(&record.tool).expect("route");
-        // Intent is durable before the worker sees the call.
-        self.update(&id, |r| {
-            r.dispatch = Some(Dispatch {
-                intent_written_at: now(),
-                sent: false,
-            })
-        });
+        // Dispatch admission: under one lock, refuse if a cancel or close was
+        // already accepted, else write the durable intent. The worker invoke is
+        // built from this admitted snapshot, so it carries the decided approval.
+        let admitted = match self.admit_dispatch(&id) {
+            Ok(r) => r,
+            Err(e) => return self.reply_or_late(&id, tx, "cancelled", None, Some(e)),
+        };
         let rx = route
             .worker
             .invoke(json!({
                 "invocation_id": id,
-                "caller": record.caller,
-                "binding_rev": record.binding_rev,
-                "env_rev": record.env_rev,
-                "policy_rev": record.policy_rev,
-                "approval_ref": record.approval.as_ref().map(|a| a.approval_id.clone()),
-                "tool": record.tool,
+                "caller": admitted.caller,
+                "binding_rev": admitted.binding_rev,
+                "env_rev": admitted.env_rev,
+                "policy_rev": admitted.policy_rev,
+                "approval_ref": admitted.approval.as_ref().map(|a| a.approval_id.clone()),
+                "tool": admitted.tool,
                 "arguments": arguments,
                 "artifact_refs": [],
                 "deadline_ms": 300_000,
@@ -734,13 +778,14 @@ impl Core {
     /// Stop one invocation: stops a pending approval, or signals the worker and
     /// waits for its outcome (bounded). "Cancel requested" is not "stopped".
     pub fn cancel(&self, invocation_id: &str) -> bool {
-        let n = self
-            .state
-            .lock()
-            .expect("state")
-            .cancels
-            .get(invocation_id)
-            .cloned();
+        let n = {
+            let mut s = self.state.lock().expect("state");
+            let n = s.cancels.get(invocation_id).cloned();
+            if n.is_some() {
+                s.cancelled.insert(invocation_id.to_owned());
+            }
+            n
+        };
         match n {
             Some(n) => {
                 n.notify_one();

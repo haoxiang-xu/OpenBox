@@ -39,6 +39,33 @@ WRITE_SCHEMA = {
 }
 RESULT_SCHEMA = {"type": "object"}
 
+# Refusal texts of the pinned CoreToolkit coding backend that are policy, not
+# argument, problems: workspace confinement and the read-before-write rule.
+_DENIED_MARKERS = (
+    "outside all workspace roots",
+    "must be fully read before",
+    "was only partially read",
+    "changed since it was last read",
+)
+
+
+def producer_refusal(result: Any) -> ToolError | None:
+    """Map a CoreToolkit refusal to a worker error.
+
+    The pinned coding backend reports every refusal by returning a dict with a
+    string ``error`` and, usually, extra fields such as ``path``,
+    ``file_kind`` or ``skipped`` (it never raises and never returns ``error``
+    on success). Any such dict is a refusal; nothing was read or written.
+    """
+    if not isinstance(result, dict):
+        return None
+    error = result.get("error")
+    if error is None:
+        return None
+    message = str(error)
+    code = "denied" if any(marker in message for marker in _DENIED_MARKERS) else "invalid_arguments"
+    return ToolError(code, message)
+
 
 def core_tools(workspace_roots: list[str]) -> list[Tool]:
     from unchain.tools.models import ToolExecutionContext
@@ -64,8 +91,9 @@ def core_tools(workspace_roots: list[str]) -> list[Tool]:
                 result = getattr(toolkit, method)(**args)
             finally:
                 toolkit.pop_execution_context()
-        if isinstance(result, dict) and set(result) == {"error"}:
-            raise ToolError("denied" if "outside" in str(result["error"]) else "invalid_arguments", str(result["error"]))
+        refusal = producer_refusal(result)
+        if refusal is not None:
+            raise refusal
         if isinstance(result, dict):
             # Unchain-side presentation data (diff artifacts) is not part of the tool result.
             result = {k: v for k, v in result.items() if not k.startswith("_")}
