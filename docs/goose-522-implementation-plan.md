@@ -266,16 +266,16 @@ sha256 `87dce2da…281732`, tag → `66a0e6c`) behind the dev Host API; evidence
   After the S3 acceptance the same check applies to chat: a chat that would reuse a Goose process
   started for a Builder run with other budgets (for example Builder first, then chat) is refused
   `budget_not_preservable` before any prompt.
-- **Start, Agent and End mappings (S3 acceptance).** The projection follows the saved mappings
-  instead of assuming names: an Agent input that references a Start output is resolved through
-  Start's output mapping to its run-input path; the run output is built from the End node's
-  output mapping. Supported: Agent outputs whose source is the Agent result `message`; End inputs
-  that reference such an Agent output exactly, a literal, or a Start-derived value; End outputs
-  whose source is an End input. Any other shape (an Agent output from another result field, such
-  as a `json_schema` property; a path below the message; an End output from a result) is refused
-  `unsupported_node` before dispatch, never answered as `{message}`. Evidence uses documents that
-  PuPu's own modules built and its store saved (fixture variants `end_renamed`, `end_two_outputs`,
-  `end_agent_field`).
+- **Start, Agent and End mappings (S3 acceptance).** The projection no longer skips Start and End.
+  An Agent input that references a Start output is resolved through Start's output mapping to its
+  run-input path. The End mapping is compiled and checked: the frozen run snapshot
+  (`openbox.goose_dev.run.v1`) carries the output as exactly `{message}`, so this slice accepts only
+  an End whose single output `message` comes from the Agent's final message. Any other saved
+  mapping (a renamed End output, several outputs, a fixed value, an Agent output from another
+  result field such as a `json_schema` property) is refused `unsupported_node` before dispatch,
+  never answered as `{message}`. Returning other End shapes needs a revision of the run schema.
+  Evidence uses documents that PuPu's own modules built and its store saved (fixture variants
+  `end_renamed`, `end_two_outputs`, `end_agent_field`).
 - **Per-run tool set.** A Builder run opens a new recipe session; the gateway serves only the tools
   its toolkit pools enable (enforced at the gateway, and advertised to Goose through the recipe
   extension's `available_tools`). The restriction stays until the next session is opened, since the

@@ -324,8 +324,23 @@ fn output_plan(
         };
         plan.push(OutputRow { name, value });
     }
-    if plan.is_empty() {
-        return Err(refuse("unsupported_node", "End node has no outputs"));
+    // The frozen run snapshot (openbox.goose_dev.run.v1) carries the output as
+    // exactly `{message}`. A saved End mapping that would produce any other
+    // object (a renamed output, several outputs, a fixed value) cannot be
+    // returned faithfully, so it is refused here, before dispatch, instead of
+    // being answered as `{message}`. Widening this needs a schema revision.
+    let only_message = [OutputRow {
+        name: "message".into(),
+        value: OutputValue::AgentMessage,
+    }];
+    if plan != only_message {
+        let names: Vec<&str> = plan.iter().map(|r| r.name.as_str()).collect();
+        return Err(refuse(
+            "unsupported_node",
+            format!(
+                "End outputs {names:?}: this dev slice returns only the output `message` mapped from the Agent's final message"
+            ),
+        ));
     }
     Ok(plan)
 }
@@ -799,31 +814,22 @@ mod tests {
         })
     }
 
-    /// S3 acceptance: the saved End mapping decides the run output; documents
+    /// S3 acceptance: the saved End mapping is checked, not ignored; documents
     /// saved through PuPu's store (fixture variants end_*).
     #[test]
-    fn end_output_mapping_is_projected_not_ignored() {
+    fn end_output_mapping_is_checked_not_ignored() {
         let t = json!({"text": "Copy README.md."});
-        let plan = |v: &str| run(v, t.clone(), |_| {}).unwrap().output_plan;
+        let p = run("copy", t.clone(), |_| {}).unwrap();
         assert_eq!(
-            render_output(&plan("copy"), "done"),
+            render_output(&p.output_plan, "done"),
             json!({"message": "done"})
         );
-        assert_eq!(
-            render_output(&plan("end_renamed"), "done"),
-            json!({"answer": "done"})
-        );
-        assert_eq!(
-            render_output(&plan("end_two_outputs"), "done"),
-            json!({"answer": "done", "task": "Copy README.md."})
-        );
-        // An Agent output from a result field other than the message (a
-        // json_schema field) has no Goose equivalent here: refused before any
-        // dispatch, never silently returned as `message`.
-        assert_eq!(
-            code(run("end_agent_field", t.clone(), |_| {})),
-            "unsupported_node"
-        );
+        // Saved mappings the frozen `{message}` output cannot carry (renamed
+        // output, two outputs, an Agent result field other than the message)
+        // are refused before dispatch, never answered with another shape.
+        for v in ["end_renamed", "end_two_outputs", "end_agent_field"] {
+            assert_eq!(code(run(v, t.clone(), |_| {})), "unsupported_node", "{v}");
+        }
     }
 
     #[test]

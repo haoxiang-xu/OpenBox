@@ -279,20 +279,18 @@ def main() -> None:
         builder_status=rb1["status"], chat_refusal=rc["refusal"], model_requests_before_chat=before_chat, model_requests_after_chat=len(pc.scripted()),
     )
 
-    # ---------------- F2: the saved End mapping decides the output ----------------
-    pe = s2.Provider([{"text": "mapped answer"}, {"text": "two outputs"}, {"text": "never"}])
+    # ---------------- F2: the saved End mapping is checked, not ignored ----------------
+    pe = s2.Provider([{"text": "default mapping"}, {"text": "never"}])
     he = s2.DevHost(ctx, "end-mapping", pe)
-    renamed = builder_run(he, "end_renamed", {"text": "Answer briefly."})
-    two = builder_run(he, "end_two_outputs", {"text": "Answer briefly, twice."})
-    n_before = len(pe.scripted())
-    field = builder_run(he, "end_agent_field", {"text": "Give the sha256."})
+    refused = {v: builder_run(he, v, {"text": "Answer briefly."}) for v in ("end_renamed", "end_two_outputs", "end_agent_field")}
+    n_refused = len(pe.scripted())
+    default = builder_run(he, "copy", {"text": "Answer briefly."})
     he.stop()
     case(
-        "PuPu-saved non-default End mappings: a renamed End output and an End with two outputs (Agent output renamed, one value from Start) produce exactly the saved output names; an End fed by a non-message Agent result field is refused before any prompt",
-        renamed["status"] == "completed" and renamed["output"] == {"answer": "mapped answer"}
-        and two["status"] == "completed" and two["output"] == {"answer": "two outputs", "task": "Answer briefly, twice."}
-        and field["status"] == "refused" and field["refusal"]["code"] == "unsupported_node" and len(pe.scripted()) == n_before == 2,
-        end_renamed_output=renamed["output"], end_two_outputs_output=two["output"], end_agent_field_refusal=field["refusal"],
+        "PuPu-saved non-default End mappings (renamed End output; two End outputs with a renamed Agent output and a Start value; an End fed by a non-message Agent result field) are refused unsupported_node before any prompt, because the frozen run output is exactly {message}; the default mapping still answers {message}",
+        all(r["status"] == "refused" and r["refusal"]["code"] == "unsupported_node" and not r["invocations"] for r in refused.values())
+        and n_refused == 0 and default["status"] == "completed" and default["output"] == {"message": "default mapping"},
+        refusals={k: r["refusal"] for k, r in refused.items()}, model_requests_during_refusals=n_refused, default_output=default["output"],
     )
 
     # ---------------- G: S2 carry-overs ----------------
