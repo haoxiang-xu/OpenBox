@@ -122,6 +122,10 @@ struct Run {
     user_text: String,
     output: Option<String>,
     projection_sha256: Option<String>,
+    /// The Goose session and process this run was prompted on, fixed when it
+    /// starts running: a later run that replaces the Goose process (other
+    /// budgets) never changes what this run reports.
+    goose_bound: Option<(String, u32)>,
     /// Builder runs: the saved End mapping that builds the run output.
     output_plan: Option<Vec<OutputRow>>,
     /// Stop latch for this run/attempt. Set by Stop before it awaits anything;
@@ -257,11 +261,19 @@ impl Dev {
             "pending": pending,
             "invocations": mine,
             "messages": messages,
-            "goose": {
-                "session_id": goose.as_ref().map(|g| g.session_id()),
-                "pid": goose.as_ref().map(|g| g.pid),
-                "process_group": goose.as_ref().map(|g| g.pid),
-                "process_state": match &goose { None => "not_started", Some(g) if g.alive() => "running", Some(_) => "exited" },
+            "goose": match (&r.goose_bound, &goose) {
+                // Bound: this run's own process; "exited" once it was replaced or died.
+                (Some((sid, pid)), current) => json!({
+                    "session_id": sid, "pid": pid, "process_group": pid,
+                    "process_state": if current.as_ref().is_some_and(|g| g.pid == *pid && g.alive()) { "running" } else { "exited" },
+                }),
+                // Not yet running: the process it will use, if any.
+                (None, Some(g)) if r.status == "starting" => json!({
+                    "session_id": g.session_id(), "pid": g.pid, "process_group": g.pid,
+                    "process_state": if g.alive() { "running" } else { "exited" },
+                }),
+                // Never prompted (refused or stopped before the prompt).
+                (None, _) => json!({"session_id": null, "pid": null, "process_group": null, "process_state": "not_started"}),
             },
             "projection_sha256": r.projection_sha256,
             "output": if r.status == "completed" {
@@ -459,6 +471,7 @@ async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) 
             output: None,
             projection_sha256: projection.as_ref().map(|p| p.projection_sha256.clone()),
             output_plan: projection.as_ref().map(|p| p.output_plan.clone()),
+            goose_bound: None,
             stop: Arc::new(AtomicBool::new(false)),
         },
     );
@@ -649,9 +662,11 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
     let offset = goose.observed()["assistant_text"]
         .as_str()
         .map_or(0, str::len);
+    let bound = (goose.session_id(), goose.pid);
     set_run(&d, &run_id, |r| {
         r.status = "running".into();
         r.text_offset = offset;
+        r.goose_bound = Some(bound);
     });
     let key = d
         .runs

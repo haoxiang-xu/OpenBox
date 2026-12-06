@@ -269,13 +269,21 @@ def main() -> None:
     pid_builder = rb["goose"]["pid"]
     chat_gone = not goose_alive(pid_chat)
     builder_req = pb.scripted()[-1]["body"]
+    # The earlier chat run keeps its own identity and its own Goose session/process.
+    c1_after = hb.poll(c1["run_id"])
     hb.stop()
+    chat_identity_kept = (
+        [c1_after[k] for k in ("request_id", "attempt_id", "status", "output")] == [c1[k] for k in ("request_id", "attempt_id", "status", "output")]
+        and c1_after["goose"]["pid"] == pid_chat and c1_after["goose"]["session_id"] == c1["goose"]["session_id"]
+        and c1_after["goose"]["process_state"] == "exited"
+    )
     gdirs = sorted(p.name for p in (ctx.out / "profiles/builder-budget/goose").iterdir())
     case(
-        "chat, then a Builder run needing other process-wide budgets: the Host stops the chat's Goose process (gone) and runs the Builder on a new one in its own directory, with the saved model and output tokens on the wire",
+        "chat, then a Builder run needing other process-wide budgets: the Host stops the chat's Goose process (gone) and runs the Builder on a new one (new Goose session) in its own directory, with the saved model and output tokens on the wire; the earlier chat run still reports its own request/attempt, output and Goose session/process (now exited)",
         c1["status"] == "completed" and rb["status"] == "completed" and pid_builder != pid_chat and chat_gone
         and builder_req.get("model") == kernel["profile"]["model"] and builder_req.get("max_tokens") == kernel["output_tokens"]
-        and gdirs == ["g1", "g1-p1"],
+        and gdirs == ["g1", "g1-p1"] and chat_identity_kept and rb["goose"]["session_id"] != c1["goose"]["session_id"],
+        chat_run_after_replacement=c1_after["goose"], chat_identity_kept=chat_identity_kept,
         chat_pid=pid_chat, builder_pid=pid_builder, chat_process_gone=chat_gone, goose_dirs=gdirs,
         builder_wire={"model": builder_req.get("model"), "max_tokens": builder_req.get("max_tokens")},
     )
