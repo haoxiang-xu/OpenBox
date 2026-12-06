@@ -1,0 +1,1 @@
+{"started": true, "pid": 62332, "pgid": 62332, "leader_exit": 0, "seconds": 2.1, "peak_sampled_rss_mb": 2, "sample_interval_s": 2.0, "exit_grace_s": 10.0, "stopped_by": null, "cleanup": "confirmed_empty", "left_in_group": [], "cleanup_errors": []}

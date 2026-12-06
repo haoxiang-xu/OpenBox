@@ -1,0 +1,158 @@
+{
+  "label": "actual-goose",
+  "goose_binary_sha256": "87dce2da28a0bfc5f3bba51c41469c57d2cecddc1f61da4b924ed7fceb281732",
+  "host_binary_sha256": "e8b2076747c828cd0f01935d2f32f140555a74e1132042beab7430cefec12a97",
+  "release_host_binary_sha256": "6b2c71e0c67b9e913a39c6658d53c8cca1ba1dcb7ce1c7f938afe63342b9731a",
+  "repo_head": "7d2a84b4e4d5e720eb18a350296e31f643cf90f3",
+  "repo_dirty": false,
+  "passed": 6,
+  "total": 6,
+  "cases": [
+    {
+      "case": "R1: after a Builder run replaced the chat's Goose, the old chat run's identity cannot answer the new run's approval (refused, nothing dispatched), the old run sees none of the new run's calls, and Stop on the old run leaves the new run's pending approval in place; the run's own answer then dispatches once",
+      "pass": true,
+      "forged_answer": {
+        "code": 409,
+        "body": {
+          "refused": "approval_foreign"
+        }
+      },
+      "final": "completed",
+      "invocations": 1
+    },
+    {
+      "case": "R2: Stop while the replacement Goose is starting (old process already stopped): the run ends cancelled, no prompt reaches the provider, nothing is dispatched",
+      "pass": true,
+      "held": true,
+      "old_process_gone_at_hold": true,
+      "run": "cancelled",
+      "goose": {
+        "pid": null,
+        "process_group": null,
+        "process_state": "not_started",
+        "session_id": null
+      },
+      "provider_requests_before": 2,
+      "provider_requests_after": 2
+    },
+    {
+      "case": "R3: Host SIGKILL after a replacement: the replaced and the current Goose and the workers are gone; the next start's previous-children record is non-empty, lists the current Goose and every worker, and confirms each gone (none unknown)",
+      "pass": true,
+      "gone": {
+        "62583": true,
+        "62604": true,
+        "62573": true,
+        "62575": true
+      },
+      "previous_children": [
+        {
+          "group_members_found": [],
+          "previous": {
+            "environment_id": "env.python.core",
+            "generation": 1,
+            "pgid": 62573,
+            "pid": 62573,
+            "role": "worker",
+            "start_time": "Sun Dec  6 10:35:25 2026"
+          },
+          "termination": "confirmed_gone"
+        },
+        {
+          "group_members_found": [],
+          "previous": {
+            "environment_id": "env.rust.core",
+            "generation": 1,
+            "pgid": 62575,
+            "pid": 62575,
+            "role": "worker",
+            "start_time": "Sun Dec  6 10:35:25 2026"
+          },
+          "termination": "confirmed_gone"
+        },
+        {
+          "group_members_found": [],
+          "previous": {
+            "binary_sha256": "87dce2da28a0bfc5f3bba51c41469c57d2cecddc1f61da4b924ed7fceb281732",
+            "generation": 1,
+            "pgid": 62604,
+            "pid": 62604,
+            "role": "goose",
+            "start_time": "Sun Dec  6 10:35:38 2026"
+          },
+          "termination": "confirmed_gone"
+        }
+      ]
+    },
+    {
+      "case": "R4: a run that ends outcome_unknown while its tool call waits for approval: the Goose is retired, the pending approval is cancelled, a later approve is refused and nothing is dispatched or written",
+      "pass": true,
+      "status": "outcome_unknown",
+      "late_answer": {
+        "code": 409,
+        "body": {
+          "refused": "approval_already_decided"
+        }
+      },
+      "invocation": {
+        "admitted_at": "1796578556.255",
+        "approval": {
+          "approval_id": "4488418e09a7fe090a7e6ae67693aca8",
+          "arguments_sha256": "7c66a66939bec3f186198dd86ba336457da425267135f279a7bdc82cb319e26a",
+          "decided_at": "1796578562.219",
+          "decision": "cancelled",
+          "expires_at": "1796578616.260",
+          "requested_at": "1796578556.260"
+        },
+        "arguments_sha256": "7c66a66939bec3f186198dd86ba336457da425267135f279a7bdc82cb319e26a",
+        "binding_generation": 1,
+        "binding_id": "dev-profile-s2-binding",
+        "binding_rev": "dev-profile-s2-g1",
+        "caller": {
+          "id": "sess-r4/run-r4-1/f3257058586dca0a46482df30d0d3ec5",
+          "kind": "goose_gateway"
+        },
+        "dispatch": null,
+        "env_rev": "sha256:b4dd10c6b134f5d0fccad19f54ae24238cb29c8c8a27e9ce32ec0acf6e8ba3fa",
+        "environment_id": "env.python.core",
+        "goose_call_id": "call_fixture_0_0",
+        "invocation_id": "f2a468d819cd9409d232df8e410b530f",
+        "late": false,
+        "outcome": {
+          "error": {
+            "code": "cancelled",
+            "message": "cancelled while waiting for approval"
+          },
+          "recorded_at": "1796578562.225",
+          "result_sha256": null,
+          "status": "cancelled"
+        },
+        "policy": "needs_approval",
+        "policy_rev": "policy-s2",
+        "schema": "openbox.invocation.v1",
+        "tool": "write"
+      }
+    },
+    {
+      "case": "R6: a chat refused goose_command_prefix (after Goose is running) reports process_state not_started with no Goose session or pid, and sends no prompt",
+      "pass": true,
+      "refusal": {
+        "code": "goose_command_prefix",
+        "detail": "text starts with '!'"
+      },
+      "goose": {
+        "pid": null,
+        "process_group": null,
+        "process_state": "not_started",
+        "session_id": null
+      }
+    },
+    {
+      "case": "R5: the release Host refuses --goose-dev-tools-probe, contains no /v1/dev/tools/ route string, and as a --dev-goose Host completes a chat run on the fixture",
+      "pass": true,
+      "probe_exit": 1,
+      "probe_stderr": "Error: Custom { kind: Unsupported, error: \"--goose-dev-tools-probe is a test mode of debug builds only\" }",
+      "release_host_sha256": "6b2c71e0c67b9e913a39c6658d53c8cca1ba1dcb7ce1c7f938afe63342b9731a",
+      "run": "completed"
+    }
+  ]
+}

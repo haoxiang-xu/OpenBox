@@ -1,0 +1,20 @@
+{
+  "label": "PR 16 approved real-Goose batch (HAOXIANG, project thread 2026-12-06T17:31Z: 'dui rang dev claude pao')",
+  "code_tree": "identical to ff09f33 (head 7d2a84b reverts 8a8ef4d; git diff ff09f33 7d2a84b is empty)",
+  "offline": "official Goose v1.61.1, loopback fixture provider, no model API",
+  "results": {
+    "build": "supervisor-build.json",
+    "runtime_r1_r6": "runtime-r1-r6.json 6/6",
+    "builder": "builder.json 18/18",
+    "s2": "s2.json 30/30"
+  },
+  "supervision": "each actual-Goose step under apps/openbox-host/tests/supervise_batch.py (ff09f33 version); every cleanup confirmed_empty, no cleanup errors",
+  "not_covered": [
+    "Stop landing exactly while the old Goose process is being stopped (no hold point reaches it)",
+    "polling the old run while a replacement is in progress (Code Owner check)",
+    "S1 tools suite (no S1 code changed)",
+    "real model API (D3)",
+    "PuPu GUI (S5)"
+  ],
+  "note": "the build step took 2.1 s because the binaries for this exact tree were already built (cargo found nothing to rebuild); the first launch attempt at 8a8ef4d never ran a case (launch-line error) and is not evidence"
+}
