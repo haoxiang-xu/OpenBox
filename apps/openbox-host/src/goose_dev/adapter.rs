@@ -339,6 +339,7 @@ pub(crate) async fn read_goose_output<R: tokio::io::AsyncRead + Unpin>(
     observed: Arc<std::sync::Mutex<Observed>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     tools: Arc<std::sync::Mutex<Vec<String>>>,
+    pairing: Arc<Pairing>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -617,7 +618,14 @@ impl Goose {
         {
             let (pending, observed, stdin) = (pending.clone(), observed.clone(), stdin.clone());
             let tools = session_tools.clone();
-            tokio::spawn(read_goose_output(stdout, pending, observed, stdin, tools));
+            tokio::spawn(read_goose_output(
+                stdout,
+                pending,
+                observed,
+                stdin,
+                tools,
+                pairing.clone(),
+            ));
         }
         let goose = Self {
             pid,
