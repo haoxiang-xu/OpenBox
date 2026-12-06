@@ -1,0 +1,156 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "openbox.goose_dev.capabilities.v1"
+    },
+    "contract": {
+      "const": "goose-dev-v1"
+    },
+    "dev_profile_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "goose": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": "1.61.1"
+        },
+        "commit": {
+          "const": "66a0e6ce7c1cbe7da735779adcbf2035144f2906"
+        },
+        "binary_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "verified": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "version",
+        "commit",
+        "binary_sha256",
+        "verified"
+      ]
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "binary_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "version",
+        "commit",
+        "binary_sha256"
+      ]
+    },
+    "environments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "environment_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "environment_id",
+          "revision"
+        ]
+      }
+    },
+    "matrix": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "chat": {
+          "type": "boolean"
+        },
+        "builder_single_agent": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "chat",
+        "builder_single_agent"
+      ]
+    },
+    "real_provider": {
+      "type": "boolean"
+    },
+    "refusal_codes": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "dev_profile_required",
+          "goose_unavailable",
+          "goose_digest_mismatch",
+          "environment_changed",
+          "unsupported_node",
+          "multiple_agent_nodes",
+          "subagent_pool_unsupported",
+          "hooks_pool_unsupported",
+          "tool_unavailable",
+          "context_required",
+          "attachments_unsupported",
+          "provider_not_allowlisted",
+          "engine_binding_missing",
+          "engine_binding_stale",
+          "budget_unverifiable",
+          "budget_not_preservable",
+          "kernel_not_upgraded",
+          "goose_command_prefix",
+          "developer_absent",
+          "extensions_equal_gateway",
+          "tools_all_gateway",
+          "config_matches_generated",
+          "mode_is_approve",
+          "provider_allowlisted",
+          "no_system_config",
+          "no_custom_providers",
+          "no_plugins",
+          "no_skills",
+          "no_slash_commands",
+          "budget_effective",
+          "permission_store_empty",
+          "real_provider_not_authorized",
+          "run_busy"
+        ]
+      },
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "schema",
+    "contract",
+    "dev_profile_id",
+    "goose",
+    "host",
+    "environments",
+    "matrix",
+    "real_provider",
+    "refusal_codes"
+  ],
+  "title": "openbox.goose_dev.capabilities.v1",
+  "description": "Live instance answer. Main admits a dev run only from this answer.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

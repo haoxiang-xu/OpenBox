@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "openbox.goose_dev.start.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "profile_id",
+    "session_id",
+    "run_id",
+    "request_id",
+    "workspace_root"
+  ],
+  "properties": {
+    "schema": {
+      "const": "openbox.goose_dev.start.v1"
+    },
+    "profile_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+    },
+    "workspace_root": {
+      "type": "string",
+      "description": "Absolute path of the declared dev workspace; nothing is inherited from normal settings."
+    },
+    "chat": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 65536
+        }
+      },
+      "required": [
+        "text"
+      ]
+    },
+    "builder": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resource_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+        },
+        "edit_token": {
+          "type": "string"
+        },
+        "definition_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "document": {
+          "type": "object"
+        },
+        "engine_binding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "schema": {
+              "const": "pupu.goose_dev.engine_binding.v1"
+            },
+            "resource_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$"
+            },
+            "draft_digest": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "engine": {
+              "const": "goose"
+            },
+            "goose_artifact": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "version": {
+                  "const": "1.61.1"
+                },
+                "binary_sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                }
+              },
+              "required": [
+                "version",
+                "binary_sha256"
+              ]
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "schema",
+            "resource_id",
+            "draft_digest",
+            "engine",
+            "goose_artifact",
+            "provider"
+          ]
+        },
+        "inputs": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "resource_id",
+        "edit_token",
+        "definition_digest",
+        "document",
+        "engine_binding",
+        "inputs"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "chat"
+      ],
+      "not": {
+        "required": [
+          "builder"
+        ]
+      }
+    },
+    {
+      "required": [
+        "builder"
+      ],
+      "not": {
+        "required": [
+          "chat"
+        ]
+      }
+    }
+  ]
+}
