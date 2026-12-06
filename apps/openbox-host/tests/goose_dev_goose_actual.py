@@ -12,6 +12,7 @@ Usage (repository root, macOS arm64, debug Host build for the fault-injection ca
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import importlib.util
 import json
@@ -82,6 +83,28 @@ class Provider:
         return [r for r in self.requests if r["scripted"]]
 
 
+LIVE_HOSTS: list = []
+
+
+def _stop_live_hosts() -> None:
+    """On any exit (including a failed assertion), stop every Host this script
+    started and did not stop: SIGTERM for an orderly stop, then SIGKILL. Goose
+    and the workers exit with their Host (stdin EOF)."""
+    for proc in LIVE_HOSTS:
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=20)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+
+
+atexit.register(_stop_live_hosts)
+
+
 class DevHost:
     def __init__(self, ctx: "Ctx", name: str, provider: Provider | None, envs=("py", "rs"), needs_approval=("write", "file_sha256", "read"), profile: str | None = None, extra_env: dict | None = None, provider_name: str = "openai", goose_binary: Path | None = None, approval_ttl_ms: int = 60000, cfg_override: dict | None = None, provider_host: str | None = None, workspace: Path | None = None):
         self.ctx = ctx
@@ -108,6 +131,7 @@ class DevHost:
         env = {"PATH": "/usr/bin:/bin", "HOME": str(ctx.out / "host-home")}
         env.update(extra_env or {})
         self.proc = subprocess.Popen([str(ctx.host), "--dev-goose", str(path)], stdout=subprocess.PIPE, stderr=open(ctx.out / f"{name}.host.stderr.log", "w"), text=True, env=env, start_new_session=True)
+        LIVE_HOSTS.append(self.proc)
         line = self.proc.stdout.readline()
         if not line:
             raise RuntimeError(f"dev host {name} did not start")

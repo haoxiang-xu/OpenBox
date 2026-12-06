@@ -758,6 +758,535 @@
    },
    "saved": true
   },
+  "end_agent_field": {
+   "diagnostics": [],
+   "document": {
+    "edges": [
+     {
+      "id": "flow-start-agent",
+      "kind": "flow",
+      "source_node_id": "start",
+      "source_port_id": "out",
+      "target_node_id": "agent",
+      "target_port_id": "in"
+     },
+     {
+      "id": "flow-agent-end",
+      "kind": "flow",
+      "source_node_id": "agent",
+      "source_port_id": "out",
+      "target_node_id": "end",
+      "target_port_id": "in"
+     },
+     {
+      "id": "attach-tools-agent",
+      "kind": "attach",
+      "source_node_id": "tools",
+      "source_port_id": "attach_top",
+      "target_node_id": "agent",
+      "target_port_id": "attach_bot"
+     }
+    ],
+    "id": "goose-dev-end-field",
+    "kind": "agent",
+    "name": "goose-dev-end-field",
+    "nodes": [
+     {
+      "config": {
+       "execution": {
+        "outputs": [
+         {
+          "name": "text",
+          "source": {
+           "kind": "result",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ]
+       }
+      },
+      "id": "start",
+      "type": "start"
+     },
+     {
+      "config": {
+       "execution": {
+        "inputs": [
+         {
+          "missing": "error",
+          "name": "text",
+          "value": {
+           "kind": "ref",
+           "node_id": "start",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ],
+        "outputs": [
+         {
+          "name": "sha256",
+          "source": {
+           "kind": "result",
+           "path": [
+            "sha256"
+           ]
+          }
+         }
+        ]
+       },
+       "kernel": {
+        "history": "root",
+        "json_schema": {
+         "additionalProperties": false,
+         "properties": {
+          "sha256": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "sha256"
+         ],
+         "type": "object"
+        },
+        "max_iterations": 12,
+        "output_tokens": 512,
+        "overflow": "error",
+        "profile": {
+         "capabilities": {
+          "files": true,
+          "images": true,
+          "json_schema": true
+         },
+         "context_window": 1047576,
+         "credential_ref": "openai",
+         "endpoint": "https://api.openai.com/v1",
+         "id": "openai:gpt-4.1",
+         "model": "gpt-4.1",
+         "output_limit": 16384,
+         "protocol": "openai-responses",
+         "provider": "openai"
+        },
+        "prompt": "You are a careful file assistant. Do exactly what the task asks. Task: {{#input.text#}}",
+        "schema_version": 1
+       }
+      },
+      "id": "agent",
+      "type": "agent"
+     },
+     {
+      "config": {
+       "execution": {
+        "inputs": [
+         {
+          "missing": "error",
+          "name": "sha256",
+          "value": {
+           "kind": "ref",
+           "node_id": "agent",
+           "path": [
+            "sha256"
+           ]
+          }
+         }
+        ],
+        "outputs": [
+         {
+          "name": "sha256",
+          "source": {
+           "kind": "input",
+           "path": [
+            "sha256"
+           ]
+          }
+         }
+        ]
+       }
+      },
+      "id": "end",
+      "type": "end"
+     },
+     {
+      "config": {
+       "merge_with_user_selected": false,
+       "toolkits": [
+        {
+         "enabled_tools": [
+          "read",
+          "write"
+         ],
+         "id": "core"
+        }
+       ]
+      },
+      "id": "tools",
+      "type": "toolkit_pool"
+     }
+    ],
+    "schema_version": 1
+   },
+   "draft_digest": "a649dc12b7b929aaec5bc8160260f15a6e1275391ba8be1084a813ccab5c13ff",
+   "preflight": {
+    "definition_digest": "a649dc12b7b929aaec5bc8160260f15a6e1275391ba8be1084a813ccab5c13ff",
+    "ok": true
+   },
+   "saved": true
+  },
+  "end_renamed": {
+   "diagnostics": [],
+   "document": {
+    "edges": [
+     {
+      "id": "flow-start-agent",
+      "kind": "flow",
+      "source_node_id": "start",
+      "source_port_id": "out",
+      "target_node_id": "agent",
+      "target_port_id": "in"
+     },
+     {
+      "id": "flow-agent-end",
+      "kind": "flow",
+      "source_node_id": "agent",
+      "source_port_id": "out",
+      "target_node_id": "end",
+      "target_port_id": "in"
+     },
+     {
+      "id": "attach-tools-agent",
+      "kind": "attach",
+      "source_node_id": "tools",
+      "source_port_id": "attach_top",
+      "target_node_id": "agent",
+      "target_port_id": "attach_bot"
+     }
+    ],
+    "id": "goose-dev-end-renamed",
+    "kind": "agent",
+    "name": "goose-dev-end-renamed",
+    "nodes": [
+     {
+      "config": {
+       "execution": {
+        "outputs": [
+         {
+          "name": "text",
+          "source": {
+           "kind": "result",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ]
+       }
+      },
+      "id": "start",
+      "type": "start"
+     },
+     {
+      "config": {
+       "execution": {
+        "inputs": [
+         {
+          "missing": "error",
+          "name": "text",
+          "value": {
+           "kind": "ref",
+           "node_id": "start",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ],
+        "outputs": [
+         {
+          "name": "message",
+          "source": {
+           "kind": "result",
+           "path": [
+            "message"
+           ]
+          }
+         }
+        ]
+       },
+       "kernel": {
+        "history": "root",
+        "json_schema": null,
+        "max_iterations": 12,
+        "output_tokens": 512,
+        "overflow": "error",
+        "profile": {
+         "capabilities": {
+          "files": true,
+          "images": true,
+          "json_schema": true
+         },
+         "context_window": 1047576,
+         "credential_ref": "openai",
+         "endpoint": "https://api.openai.com/v1",
+         "id": "openai:gpt-4.1",
+         "model": "gpt-4.1",
+         "output_limit": 16384,
+         "protocol": "openai-responses",
+         "provider": "openai"
+        },
+        "prompt": "You are a careful file assistant. Do exactly what the task asks. Task: {{#input.text#}}",
+        "schema_version": 1
+       }
+      },
+      "id": "agent",
+      "type": "agent"
+     },
+     {
+      "config": {
+       "execution": {
+        "inputs": [
+         {
+          "missing": "error",
+          "name": "message",
+          "value": {
+           "kind": "ref",
+           "node_id": "agent",
+           "path": [
+            "message"
+           ]
+          }
+         }
+        ],
+        "outputs": [
+         {
+          "name": "answer",
+          "source": {
+           "kind": "input",
+           "path": [
+            "message"
+           ]
+          }
+         }
+        ]
+       }
+      },
+      "id": "end",
+      "type": "end"
+     },
+     {
+      "config": {
+       "merge_with_user_selected": false,
+       "toolkits": [
+        {
+         "enabled_tools": [
+          "read",
+          "write"
+         ],
+         "id": "core"
+        }
+       ]
+      },
+      "id": "tools",
+      "type": "toolkit_pool"
+     }
+    ],
+    "schema_version": 1
+   },
+   "draft_digest": "763d3e1888830383bbd69badc24cb045c325e066d6fe3428afbb352dce95361b",
+   "preflight": {
+    "definition_digest": "763d3e1888830383bbd69badc24cb045c325e066d6fe3428afbb352dce95361b",
+    "ok": true
+   },
+   "saved": true
+  },
+  "end_two_outputs": {
+   "diagnostics": [],
+   "document": {
+    "edges": [
+     {
+      "id": "flow-start-agent",
+      "kind": "flow",
+      "source_node_id": "start",
+      "source_port_id": "out",
+      "target_node_id": "agent",
+      "target_port_id": "in"
+     },
+     {
+      "id": "flow-agent-end",
+      "kind": "flow",
+      "source_node_id": "agent",
+      "source_port_id": "out",
+      "target_node_id": "end",
+      "target_port_id": "in"
+     },
+     {
+      "id": "attach-tools-agent",
+      "kind": "attach",
+      "source_node_id": "tools",
+      "source_port_id": "attach_top",
+      "target_node_id": "agent",
+      "target_port_id": "attach_bot"
+     }
+    ],
+    "id": "goose-dev-end-two",
+    "kind": "agent",
+    "name": "goose-dev-end-two",
+    "nodes": [
+     {
+      "config": {
+       "execution": {
+        "outputs": [
+         {
+          "name": "text",
+          "source": {
+           "kind": "result",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ]
+       }
+      },
+      "id": "start",
+      "type": "start"
+     },
+     {
+      "config": {
+       "execution": {
+        "inputs": [
+         {
+          "missing": "error",
+          "name": "text",
+          "value": {
+           "kind": "ref",
+           "node_id": "start",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ],
+        "outputs": [
+         {
+          "name": "reply",
+          "source": {
+           "kind": "result",
+           "path": [
+            "message"
+           ]
+          }
+         }
+        ]
+       },
+       "kernel": {
+        "history": "root",
+        "json_schema": null,
+        "max_iterations": 12,
+        "output_tokens": 512,
+        "overflow": "error",
+        "profile": {
+         "capabilities": {
+          "files": true,
+          "images": true,
+          "json_schema": true
+         },
+         "context_window": 1047576,
+         "credential_ref": "openai",
+         "endpoint": "https://api.openai.com/v1",
+         "id": "openai:gpt-4.1",
+         "model": "gpt-4.1",
+         "output_limit": 16384,
+         "protocol": "openai-responses",
+         "provider": "openai"
+        },
+        "prompt": "You are a careful file assistant. Do exactly what the task asks. Task: {{#input.text#}}",
+        "schema_version": 1
+       }
+      },
+      "id": "agent",
+      "type": "agent"
+     },
+     {
+      "config": {
+       "execution": {
+        "inputs": [
+         {
+          "missing": "error",
+          "name": "reply",
+          "value": {
+           "kind": "ref",
+           "node_id": "agent",
+           "path": [
+            "reply"
+           ]
+          }
+         },
+         {
+          "missing": "error",
+          "name": "task",
+          "value": {
+           "kind": "ref",
+           "node_id": "start",
+           "path": [
+            "text"
+           ]
+          }
+         }
+        ],
+        "outputs": [
+         {
+          "name": "answer",
+          "source": {
+           "kind": "input",
+           "path": [
+            "reply"
+           ]
+          }
+         },
+         {
+          "name": "task",
+          "source": {
+           "kind": "input",
+           "path": [
+            "task"
+           ]
+          }
+         }
+        ]
+       }
+      },
+      "id": "end",
+      "type": "end"
+     },
+     {
+      "config": {
+       "merge_with_user_selected": false,
+       "toolkits": [
+        {
+         "enabled_tools": [
+          "read",
+          "write"
+         ],
+         "id": "core"
+        }
+       ]
+      },
+      "id": "tools",
+      "type": "toolkit_pool"
+     }
+    ],
+    "schema_version": 1
+   },
+   "draft_digest": "9d7eae6ed04ff7c3b5ae2cfb4ea3cde78f4222f3548acdee342972fcd0bb5698",
+   "preflight": {
+    "definition_digest": "9d7eae6ed04ff7c3b5ae2cfb4ea3cde78f4222f3548acdee342972fcd0bb5698",
+    "ok": true
+   },
+   "saved": true
+  },
   "foreign_toolkit": {
    "diagnostics": [],
    "document": {

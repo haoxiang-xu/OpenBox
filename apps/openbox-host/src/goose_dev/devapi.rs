@@ -21,7 +21,9 @@ use super::core::{Core, CoreConfig, Decision, Policy, Respond, Route, recover};
 use super::env::read_record;
 use super::gateway::Gateway;
 use super::probe::{confirm_previous_children, start_time};
-use super::projection::{Projection, ProjectionInput, SYSTEM_PROMPT_KEY, project};
+use super::projection::{
+    OutputRow, Projection, ProjectionInput, SYSTEM_PROMPT_KEY, project, render_output,
+};
 use super::worker::{Worker, WorkerSpec};
 use axum::{
     Json, Router,
@@ -120,6 +122,8 @@ struct Run {
     user_text: String,
     output: Option<String>,
     projection_sha256: Option<String>,
+    /// Builder runs: the saved End mapping that builds the run output.
+    output_plan: Option<Vec<OutputRow>>,
     /// Stop latch for this run/attempt. Set by Stop before it awaits anything;
     /// checked after Goose startup, before the gateway caller is installed, and
     /// (by the adapter) before the preflight and under the stdin lock right
@@ -257,7 +261,12 @@ impl Dev {
                 "process_state": match &goose { None => "not_started", Some(g) if g.alive() => "running", Some(_) => "exited" },
             },
             "projection_sha256": r.projection_sha256,
-            "output": if r.status == "completed" { r.output.as_ref().map(|o| json!({"message": o})) } else { None },
+            "output": if r.status == "completed" {
+                r.output.as_ref().map(|o| match &r.output_plan {
+                    Some(plan) => render_output(plan, o),
+                    None => json!({"message": o}),
+                })
+            } else { None },
         }))
     }
 }
@@ -446,6 +455,7 @@ async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) 
             user_text: text.clone(),
             output: None,
             projection_sha256: projection.as_ref().map(|p| p.projection_sha256.clone()),
+            output_plan: projection.as_ref().map(|p| p.output_plan.clone()),
             stop: Arc::new(AtomicBool::new(false)),
         },
     );
@@ -467,10 +477,10 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
         Some((t, c)) => (Some(t), Some(c)),
         None => (d.cfg.max_tokens, d.cfg.context_limit),
     };
-    if slot.is_some()
-        && budget.is_some()
-        && *d.process_budget.lock().expect("budget") != Some(wanted)
-    {
+    // Every reuse of the generation's Goose process, chat or Builder, must run
+    // with the budget it wants: the budget is process-wide (GOOSE_MAX_TOKENS,
+    // GOOSE_CONTEXT_LIMIT), so a mismatch is refused before any prompt.
+    if slot.is_some() && *d.process_budget.lock().expect("budget") != Some(wanted) {
         return Err(Refusal {
             code: "budget_not_preservable".into(),
             detail: format!(

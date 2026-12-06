@@ -10,7 +10,7 @@ PuPu's own code, not written by hand:
      diagnostics and preflight verdict.
 
 Usage (python3 -I):
-  generate_fixture.py <PuPu checkout> <PuPu python> <Unchain src> <PuPu node_modules parent package.json> <out.json>
+  generate_fixture.py <PuPu checkout> <PuPu python> <Unchain src> <file:// URL of the package.json whose node_modules to use> <out.json>
 The PuPu checkout must be the commit named in the fixture (dev ddfebe31) and the
 Unchain source its release-qa pair (4566816).
 """

@@ -260,6 +260,37 @@ def main() -> None:
         refusal=rb["refusal"],
     )
 
+    # S3 acceptance: Builder first, then chat. The chat must not reuse the
+    # Builder's Goose process with the Builder's budgets.
+    pc = s2.Provider([{"text": "builder done"}, {"text": "never"}])
+    hc = s2.DevHost(ctx, "builder-then-chat", pc)
+    rb1 = builder_run(hc, "copy", {"text": "Answer with one word."})
+    before_chat = len(pc.scripted())
+    rc = hc.run("chat after a Builder run")
+    hc.stop()
+    case(
+        "Builder first, then chat: the chat is refused budget_not_preservable before any prompt (the running Goose has the Builder's process-wide budgets, not the Host's chat budgets)",
+        rb1["status"] == "completed" and rc["refusal"] and rc["refusal"]["code"] == "budget_not_preservable"
+        and len(pc.scripted()) == before_chat == 1,
+        builder_status=rb1["status"], chat_refusal=rc["refusal"], model_requests_before_chat=before_chat, model_requests_after_chat=len(pc.scripted()),
+    )
+
+    # ---------------- F2: the saved End mapping decides the output ----------------
+    pe = s2.Provider([{"text": "mapped answer"}, {"text": "two outputs"}, {"text": "never"}])
+    he = s2.DevHost(ctx, "end-mapping", pe)
+    renamed = builder_run(he, "end_renamed", {"text": "Answer briefly."})
+    two = builder_run(he, "end_two_outputs", {"text": "Answer briefly, twice."})
+    n_before = len(pe.scripted())
+    field = builder_run(he, "end_agent_field", {"text": "Give the sha256."})
+    he.stop()
+    case(
+        "PuPu-saved non-default End mappings: a renamed End output and an End with two outputs (Agent output renamed, one value from Start) produce exactly the saved output names; an End fed by a non-message Agent result field is refused before any prompt",
+        renamed["status"] == "completed" and renamed["output"] == {"answer": "mapped answer"}
+        and two["status"] == "completed" and two["output"] == {"answer": "two outputs", "task": "Answer briefly, twice."}
+        and field["status"] == "refused" and field["refusal"]["code"] == "unsupported_node" and len(pe.scripted()) == n_before == 2,
+        end_renamed_output=renamed["output"], end_two_outputs_output=two["output"], end_agent_field_refusal=field["refusal"],
+    )
+
     # ---------------- G: S2 carry-overs ----------------
     rel = {}
     for name, bp in {"absolute_loopback": "http://127.0.0.1:9/v1/chat/completions", "absolute_remote": "https://api.openai.com/v1/chat/completions", "parent": "../x"}.items():

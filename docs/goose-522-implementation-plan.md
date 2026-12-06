@@ -263,6 +263,19 @@ sha256 `87dce2da…281732`, tag → `66a0e6c`) behind the dev Host API; evidence
 - **Process-wide budgets.** `GOOSE_MAX_TOKENS`/`GOOSE_CONTEXT_LIMIT` are per Goose process, and one
   Goose process serves one binding generation. A Builder run whose saved budgets differ from the
   running process's is refused `budget_not_preservable`; it is never run with the wrong budget.
+  After the S3 acceptance the same check applies to chat: a chat that would reuse a Goose process
+  started for a Builder run with other budgets (for example Builder first, then chat) is refused
+  `budget_not_preservable` before any prompt.
+- **Start, Agent and End mappings (S3 acceptance).** The projection follows the saved mappings
+  instead of assuming names: an Agent input that references a Start output is resolved through
+  Start's output mapping to its run-input path; the run output is built from the End node's
+  output mapping. Supported: Agent outputs whose source is the Agent result `message`; End inputs
+  that reference such an Agent output exactly, a literal, or a Start-derived value; End outputs
+  whose source is an End input. Any other shape (an Agent output from another result field, such
+  as a `json_schema` property; a path below the message; an End output from a result) is refused
+  `unsupported_node` before dispatch, never answered as `{message}`. Evidence uses documents that
+  PuPu's own modules built and its store saved (fixture variants `end_renamed`, `end_two_outputs`,
+  `end_agent_field`).
 - **Per-run tool set.** A Builder run opens a new recipe session; the gateway serves only the tools
   its toolkit pools enable (enforced at the gateway, and advertised to Goose through the recipe
   extension's `available_tools`). The restriction stays until the next session is opened, since the

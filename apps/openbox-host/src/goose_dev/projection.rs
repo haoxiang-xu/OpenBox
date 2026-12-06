@@ -18,6 +18,7 @@ use super::adapter::{GOOSE_BINARY_SHA256, GOOSE_VERSION, PROVIDER_ALLOWLIST, Ref
 use super::canon::{canonical, sha256_hex, value_sha256};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
 
 pub const BINDING_SCHEMA: &str = "pupu.goose_dev.engine_binding.v1";
 
@@ -35,6 +36,9 @@ pub struct Projection {
     /// instructions after `session/new`, never part of the recipe.
     pub system_prompt: String,
     pub tools: Vec<String>,
+    /// The saved End node's output mapping, compiled: the run's output object
+    /// is built from it, never a fixed `{message}` shape.
+    pub output_plan: Vec<OutputRow>,
     pub max_tokens: u64,
     pub context_limit: u64,
     pub provider: String,
@@ -55,7 +59,10 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 
 /// Resolve one input binding value against the run inputs (Start outputs).
 /// Returns `None` when the value is missing.
-fn resolve(expr: &Value, inputs: &Value) -> Result<Option<Value>, Refusal> {
+/// Start's output mapping: output name -> path into the run inputs.
+type StartMap = HashMap<String, Vec<Value>>;
+
+fn resolve(expr: &Value, inputs: &Value, start: &StartMap) -> Result<Option<Value>, Refusal> {
     match s(expr, "kind") {
         "literal" => Ok(Some(expr["value"].clone())),
         "ref" => {
@@ -65,25 +72,27 @@ fn resolve(expr: &Value, inputs: &Value) -> Result<Option<Value>, Refusal> {
                     "input reference to a node other than Start",
                 ));
             }
-            let mut cur = inputs;
-            for p in expr["path"].as_array().cloned().unwrap_or_default() {
-                cur = match &p {
-                    Value::String(k) => match cur.get(k) {
-                        Some(v) => v,
-                        None => return Ok(None),
-                    },
-                    Value::Number(n) => match n.as_u64().and_then(|i| cur.get(i as usize)) {
-                        Some(v) => v,
-                        None => return Ok(None),
-                    },
-                    _ => return Ok(None),
-                };
-            }
-            Ok(Some(cur.clone()))
+            // A reference names a Start *output*; Start maps it to a path in
+            // the run inputs.
+            let path = expr["path"].as_array().cloned().unwrap_or_default();
+            let Some(head) = path.first().and_then(Value::as_str) else {
+                return Err(refuse(
+                    "unsupported_node",
+                    "Start reference without an output name",
+                ));
+            };
+            let Some(source) = start.get(head) else {
+                return Err(refuse(
+                    "unsupported_node",
+                    format!("reference to unknown Start output {head}"),
+                ));
+            };
+            let full: Vec<Value> = source.iter().chain(path[1..].iter()).cloned().collect();
+            Ok(walk(inputs, &full))
         }
         "first_present" => {
             for v in expr["values"].as_array().cloned().unwrap_or_default() {
-                if let Some(x) = resolve(&v, inputs)? {
+                if let Some(x) = resolve(&v, inputs, start)? {
                     return Ok(Some(x));
                 }
             }
@@ -157,6 +166,170 @@ fn template_syntax(v: &Value) -> Option<String> {
     }
 }
 
+/// One End output: its name and where its value comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputRow {
+    pub name: String,
+    pub value: OutputValue,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutputValue {
+    /// The single Agent's final assistant text (its result `message`).
+    AgentMessage,
+    /// A value fixed at projection time (literal or Start-derived input).
+    Fixed(Value),
+}
+
+/// The run output for a completed Builder run.
+pub fn render_output(plan: &[OutputRow], message: &str) -> Value {
+    let mut out = Map::new();
+    for row in plan {
+        let v = match &row.value {
+            OutputValue::AgentMessage => Value::String(message.to_owned()),
+            OutputValue::Fixed(v) => v.clone(),
+        };
+        out.insert(row.name.clone(), v);
+    }
+    Value::Object(out)
+}
+
+fn walk(mut cur: &Value, path: &[Value]) -> Option<Value> {
+    for p in path {
+        cur = match p {
+            Value::String(k) => cur.get(k)?,
+            Value::Number(n) => cur.get(usize::try_from(n.as_u64()?).ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur.clone())
+}
+
+fn start_map(start: Option<&Value>) -> Result<StartMap, Refusal> {
+    let mut map = StartMap::new();
+    let Some(start) = start else {
+        return Ok(map);
+    };
+    for row in start["config"]["execution"]["outputs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let src = &row["source"];
+        if s(src, "kind") != "result" {
+            return Err(refuse(
+                "unsupported_node",
+                format!(
+                    "Start output {} has source kind {}",
+                    s(&row, "name"),
+                    s(src, "kind")
+                ),
+            ));
+        }
+        map.insert(
+            s(&row, "name").to_owned(),
+            src["path"].as_array().cloned().unwrap_or_default(),
+        );
+    }
+    Ok(map)
+}
+
+/// Compile the Agent and End output mappings. Supported: Agent outputs whose
+/// source is the Agent result `message`; End inputs that reference such an
+/// Agent output exactly, or a literal / Start-derived value; End outputs whose
+/// source is an End input. Anything else is refused before dispatch.
+fn output_plan(
+    agent: &Value,
+    end: &Value,
+    inputs: &Value,
+    start: &StartMap,
+) -> Result<Vec<OutputRow>, Refusal> {
+    let agent_id = s(agent, "id");
+    let mut agent_outputs = HashSet::new();
+    for row in agent["config"]["execution"]["outputs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let src = &row["source"];
+        if s(src, "kind") != "result" || src["path"] != json!(["message"]) {
+            return Err(refuse(
+                "unsupported_node",
+                format!(
+                    "Agent output {} maps {}; only the result message is supported",
+                    s(&row, "name"),
+                    src
+                ),
+            ));
+        }
+        agent_outputs.insert(s(&row, "name").to_owned());
+    }
+    let mut end_inputs: HashMap<String, OutputValue> = HashMap::new();
+    for row in end["config"]["execution"]["inputs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let name = s(&row, "name").to_owned();
+        let expr = &row["value"];
+        let value = if s(expr, "kind") == "ref" && s(expr, "node_id") == agent_id {
+            let path = expr["path"].as_array().cloned().unwrap_or_default();
+            match path.as_slice() {
+                [Value::String(m)] if agent_outputs.contains(m) => OutputValue::AgentMessage,
+                _ => {
+                    return Err(refuse(
+                        "unsupported_node",
+                        format!("End input {name} references Agent path {}", expr["path"]),
+                    ));
+                }
+            }
+        } else {
+            match (resolve(expr, inputs, start)?, s(&row, "missing")) {
+                (Some(v), _) => OutputValue::Fixed(v),
+                (None, "null") => OutputValue::Fixed(Value::Null),
+                (None, "default") => OutputValue::Fixed(row["default"].clone()),
+                (None, _) => {
+                    return Err(refuse(
+                        "unsupported_node",
+                        format!("required End input {name} is missing"),
+                    ));
+                }
+            }
+        };
+        end_inputs.insert(name, value);
+    }
+    let mut plan = vec![];
+    for row in end["config"]["execution"]["outputs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let name = s(&row, "name").to_owned();
+        let src = &row["source"];
+        let path = src["path"].as_array().cloned().unwrap_or_default();
+        let head = path.first().and_then(Value::as_str).unwrap_or("");
+        let value = match (s(src, "kind"), end_inputs.get(head)) {
+            ("input", Some(OutputValue::AgentMessage)) if path.len() == 1 => {
+                OutputValue::AgentMessage
+            }
+            ("input", Some(OutputValue::Fixed(v))) => {
+                OutputValue::Fixed(walk(v, &path[1..]).unwrap_or(Value::Null))
+            }
+            _ => {
+                return Err(refuse(
+                    "unsupported_node",
+                    format!("End output {name} maps {src}"),
+                ));
+            }
+        };
+        plan.push(OutputRow { name, value });
+    }
+    if plan.is_empty() {
+        return Err(refuse("unsupported_node", "End node has no outputs"));
+    }
+    Ok(plan)
+}
+
 pub struct ProjectionInput<'a> {
     pub resource_id: &'a str,
     pub definition_digest: &'a str,
@@ -218,9 +391,12 @@ pub fn project(p: &ProjectionInput<'_>) -> Result<Projection, Refusal> {
     let nodes = doc["nodes"].as_array().cloned().unwrap_or_default();
     let mut agents = vec![];
     let mut pools = vec![];
+    let mut starts = vec![];
+    let mut ends = vec![];
     for n in &nodes {
         match s(n, "type") {
-            "start" | "end" => {}
+            "start" => starts.push(n.clone()),
+            "end" => ends.push(n.clone()),
             "agent" => agents.push(n.clone()),
             "toolkit_pool" => pools.push(n.clone()),
             "subagent_pool" => return Err(refuse("subagent_pool_unsupported", s(n, "id"))),
@@ -234,6 +410,13 @@ pub fn project(p: &ProjectionInput<'_>) -> Result<Projection, Refusal> {
             format!("{} Agent nodes", agents.len()),
         ));
     }
+    if starts.len() > 1 || ends.len() != 1 {
+        return Err(refuse(
+            "unsupported_node",
+            format!("{} Start and {} End nodes", starts.len(), ends.len()),
+        ));
+    }
+    let start = start_map(starts.first())?;
     let agent = &agents[0]["config"];
     let Some(kernel) = agent.get("kernel") else {
         return Err(refuse(
@@ -270,7 +453,7 @@ pub fn project(p: &ProjectionInput<'_>) -> Result<Projection, Refusal> {
         .unwrap_or_default()
     {
         let name = s(&row, "name").to_owned();
-        let value = resolve(&row["value"], p.inputs)?;
+        let value = resolve(&row["value"], p.inputs, &start)?;
         let missing = s(&row, "missing");
         let value = match (value, missing) {
             (Some(v), _) => v,
@@ -326,6 +509,7 @@ pub fn project(p: &ProjectionInput<'_>) -> Result<Projection, Refusal> {
         return Err(refuse("tool_unavailable", missing.join(", ")));
     }
     tools.sort();
+    let output_plan = output_plan(&agents[0], &ends[0], p.inputs, &start)?;
     let system_prompt = render_prompt(s(kernel, "prompt"), &resolved);
     let task = canonical(&Value::Object(resolved));
     let mut settings = json!({"goose_provider": provider, "goose_model": s(profile, "model")});
@@ -364,6 +548,7 @@ pub fn project(p: &ProjectionInput<'_>) -> Result<Projection, Refusal> {
         task,
         system_prompt,
         tools,
+        output_plan,
         max_tokens: output_tokens,
         context_limit: context_window,
         provider,
@@ -579,5 +764,115 @@ mod tests {
             "unsupported_node",
             "required text missing"
         );
+    }
+
+    fn code(r: Result<Projection, Refusal>) -> String {
+        r.err().map(|e| e.code).unwrap_or_default()
+    }
+
+    /// Set `pointer` (relative to the node's `config/execution`) on node `id`.
+    fn set(doc: &mut Value, id: &str, pointer: &str, v: Value) {
+        let n = doc["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|n| n["id"] == id)
+            .unwrap();
+        *n.pointer_mut(&format!("/config/execution{pointer}"))
+            .unwrap() = v;
+    }
+
+    fn project_doc(doc: &Value, inputs: &Value) -> Result<Projection, Refusal> {
+        let digest = sha256_hex(canonical(doc).as_bytes());
+        let mut b = binding(&digest, "openai");
+        b["resource_id"] = doc["id"].clone();
+        let tools = gateway();
+        project(&ProjectionInput {
+            resource_id: doc["id"].as_str().unwrap(),
+            definition_digest: &digest,
+            document: doc,
+            engine_binding: Some(&b),
+            inputs,
+            gateway_tools: &tools,
+            gateway_url: "http://127.0.0.1:1/mcp",
+            gateway_authorization: "Bearer x",
+        })
+    }
+
+    /// S3 acceptance: the saved End mapping decides the run output; documents
+    /// saved through PuPu's store (fixture variants end_*).
+    #[test]
+    fn end_output_mapping_is_projected_not_ignored() {
+        let t = json!({"text": "Copy README.md."});
+        let plan = |v: &str| run(v, t.clone(), |_| {}).unwrap().output_plan;
+        assert_eq!(
+            render_output(&plan("copy"), "done"),
+            json!({"message": "done"})
+        );
+        assert_eq!(
+            render_output(&plan("end_renamed"), "done"),
+            json!({"answer": "done"})
+        );
+        assert_eq!(
+            render_output(&plan("end_two_outputs"), "done"),
+            json!({"answer": "done", "task": "Copy README.md."})
+        );
+        // An Agent output from a result field other than the message (a
+        // json_schema field) has no Goose equivalent here: refused before any
+        // dispatch, never silently returned as `message`.
+        assert_eq!(
+            code(run("end_agent_field", t.clone(), |_| {})),
+            "unsupported_node"
+        );
+    }
+
+    #[test]
+    fn unsupported_start_and_end_shapes_are_refused() {
+        let f = fixture();
+        let base = f["results"]["copy"]["document"].clone();
+        let t = json!({"text": "x"});
+        let cases: [(&str, &str, &str, Value); 5] = [
+            (
+                "End output from an unknown End input",
+                "end",
+                "/outputs/0/source/path",
+                json!(["nope"]),
+            ),
+            (
+                "End output source kind result",
+                "end",
+                "/outputs/0/source/kind",
+                json!("result"),
+            ),
+            (
+                "End input below the Agent message",
+                "end",
+                "/inputs/0/value/path",
+                json!(["message", "x"]),
+            ),
+            (
+                "Start output from a non-result source",
+                "start",
+                "/outputs/0/source/kind",
+                json!("input"),
+            ),
+            (
+                "Agent input from an unknown Start output",
+                "agent",
+                "/inputs/0/value/path",
+                json!(["query"]),
+            ),
+        ];
+        for (what, id, ptr, v) in cases {
+            let mut doc = base.clone();
+            set(&mut doc, id, ptr, v);
+            assert_eq!(code(project_doc(&doc, &t)), "unsupported_node", "{what}");
+        }
+        // A renamed Start output is followed to its run-input path.
+        let mut doc = base.clone();
+        set(&mut doc, "start", "/outputs/0/name", json!("query"));
+        set(&mut doc, "agent", "/inputs/0/value/path", json!(["query"]));
+        let p = project_doc(&doc, &t).unwrap();
+        assert_eq!(p.task, canonical(&json!({"text": "x"})));
     }
 }

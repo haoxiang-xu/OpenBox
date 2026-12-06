@@ -11,7 +11,7 @@ const io = await import(`${R}/skeleton_io.js`);
 const k = await import(`${R}/kernel_config.js`);
 const must = (r) => { if (!r.ok) throw new Error(JSON.stringify(r.problem)); return r.document; };
 
-function base({ id, prompt, toolkits, outputTokens, jsonSchema, kernel = true, extraInputs = [] }) {
+function base({ id, prompt, toolkits, outputTokens, jsonSchema, kernel = true, extraInputs = [], io: ioOverride }) {
   let doc = must(g.new_agent_document({ id, name: id }));
   doc = must(g.add_node(doc, { type: 'toolkit_pool' }));
   doc = must(g.connect_nodes(doc, { kind: 'attach', source_node_id: 'tools', source_port_id: 'attach_top', target_node_id: 'agent', target_port_id: 'attach_bot' }));
@@ -21,6 +21,7 @@ function base({ id, prompt, toolkits, outputTokens, jsonSchema, kernel = true, e
   node('agent').config.execution.outputs = [io.make_output_mapping({ name: 'message', kind: 'result', path: ['message'] })];
   node('end').config.execution.inputs = [io.make_binding({ name: 'message', value: io.ref_expression('agent', ['message']), missing: 'error' })];
   node('end').config.execution.outputs = [io.make_output_mapping({ name: 'message', kind: 'input', path: ['message'] })];
+  if (ioOverride) ioOverride(node);
   if (kernel) {
     const kc = k.new_kernel_config(profile, { prompt });
     if (outputTokens) kc.output_tokens = outputTokens;
@@ -46,6 +47,29 @@ out.context_required = base({ id: 'goose-dev-context', prompt: PROMPT, toolkits:
 out.attachments = base({ id: 'goose-dev-images', prompt: PROMPT, toolkits: TOOLS, outputTokens: 512, extraInputs: ['images'] }).doc;
 out.json_schema = base({ id: 'goose-dev-schema', prompt: PROMPT, toolkits: TOOLS, outputTokens: 512, jsonSchema: { type: 'object', properties: { sha256: { type: 'string' } }, required: ['sha256'], additionalProperties: false } }).doc;
 out.template_text = base({ id: 'goose-dev-template', prompt: 'Literal braces stay text: {{ not_a_var }} {% if x %}y{% endif %} Task: {{#input.text#}}', toolkits: TOOLS, outputTokens: 512 }).doc;
+// Non-default output mappings, set with PuPu's own value helpers (the ones the
+// Builder's Agent and End panels call).
+out.end_renamed = base({ id: 'goose-dev-end-renamed', prompt: PROMPT, toolkits: TOOLS, outputTokens: 512,
+  io: (node) => { node('end').config.execution.outputs = [io.make_output_mapping({ name: 'answer', kind: 'input', path: ['message'] })]; } }).doc;
+out.end_two_outputs = base({ id: 'goose-dev-end-two', prompt: PROMPT, toolkits: TOOLS, outputTokens: 512,
+  io: (node) => {
+    node('agent').config.execution.outputs = [io.make_output_mapping({ name: 'reply', kind: 'result', path: ['message'] })];
+    node('end').config.execution.inputs = [
+      io.make_binding({ name: 'reply', value: io.ref_expression('agent', ['reply']), missing: 'error' }),
+      io.make_binding({ name: 'task', value: io.ref_expression('start', ['text']), missing: 'error' }),
+    ];
+    node('end').config.execution.outputs = [
+      io.make_output_mapping({ name: 'answer', kind: 'input', path: ['reply'] }),
+      io.make_output_mapping({ name: 'task', kind: 'input', path: ['task'] }),
+    ];
+  } }).doc;
+out.end_agent_field = base({ id: 'goose-dev-end-field', prompt: PROMPT, toolkits: TOOLS, outputTokens: 512,
+  jsonSchema: { type: 'object', properties: { sha256: { type: 'string' } }, required: ['sha256'], additionalProperties: false },
+  io: (node) => {
+    node('agent').config.execution.outputs = [io.make_output_mapping({ name: 'sha256', kind: 'result', path: ['sha256'] })];
+    node('end').config.execution.inputs = [io.make_binding({ name: 'sha256', value: io.ref_expression('agent', ['sha256']), missing: 'error' })];
+    node('end').config.execution.outputs = [io.make_output_mapping({ name: 'sha256', kind: 'input', path: ['sha256'] })];
+  } }).doc;
 // Attach pools to the Agent; put an extra execution node into the flow
 // (Agent -> X -> End) with PuPu's own edge commands.
 for (const [variant, type] of [['subagent_pool', 'subagent_pool'], ['hooks_pool', 'hooks_pool']]) {
