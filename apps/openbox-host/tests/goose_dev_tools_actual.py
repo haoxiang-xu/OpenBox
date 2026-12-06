@@ -15,6 +15,7 @@ environments, their pinned records, the probe journals and worker stderr logs.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -59,6 +60,27 @@ def wait_gone(pids: list[int], seconds: float) -> dict:
     return {str(p): (not alive(p)) for p in pids}
 
 
+LIVE_HOSTS: list = []
+
+
+def _stop_live_hosts() -> None:
+    """On any exit (including a failed assertion), stop every probe Host this
+    script started and did not stop; its workers exit on stdin EOF."""
+    for proc in LIVE_HOSTS:
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=20)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+
+
+atexit.register(_stop_live_hosts)
+
+
 class Probe:
     def __init__(self, host: Path, config: dict, root: Path, name: str) -> None:
         self.cfg_path = root / f"{name}.config.json"
@@ -70,6 +92,7 @@ class Probe:
             text=True,
             start_new_session=True,
         )
+        LIVE_HOSTS.append(self.proc)
         line = self.proc.stdout.readline()
         if not line:
             raise RuntimeError(f"probe {name} did not start")

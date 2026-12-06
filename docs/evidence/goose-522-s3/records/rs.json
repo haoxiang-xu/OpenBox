@@ -1,0 +1,32 @@
+{
+  "closure": {
+    "closure_sha256": "0449bc56186b2194e99a87375b4ad1181c7fc43be516d23933ba76a0f65340fe",
+    "lock_kind": "Cargo.lock",
+    "lock_sha256": "2c49690c75337d79e3ecce13cc54ae77d9bc064e82b226f8cf04d94b381dd00e"
+  },
+  "entrypoint": [
+    "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3b/envs/rs/bin/openbox-rs-worker"
+  ],
+  "environment_id": "env.rust.core",
+  "host_services": [
+    "workspace"
+  ],
+  "isolation": {
+    "effective": "host-process",
+    "requested": "none"
+  },
+  "language": "rust",
+  "platform": "darwin-arm64",
+  "revision": "sha256:d31f8fa69d08425878105057178b09c45eb85c629907f9a60bd31653884a9c3d",
+  "runtime": {
+    "executable_sha256": "0449bc56186b2194e99a87375b4ad1181c7fc43be516d23933ba76a0f65340fe",
+    "target": "aarch64-apple-darwin"
+  },
+  "schema": "openbox.tool_environment.v1",
+  "tools": [
+    {
+      "descriptor_sha256": "7451b8bad5121a1fa572b730c8b660c95cfa6911ac7a5293c1bb08edf30c7316",
+      "name": "file_sha256"
+    }
+  ]
+}

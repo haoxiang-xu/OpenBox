@@ -1,0 +1,839 @@
+{
+  "label": "actual-worker",
+  "host_binary": "/Users/red/Desktop/GITRepo/OpenBox-goose522/target/debug/openbox-host",
+  "host_binary_sha256": "3d40eac48c24370b72cae7340aa2976a17e7b2f2be8505c4a02798f536d5918c",
+  "repo_head": "48de215444c1c728e161c8971fa784ffd87da00f",
+  "repo_dirty": false,
+  "unchain_commit": "4276d71a811c1229915843bed60c5b3273dd74a4",
+  "python_running_this_script": "/opt/anaconda3/bin/python3",
+  "passed": 26,
+  "total": 26,
+  "cases": [
+    {
+      "case": "provenance: actual interpreter, sys.path and imported module files of the Python worker; Rust binary digest",
+      "pass": true,
+      "python_executable": "/opt/homebrew/Cellar/python@3.12/3.12.10_1/Frameworks/Python.framework/Versions/3.12/bin/python3.12",
+      "python_sys_path": [
+        "/opt/homebrew/Cellar/python@3.12/3.12.10_1/Frameworks/Python.framework/Versions/3.12/lib/python312.zip",
+        "/opt/homebrew/Cellar/python@3.12/3.12.10_1/Frameworks/Python.framework/Versions/3.12/lib/python3.12",
+        "/opt/homebrew/Cellar/python@3.12/3.12.10_1/Frameworks/Python.framework/Versions/3.12/lib/python3.12/lib-dynload",
+        "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/envs/py/venv/lib/python3.12/site-packages"
+      ],
+      "unchain_core_module_files": [
+        {
+          "file": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/envs/py/venv/lib/python3.12/site-packages/unchain/toolkits/builtin/core/__init__.py",
+          "name": "unchain.toolkits.builtin.core"
+        },
+        {
+          "file": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/envs/py/venv/lib/python3.12/site-packages/unchain/toolkits/builtin/core/coding_backend.py",
+          "name": "unchain.toolkits.builtin.core.coding_backend"
+        },
+        {
+          "file": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/envs/py/venv/lib/python3.12/site-packages/unchain/toolkits/builtin/core/core.py",
+          "name": "unchain.toolkits.builtin.core.core"
+        },
+        {
+          "file": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/envs/py/venv/lib/python3.12/site-packages/unchain/toolkits/builtin/core/lsp_runtime.py",
+          "name": "unchain.toolkits.builtin.core.lsp_runtime"
+        },
+        {
+          "file": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/envs/py/venv/lib/python3.12/site-packages/unchain/toolkits/builtin/core/shell_runtime.py",
+          "name": "unchain.toolkits.builtin.core.shell_runtime"
+        },
+        {
+          "file": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/envs/py/venv/lib/python3.12/site-packages/unchain/toolkits/builtin/core/web_backend.py",
+          "name": "unchain.toolkits.builtin.core.web_backend"
+        },
+        {
+          "file": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/envs/py/venv/lib/python3.12/site-packages/unchain/toolkits/builtin/core/web_fetch.py",
+          "name": "unchain.toolkits.builtin.core.web_fetch"
+        }
+      ],
+      "rust_executable": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/envs/rs/bin/openbox-rs-worker",
+      "env_revisions": {
+        "py": "sha256:0441d22cbbd75a91d02cfbf2a66aae4c4322c9a5291bc743e89102c40d82d464",
+        "py-test": "sha256:9765bed00c6ea24bdb5c463dae6ab6cbc7f81a13a3e465a119f7f6080e37128d",
+        "rs": "sha256:28eeb96b9978c56fbe94b6ca7fc0566fd59a0b72ca11a3d84c7ba93160ece00a",
+        "rs-test": "sha256:13b9c912ed61d3f518ec57fb35076cd5fe6d984bd3962d4d87356ee67494dd11"
+      }
+    },
+    {
+      "case": "import audit: no Unchain Agent/KernelLoop/RunState/ToolExecutionHarness module loaded in the Python worker",
+      "pass": true,
+      "unchain_modules_loaded": [
+        "unchain",
+        "unchain.execution",
+        "unchain.input",
+        "unchain.input.human_input",
+        "unchain.input.media",
+        "unchain.toolkits",
+        "unchain.toolkits.base",
+        "unchain.toolkits.builtin",
+        "unchain.toolkits.builtin.agent_reach",
+        "unchain.toolkits.builtin.agent_reach.agent_reach",
+        "unchain.toolkits.builtin.core",
+        "unchain.toolkits.builtin.core.coding_backend",
+        "unchain.toolkits.builtin.core.core",
+        "unchain.toolkits.builtin.core.lsp_runtime",
+        "unchain.toolkits.builtin.core.shell_runtime",
+        "unchain.toolkits.builtin.core.web_backend",
+        "unchain.toolkits.builtin.core.web_fetch",
+        "unchain.toolkits.builtin.plan",
+        "unchain.toolkits.builtin.plan.plan",
+        "unchain.toolkits.mcp",
+        "unchain.tools",
+        "unchain.tools.decorators",
+        "unchain.tools.models",
+        "unchain.tools.output_management",
+        "unchain.tools.timeline_policy",
+        "unchain.tools.tool",
+        "unchain.tools.toolkit"
+      ]
+    },
+    {
+      "case": "gateway tools/list serves Python and Rust tools in one list",
+      "pass": true,
+      "tools": [
+        "file_sha256",
+        "read",
+        "test_block",
+        "write"
+      ]
+    },
+    {
+      "case": "approve Rust file_sha256 through the gateway; result recomputed independently",
+      "pass": true,
+      "reply": {
+        "id": 3,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"path\":\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/workspace/README.md\",\"sha256\":\"37830d8d874dd58791e0ef52055b5cc85b66f44acd6db5c3dac6497ef3299e55\",\"size\":40}",
+              "type": "text"
+            }
+          ],
+          "isError": false
+        }
+      },
+      "independent_sha256": "37830d8d874dd58791e0ef52055b5cc85b66f44acd6db5c3dac6497ef3299e55"
+    },
+    {
+      "case": "approve Python write through the gateway; file read back independently",
+      "pass": true,
+      "reply": {
+        "id": 4,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"bytes_written\":65,\"operation\":\"create\",\"original_file\":{\"exists\":false,\"path\":\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/workspace/notes/hash.txt\",\"sha1\":\"\",\"total_lines\":0},\"path\":\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/workspace/notes/hash.txt\",\"structured_patch\":{\"after_bytes\":65,\"after_lines\":1,\"before_bytes\":0,\"before_lines\":0,\"type\":\"create_file\"}}",
+              "type": "text"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "case": "real CoreToolkit refusal: write to an existing file not read first is a failed (denied) outcome, file unchanged",
+      "pass": true,
+      "reply": {
+        "id": 5,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"error\":{\"code\":\"denied\",\"message\":\"existing files must be fully read before write or edit\"},\"invocation_id\":\"da8e578d51b228a6b2888a59629cdd2a\",\"status\":\"failed\"}",
+              "type": "text"
+            }
+          ],
+          "isError": true
+        }
+      },
+      "outcome": {
+        "error": {
+          "code": "denied",
+          "message": "existing files must be fully read before write or edit"
+        },
+        "recorded_at": "1796524985.829",
+        "result_sha256": null,
+        "status": "failed"
+      }
+    },
+    {
+      "case": "real CoreToolkit refusal: write under a nonexistent parent is a failed (invalid_arguments) outcome, nothing created",
+      "pass": true,
+      "reply": {
+        "id": 6,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"error\":{\"code\":\"invalid_arguments\",\"message\":\"parent directory does not exist: /private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/workspace/no-such-dir\"},\"invocation_id\":\"10c342f182f86abb95381f18eff031fc\",\"status\":\"failed\"}",
+              "type": "text"
+            }
+          ],
+          "isError": true
+        }
+      },
+      "outcome": {
+        "error": {
+          "code": "invalid_arguments",
+          "message": "parent directory does not exist: /private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/workspace/no-such-dir"
+        },
+        "recorded_at": "1796524985.862",
+        "result_sha256": null,
+        "status": "failed"
+      }
+    },
+    {
+      "case": "real CoreToolkit refusal: write outside the workspace is a failed (denied) outcome, nothing created",
+      "pass": true,
+      "reply": {
+        "id": 7,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"error\":{\"code\":\"denied\",\"message\":\"path is outside all workspace roots\"},\"invocation_id\":\"3d5049d2ae577f8bdc84cc064d763bca\",\"status\":\"failed\"}",
+              "type": "text"
+            }
+          ],
+          "isError": true
+        }
+      },
+      "outcome": {
+        "error": {
+          "code": "denied",
+          "message": "path is outside all workspace roots"
+        },
+        "recorded_at": "1796524985.894",
+        "result_sha256": null,
+        "status": "failed"
+      }
+    },
+    {
+      "case": "real CoreToolkit refusal: read outside the workspace is a failed (denied) outcome",
+      "pass": true,
+      "reply": {
+        "id": 8,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"error\":{\"code\":\"denied\",\"message\":\"path is outside all workspace roots\"},\"invocation_id\":\"0a4e1132d0b1b598c30d35ff8050265f\",\"status\":\"failed\"}",
+              "type": "text"
+            }
+          ],
+          "isError": true
+        }
+      },
+      "outcome": {
+        "error": {
+          "code": "denied",
+          "message": "path is outside all workspace roots"
+        },
+        "recorded_at": "1796524985.987",
+        "result_sha256": null,
+        "status": "failed"
+      }
+    },
+    {
+      "case": "valid read then write of the same existing file succeeds; content read back independently",
+      "pass": true,
+      "read_reply": {
+        "id": 9,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"content\":\"1\\tOpenBox Goose dev experiment workspace.\",\"end_line\":1,\"file_kind\":\"text\",\"path\":\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/workspace/README.md\",\"start_line\":1,\"total_lines\":1,\"truncated\":false}",
+              "type": "text"
+            }
+          ],
+          "isError": false
+        }
+      },
+      "write_reply": {
+        "id": 10,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"bytes_written\":36,\"operation\":\"update\",\"original_file\":{\"exists\":true,\"path\":\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/workspace/README.md\",\"sha1\":\"ecc47ba5ba0badbe513a0fc9784af0855409fb05\",\"total_lines\":1},\"path\":\"/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/s3-s1/workspace/README.md\",\"structured_patch\":{\"after_bytes\":36,\"after_lines\":1,\"before_bytes\":40,\"before_lines\":1,\"type\":\"replace_file\"}}",
+              "type": "text"
+            }
+          ],
+          "isError": false
+        }
+      }
+    },
+    {
+      "case": "deny Python write: nothing dispatched, file absent, Goose-side reply is an error",
+      "pass": true,
+      "record": {
+        "admitted_at": "1796524986.120",
+        "approval": {
+          "approval_id": "848ccbb0d3c2c2299b12326612678d89",
+          "arguments_sha256": "32ab5d5ab57a7301c799da52884644fd2a453dee89a3c886743703ba2408d234",
+          "decided_at": "1796524986.132",
+          "decision": "denied",
+          "expires_at": "1796524990.125",
+          "requested_at": "1796524986.125"
+        },
+        "arguments_sha256": "32ab5d5ab57a7301c799da52884644fd2a453dee89a3c886743703ba2408d234",
+        "binding_generation": 1,
+        "binding_id": "binding-s1",
+        "binding_rev": "binding-rev-1",
+        "caller": {
+          "id": "goose-session-s1",
+          "kind": "goose_gateway"
+        },
+        "dispatch": null,
+        "env_rev": "sha256:0441d22cbbd75a91d02cfbf2a66aae4c4322c9a5291bc743e89102c40d82d464",
+        "environment_id": "env.python.core",
+        "goose_call_id": "unknown",
+        "invocation_id": "6f8495f7dbf9d161dd7854228e3b47b5",
+        "late": false,
+        "outcome": {
+          "error": {
+            "code": "denied",
+            "message": "denied by the user"
+          },
+          "recorded_at": "1796524986.137",
+          "result_sha256": null,
+          "status": "denied"
+        },
+        "policy": "needs_approval",
+        "policy_rev": "policy-1",
+        "schema": "openbox.invocation.v1",
+        "tool": "write"
+      }
+    },
+    {
+      "case": "foreign, stale, mismatched and repeated approvals are refused and change nothing",
+      "pass": true,
+      "refusals": {
+        "foreign_binding": {
+          "refused": "approval_foreign"
+        },
+        "stale_generation": {
+          "refused": "approval_stale_generation"
+        },
+        "foreign_approval_id": {
+          "refused": "approval_foreign"
+        },
+        "arguments_mismatch": {
+          "refused": "approval_arguments_mismatch"
+        }
+      },
+      "after_decided": {
+        "refused": "approval_already_decided"
+      }
+    },
+    {
+      "case": "direct call and gateway call of the same tool produce equivalent records",
+      "pass": true,
+      "gateway_record": {
+        "admitted_at": "1796524985.647",
+        "approval": {
+          "approval_id": "f4f5e4c035055d42dd6d07ecbfdc15bc",
+          "arguments_sha256": "f077a20d6437ed41235c70e3245381fdf14b7ad590cd0f0f93084a4795808ce4",
+          "decided_at": "1796524985.701",
+          "decision": "approved",
+          "expires_at": "1796524989.657",
+          "requested_at": "1796524985.657"
+        },
+        "arguments_sha256": "f077a20d6437ed41235c70e3245381fdf14b7ad590cd0f0f93084a4795808ce4",
+        "binding_generation": 1,
+        "binding_id": "binding-s1",
+        "binding_rev": "binding-rev-1",
+        "caller": {
+          "id": "goose-session-s1",
+          "kind": "goose_gateway"
+        },
+        "dispatch": {
+          "intent_written_at": "1796524985.706",
+          "sent": true
+        },
+        "env_rev": "sha256:28eeb96b9978c56fbe94b6ca7fc0566fd59a0b72ca11a3d84c7ba93160ece00a",
+        "environment_id": "env.rust.core",
+        "goose_call_id": "unknown",
+        "invocation_id": "502a208a8a4c0f4dfe5fa0312ce966ab",
+        "late": false,
+        "outcome": {
+          "error": null,
+          "recorded_at": "1796524985.716",
+          "result_sha256": "9508cf632ccd58d9572eebd1ab0a0347bd437108f0ddb5159fc9938c568a7219",
+          "status": "completed"
+        },
+        "policy": "needs_approval",
+        "policy_rev": "policy-1",
+        "schema": "openbox.invocation.v1",
+        "tool": "file_sha256"
+      },
+      "direct_record": {
+        "admitted_at": "1796524986.229",
+        "approval": {
+          "approval_id": "3418fca43cc69a5e5ae585b9d8ca0d50",
+          "arguments_sha256": "f077a20d6437ed41235c70e3245381fdf14b7ad590cd0f0f93084a4795808ce4",
+          "decided_at": "1796524986.298",
+          "decision": "approved",
+          "expires_at": "1796524990.234",
+          "requested_at": "1796524986.234"
+        },
+        "arguments_sha256": "f077a20d6437ed41235c70e3245381fdf14b7ad590cd0f0f93084a4795808ce4",
+        "binding_generation": 1,
+        "binding_id": "binding-s1",
+        "binding_rev": "binding-rev-1",
+        "caller": {
+          "id": "direct-s1",
+          "kind": "direct"
+        },
+        "dispatch": {
+          "intent_written_at": "1796524986.303",
+          "sent": true
+        },
+        "env_rev": "sha256:28eeb96b9978c56fbe94b6ca7fc0566fd59a0b72ca11a3d84c7ba93160ece00a",
+        "environment_id": "env.rust.core",
+        "goose_call_id": "unknown",
+        "invocation_id": "a5bc24f56ac2485cfd8ffcdec7513877",
+        "late": false,
+        "outcome": {
+          "error": null,
+          "recorded_at": "1796524986.312",
+          "result_sha256": "9508cf632ccd58d9572eebd1ab0a0347bd437108f0ddb5159fc9938c568a7219",
+          "status": "completed"
+        },
+        "policy": "needs_approval",
+        "policy_rev": "policy-1",
+        "schema": "openbox.invocation.v1",
+        "tool": "file_sha256"
+      }
+    },
+    {
+      "case": "approval expiry: outcome denied, nothing dispatched, a later answer is refused",
+      "pass": true,
+      "record": {
+        "admitted_at": "1796524986.322",
+        "approval": {
+          "approval_id": "1fbca1d4ab80e28c79fd1c527f832cd5",
+          "arguments_sha256": "f077a20d6437ed41235c70e3245381fdf14b7ad590cd0f0f93084a4795808ce4",
+          "decided_at": "1796524990.337",
+          "decision": "expired",
+          "expires_at": "1796524990.329",
+          "requested_at": "1796524986.329"
+        },
+        "arguments_sha256": "f077a20d6437ed41235c70e3245381fdf14b7ad590cd0f0f93084a4795808ce4",
+        "binding_generation": 1,
+        "binding_id": "binding-s1",
+        "binding_rev": "binding-rev-1",
+        "caller": {
+          "id": "goose-session-s1",
+          "kind": "goose_gateway"
+        },
+        "dispatch": null,
+        "env_rev": "sha256:28eeb96b9978c56fbe94b6ca7fc0566fd59a0b72ca11a3d84c7ba93160ece00a",
+        "environment_id": "env.rust.core",
+        "goose_call_id": "unknown",
+        "invocation_id": "d698ef789ecb385e88fb6e5be2a2f983",
+        "late": false,
+        "outcome": {
+          "error": {
+            "code": "denied",
+            "message": "approval expired"
+          },
+          "recorded_at": "1796524990.348",
+          "result_sha256": null,
+          "status": "denied"
+        },
+        "policy": "needs_approval",
+        "policy_rev": "policy-1",
+        "schema": "openbox.invocation.v1",
+        "tool": "file_sha256"
+      },
+      "late_answer": {
+        "refused": "approval_expired"
+      }
+    },
+    {
+      "case": "cancel during approval: approval cancelled, outcome cancelled, nothing dispatched",
+      "pass": true,
+      "record": {
+        "admitted_at": "1796524990.908",
+        "approval": {
+          "approval_id": "eb19d8e0941cddfed05498767a3d14e4",
+          "arguments_sha256": "ae814f7345fedd21cf30f95ac346a402f94b935dc6db3792ece81992b56639ce",
+          "decided_at": "1796524990.979",
+          "decision": "cancelled",
+          "expires_at": "1796524994.915",
+          "requested_at": "1796524990.915"
+        },
+        "arguments_sha256": "ae814f7345fedd21cf30f95ac346a402f94b935dc6db3792ece81992b56639ce",
+        "binding_generation": 1,
+        "binding_id": "binding-s1",
+        "binding_rev": "binding-rev-1",
+        "caller": {
+          "id": "goose-session-s1",
+          "kind": "goose_gateway"
+        },
+        "dispatch": null,
+        "env_rev": "sha256:0441d22cbbd75a91d02cfbf2a66aae4c4322c9a5291bc743e89102c40d82d464",
+        "environment_id": "env.python.core",
+        "goose_call_id": "unknown",
+        "invocation_id": "15eeddf00aa99cb80aedcfa7b5e43198",
+        "late": false,
+        "outcome": {
+          "error": {
+            "code": "cancelled",
+            "message": "cancelled while waiting for approval"
+          },
+          "recorded_at": "1796524990.984",
+          "result_sha256": null,
+          "status": "cancelled"
+        },
+        "policy": "needs_approval",
+        "policy_rev": "policy-1",
+        "schema": "openbox.invocation.v1",
+        "tool": "write"
+      }
+    },
+    {
+      "case": "a new policy revision cancels open approvals; the old approval cannot be used",
+      "pass": true,
+      "record": {
+        "admitted_at": "1796524990.995",
+        "approval": {
+          "approval_id": "f3c104d1576916f0a39aedc96e9bce91",
+          "arguments_sha256": "61c31b8fc163517472951b784f59d35e0b0a878b30cd549fceb279841735c30f",
+          "decided_at": "1796524991.061",
+          "decision": "cancelled",
+          "expires_at": "1796524995.000",
+          "requested_at": "1796524991.000"
+        },
+        "arguments_sha256": "61c31b8fc163517472951b784f59d35e0b0a878b30cd549fceb279841735c30f",
+        "binding_generation": 1,
+        "binding_id": "binding-s1",
+        "binding_rev": "binding-rev-1",
+        "caller": {
+          "id": "goose-session-s1",
+          "kind": "goose_gateway"
+        },
+        "dispatch": null,
+        "env_rev": "sha256:0441d22cbbd75a91d02cfbf2a66aae4c4322c9a5291bc743e89102c40d82d464",
+        "environment_id": "env.python.core",
+        "goose_call_id": "unknown",
+        "invocation_id": "bb0ce8b931a25c95ca91639aa8c57399",
+        "late": false,
+        "outcome": {
+          "error": {
+            "code": "cancelled",
+            "message": "cancelled while waiting for approval"
+          },
+          "recorded_at": "1796524991.066",
+          "result_sha256": null,
+          "status": "cancelled"
+        },
+        "policy": "needs_approval",
+        "policy_rev": "policy-1",
+        "schema": "openbox.invocation.v1",
+        "tool": "write"
+      },
+      "reuse_answer": {
+        "refused": "approval_already_decided"
+      }
+    },
+    {
+      "case": "cancel during execution: caller answered cancelled, the worker's real outcome is recorded once as late",
+      "pass": true,
+      "caller_reply": {
+        "id": 16,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"error\":{\"code\":\"cancelled\",\"message\":\"cancel requested; outcome pending\"},\"invocation_id\":\"3f3acc5dfcfb33ae95c6b91ddf93eb23\",\"status\":\"cancelled\"}",
+              "type": "text"
+            }
+          ],
+          "isError": true
+        }
+      },
+      "record": {
+        "admitted_at": "1796524991.076",
+        "approval": null,
+        "arguments_sha256": "1cf46714d1637a88258517cc8e83acb6f959fb66d3ef0ed1fc02816c7f3b8988",
+        "binding_generation": 1,
+        "binding_id": "binding-s1",
+        "binding_rev": "binding-rev-1",
+        "caller": {
+          "id": "goose-session-s1",
+          "kind": "goose_gateway"
+        },
+        "dispatch": {
+          "intent_written_at": "1796524991.082",
+          "sent": true
+        },
+        "env_rev": "sha256:13b9c912ed61d3f518ec57fb35076cd5fe6d984bd3962d4d87356ee67494dd11",
+        "environment_id": "env.rust.test",
+        "goose_call_id": "unknown",
+        "invocation_id": "3f3acc5dfcfb33ae95c6b91ddf93eb23",
+        "late": true,
+        "outcome": {
+          "error": null,
+          "recorded_at": "1796524992.646",
+          "result_sha256": "ba421eec2a49608b571f20fb0b94dce0431fd8bae78e0f06105e3c51c0030925",
+          "status": "completed"
+        },
+        "policy": "allow",
+        "policy_rev": "policy-3",
+        "schema": "openbox.invocation.v1",
+        "tool": "test_block"
+      }
+    },
+    {
+      "case": "worker killed after invoke: outcome unknown, reply is an error, nothing re-sent, and the tool's child process is killed with the worker's group (review defect 3)",
+      "pass": true,
+      "record": {
+        "admitted_at": "1796524993.652",
+        "approval": null,
+        "arguments_sha256": "835611a7ee1cb6753115f22e7027ca6d8b778ab7fc2039036231a31597f5d232",
+        "binding_generation": 1,
+        "binding_id": "binding-s1",
+        "binding_rev": "binding-rev-1",
+        "caller": {
+          "id": "goose-session-s1",
+          "kind": "goose_gateway"
+        },
+        "dispatch": {
+          "intent_written_at": "1796524993.658",
+          "sent": true
+        },
+        "env_rev": "sha256:13b9c912ed61d3f518ec57fb35076cd5fe6d984bd3962d4d87356ee67494dd11",
+        "environment_id": "env.rust.test",
+        "goose_call_id": "unknown",
+        "invocation_id": "3204fe959a5e22affe5be19c50668742",
+        "late": false,
+        "outcome": {
+          "error": {
+            "code": "unavailable",
+            "message": "worker exited"
+          },
+          "recorded_at": "1796524993.708",
+          "result_sha256": null,
+          "status": "unknown"
+        },
+        "policy": "allow",
+        "policy_rev": "policy-3",
+        "schema": "openbox.invocation.v1",
+        "tool": "test_block"
+      },
+      "reply": {
+        "id": 17,
+        "jsonrpc": "2.0",
+        "result": {
+          "content": [
+            {
+              "text": "{\"error\":{\"code\":\"unavailable\",\"message\":\"worker exited\"},\"invocation_id\":\"3204fe959a5e22affe5be19c50668742\",\"status\":\"unknown\"}",
+              "type": "text"
+            }
+          ],
+          "isError": true
+        }
+      },
+      "tool_child_gone": true
+    },
+    {
+      "case": "Goose's credential (the extension declaration header) is refused by every control route; control routes do not exist on the gateway listener; the control token is not accepted by /mcp (review defect 1)",
+      "pass": true,
+      "goose_token_on_control": {
+        "records": 401,
+        "respond": 401,
+        "cancel": 401,
+        "direct": 401,
+        "policy": 401
+      },
+      "control_routes_on_gateway_listener": {
+        "records": 404,
+        "respond": 404,
+        "cancel": 404,
+        "direct": 404,
+        "policy": 404
+      },
+      "control_token_on_mcp": 401
+    },
+    {
+      "case": "MCP client disconnects during approval: the approval is cancelled, nothing is dispatched, a later approval is refused and the file is never written (review defect 2)",
+      "pass": true,
+      "record": {
+        "admitted_at": "1796524994.244",
+        "approval": {
+          "approval_id": "d30cae9634838e1415c70da509d0105c",
+          "arguments_sha256": "2656d5e947069327c4e3837c52aed965f6a61d15bea4c2365520b4fb996d1f9b",
+          "decided_at": "1796524994.257",
+          "decision": "cancelled",
+          "expires_at": "1796524998.250",
+          "requested_at": "1796524994.250"
+        },
+        "arguments_sha256": "2656d5e947069327c4e3837c52aed965f6a61d15bea4c2365520b4fb996d1f9b",
+        "binding_generation": 1,
+        "binding_id": "binding-s1",
+        "binding_rev": "binding-rev-1",
+        "caller": {
+          "id": "goose-session-s1",
+          "kind": "goose_gateway"
+        },
+        "dispatch": null,
+        "env_rev": "sha256:0441d22cbbd75a91d02cfbf2a66aae4c4322c9a5291bc743e89102c40d82d464",
+        "environment_id": "env.python.core",
+        "goose_call_id": "unknown",
+        "invocation_id": "a212a1e6cc99810a540ebe2920ccd224",
+        "late": false,
+        "outcome": {
+          "error": {
+            "code": "cancelled",
+            "message": "caller stopped waiting before dispatch"
+          },
+          "recorded_at": "1796524994.262",
+          "result_sha256": null,
+          "status": "cancelled"
+        },
+        "policy": "needs_approval",
+        "policy_rev": "policy-3",
+        "schema": "openbox.invocation.v1",
+        "tool": "write"
+      },
+      "late_approve": {
+        "refused": "approval_already_decided"
+      }
+    },
+    {
+      "case": "orderly stop: every worker exit observed and the processes are gone",
+      "pass": true,
+      "exits": [
+        {
+          "environment_id": "env.python.core",
+          "exit": "exited",
+          "pid": 77481,
+          "reaudit_at_stop": "pass"
+        },
+        {
+          "environment_id": "env.rust.core",
+          "exit": "exited",
+          "pid": 77485,
+          "reaudit_at_stop": "pass"
+        },
+        {
+          "environment_id": "env.rust.test",
+          "exit": "exited",
+          "pid": 77486,
+          "reaudit_at_stop": "worker_lost"
+        }
+      ]
+    },
+    {
+      "case": "changed binary, changed lock and a worker with extra tools are refused before any invocation",
+      "pass": true,
+      "refusals": [
+        {
+          "environment_id": "env.rust.core",
+          "refused": "environment_changed: runtime"
+        },
+        {
+          "environment_id": "env.rust.core",
+          "refused": "environment_changed: lock"
+        },
+        {
+          "environment_id": "env.python.core",
+          "refused": "environment_changed: descriptors"
+        }
+      ]
+    },
+    {
+      "case": "Host SIGKILL with both workers blocked inside a tool that has a child group: workers see stdin EOF, kill their groups and exit, while an unrelated child the Host started after them is still alive (it holds no pipe)",
+      "pass": true,
+      "gone": {
+        "77522": true,
+        "77523": true,
+        "77527": true,
+        "77528": true
+      },
+      "sibling_alive": true,
+      "sibling_lsof_pipes": []
+    },
+    {
+      "case": "next start: previous children confirmed gone, open invocations recorded unknown, nothing re-dispatched",
+      "pass": true,
+      "previous_children": [
+        {
+          "group_members_found": [],
+          "previous": {
+            "environment_id": "env.python.test",
+            "generation": 1,
+            "pgid": 77522,
+            "pid": 77522,
+            "role": "worker",
+            "start_time": "Sat Dec  5 19:43:26 2026"
+          },
+          "termination": "confirmed_gone"
+        },
+        {
+          "group_members_found": [],
+          "previous": {
+            "environment_id": "env.rust.test",
+            "generation": 1,
+            "pgid": 77523,
+            "pid": 77523,
+            "role": "worker",
+            "start_time": "Sat Dec  5 19:43:27 2026"
+          },
+          "termination": "confirmed_gone"
+        }
+      ],
+      "recovered_unknown": [
+        "595f0cd2436e51dca3deb9a501dc2360",
+        "d82bdd7a9add97f2864e6e4387bbba2b"
+      ]
+    },
+    {
+      "case": "next start finds a tool child orphaned in a dead worker's group (no Host, no worker) and kills it; never assumed killed",
+      "pass": true,
+      "attempts": [
+        {
+          "attempt": 0,
+          "orphan_alive_before_restart": true
+        }
+      ],
+      "previous_children": [
+        {
+          "group_members_found": [
+            77565
+          ],
+          "previous": {
+            "environment_id": "env.python.test",
+            "generation": 1,
+            "pgid": 77563,
+            "pid": 77563,
+            "role": "worker",
+            "start_time": "Sat Dec  5 19:43:39 2026"
+          },
+          "termination": "signalled_and_confirmed_gone"
+        }
+      ],
+      "recovered_unknown": [
+        "08f0dd3be5cda09cf5b4e824a7b52f12"
+      ]
+    },
+    {
+      "case": "every produced invocation record, environment record and describe_result validates against the frozen S0 schemas",
+      "pass": true,
+      "validated": {
+        "invocation_snapshots": 96,
+        "environment_records": 4,
+        "describe_results": 3
+      },
+      "errors": []
+    }
+  ]
+}

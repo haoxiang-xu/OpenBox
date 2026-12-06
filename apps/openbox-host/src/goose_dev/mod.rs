@@ -12,6 +12,7 @@ pub mod devapi;
 pub mod env;
 pub mod gateway;
 pub mod probe;
+pub mod projection;
 #[cfg(test)]
 mod tests;
 pub mod worker;

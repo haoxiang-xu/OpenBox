@@ -80,7 +80,8 @@
                 "budget_effective",
                 "permission_store_empty",
                 "real_provider_not_authorized",
-                "run_busy"
+                "run_busy",
+                "template_syntax_unsupported"
               ]
             },
             "detail": {

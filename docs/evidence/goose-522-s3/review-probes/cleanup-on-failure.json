@@ -1,0 +1,8 @@
+{
+  "label": "cleanup on script failure (observed, not staged)",
+  "what": "The first Builder evidence run on code commit e8350c2 stopped with an IndexError in the template/back-to-chat case (that Host's chat budgets differed from the Builder's and the chat was correctly refused budget_not_preservable; the test was then fixed in feb98a3). The script's atexit handler stopped the Host it had started.",
+  "traceback_tail": "Traceback (most recent call last):\n  File \"/Users/red/Desktop/GITRepo/OpenBox-goose522/apps/openbox-host/tests/goose_dev_builder_actual.py\", line 376, in <module>\n    main()\n  File \"/Users/red/Desktop/GITRepo/OpenBox-goose522/apps/openbox-host/tests/goose_dev_builder_actual.py\", line 200, in main\n    chat_tools = sorted({t[\"function\"][\"name\"] for t in prov.scripted()[before][\"body\"].get(\"tools\") or []})\n                                                        ~~~~~~~~~~~~~~~^^^^^^^^\nIndexError: list index out of range\n",
+  "openbox_host_or_goose_processes_after_exit": 0,
+  "how_counted": "ps -Ao pid,command | grep -E 'openbox-host|goose acp' | grep -v grep | wc -l, run right after the script exited",
+  "also": "every later batch (S3 head 48de215: Builder, S2, S1 suites) ended with the same count 0"
+}
