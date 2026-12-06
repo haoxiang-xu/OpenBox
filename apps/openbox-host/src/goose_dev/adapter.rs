@@ -24,7 +24,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -196,6 +196,11 @@ fn test_fault() -> Option<String> {
 /// builds only (`<phase>:<dir>`). At the named phase the Host writes
 /// `<dir>/<phase>.held` and waits until `<dir>/<phase>.release` exists, so a
 /// test can act (e.g. Stop) at a fixed point. A release build never reads it.
+/// What happened to a run's `session/prompt` (see [`Goose::prompt`]).
+pub const DISPATCH_NONE: u8 = 0;
+pub const DISPATCH_SENT: u8 = 1;
+pub const DISPATCH_UNKNOWN: u8 = 2;
+
 pub async fn test_hold(phase: &str) {
     if !cfg!(debug_assertions) {
         return;
@@ -912,7 +917,16 @@ impl Goose {
     /// written, or it is written before the cancel and Goose cancels that turn.
     /// A prompt that was not written returns `prompt_sent: false` with stop
     /// reason `cancelled`.
-    pub async fn prompt(&self, text: &str, stop: &AtomicBool) -> Result<Value, Refusal> {
+    /// `dispatched` reports what happened to the prompt itself: it stays
+    /// `DISPATCH_NONE` when nothing was written, becomes `DISPATCH_SENT` once the
+    /// whole `session/prompt` line was written, and `DISPATCH_UNKNOWN` when a
+    /// write failed part-way (Goose may or may not have read it).
+    pub async fn prompt(
+        &self,
+        text: &str,
+        stop: &AtomicBool,
+        dispatched: &AtomicU8,
+    ) -> Result<Value, Refusal> {
         let not_sent = || json!({"result": {"stopReason": "cancelled"}, "prompt_sent": false});
         if let Some(why) = self.command_prefix(text) {
             return Err(refuse("goose_command_prefix", why));
@@ -956,10 +970,11 @@ impl Goose {
                 return Ok(not_sent());
             }
             Some(Err(e)) => {
+                dispatched.store(DISPATCH_UNKNOWN, Ordering::SeqCst);
                 self.pending.lock().await.remove(&id);
                 return Ok(json!({"error":{"code":-32000,"message":e}}));
             }
-            Some(Ok(())) => {}
+            Some(Ok(())) => dispatched.store(DISPATCH_SENT, Ordering::SeqCst),
         }
         self.prompts_sent.fetch_add(1, Ordering::SeqCst);
         Ok(match timeout(Duration::from_secs(1800), rx).await {

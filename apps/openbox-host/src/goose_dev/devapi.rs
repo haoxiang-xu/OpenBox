@@ -13,8 +13,8 @@
 //! stop request.
 
 use super::adapter::{
-    GOOSE_BINARY_SHA256, GOOSE_COMMIT, GOOSE_VERSION, Goose, GooseSpec, Pairing, ProviderSpec,
-    Refusal,
+    DISPATCH_NONE, GOOSE_BINARY_SHA256, GOOSE_COMMIT, GOOSE_VERSION, Goose, GooseSpec, Pairing,
+    ProviderSpec, Refusal,
 };
 use super::canon::random_id;
 use super::core::{Core, CoreConfig, Decision, Policy, Respond, Route, recover};
@@ -40,7 +40,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -122,10 +122,14 @@ struct Run {
     user_text: String,
     output: Option<String>,
     projection_sha256: Option<String>,
-    /// The Goose session and process this run was prompted on, fixed when it
-    /// starts running: a later run that replaces the Goose process (other
+    /// The Goose session and process chosen for this run's prompt, fixed when
+    /// it starts running: a later run that replaces the Goose process (other
     /// budgets) never changes what this run reports.
-    goose_bound: Option<(String, u32)>,
+    goose_candidate: Option<(String, u32)>,
+    /// Whether the prompt actually reached Goose (adapter DISPATCH_*). The
+    /// run reports its Goose identity only once a prompt was (or may have
+    /// been) written; a run whose prompt was never written is `not_started`.
+    dispatched: Arc<AtomicU8>,
     /// Builder runs: the saved End mapping that builds the run output.
     output_plan: Option<Vec<OutputRow>>,
     /// Stop latch for this run/attempt. Set by Stop before it awaits anything;
@@ -156,6 +160,9 @@ struct Dev {
     goose_session_owner: std::sync::Mutex<Option<String>>,
     /// "chat" or "builder": the kind of the Goose session currently open.
     session_kind: std::sync::Mutex<&'static str>,
+    /// What the Host observed for each Goose process of this generation:
+    /// running, stopping (stop in progress), exited, or unknown.
+    goose_states: std::sync::Mutex<HashMap<u32, &'static str>>,
     /// Goose processes replaced in this generation because a run needed other
     /// process-wide budgets.
     goose_restarts: std::sync::atomic::AtomicU64,
@@ -188,6 +195,14 @@ fn id_ok(s: &str) -> bool {
 }
 
 impl Dev {
+    /// A Goose process's state as observed by this Host: `running` only while
+    /// it is the live process and not being stopped; `unknown` while a stop is
+    /// in progress or when the stop did not observe an exit.
+    fn goose_state(&self, pid: u32) -> &'static str {
+        let observed = self.goose_states.lock().expect("states").get(&pid).copied();
+        observed_goose_state(observed, pid_alive(pid))
+    }
+
     fn record_children(&self, goose: Option<&Goose>) {
         let mut children: Vec<Value> = self
             .workers
@@ -268,20 +283,13 @@ impl Dev {
             "pending": pending,
             "invocations": mine,
             "messages": messages,
-            "goose": match (&r.goose_bound, &goose) {
-                // Bound: this run's own process; "exited" once it was replaced or died.
-                (Some((sid, pid)), current) => json!({
-                    "session_id": sid, "pid": pid, "process_group": pid,
-                    "process_state": if current.as_ref().is_some_and(|g| g.pid == *pid && g.alive()) { "running" } else { "exited" },
-                }),
-                // Not yet running: the process it will use, if any.
-                (None, Some(g)) if r.status == "starting" => json!({
-                    "session_id": g.session_id(), "pid": g.pid, "process_group": g.pid,
-                    "process_state": if g.alive() { "running" } else { "exited" },
-                }),
-                // Never prompted (refused or stopped before the prompt).
-                (None, _) => json!({"session_id": null, "pid": null, "process_group": null, "process_state": "not_started"}),
-            },
+            "goose": run_goose_view(
+                r.goose_candidate.as_ref(),
+                r.dispatched.load(Ordering::SeqCst),
+                &r.status,
+                goose.as_ref().map(|g| (g.session_id(), g.pid)),
+                &|pid| self.goose_state(pid),
+            ),
             "projection_sha256": r.projection_sha256,
             "output": if r.status == "completed" {
                 r.output.as_ref().map(|o| match &r.output_plan {
@@ -478,7 +486,8 @@ async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) 
             output: None,
             projection_sha256: projection.as_ref().map(|p| p.projection_sha256.clone()),
             output_plan: projection.as_ref().map(|p| p.output_plan.clone()),
-            goose_bound: None,
+            goose_candidate: None,
+            dispatched: Arc::new(AtomicU8::new(DISPATCH_NONE)),
             stop: Arc::new(AtomicBool::new(false)),
         },
     );
@@ -512,7 +521,19 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
         // Identify it (pid + start time) before stopping it.
         let old_record = json!({"role":"goose","pid":old.pid,"pgid":old.pid,"start_time":start_time(old.pid),
                                 "generation":d.generation,"binary_sha256":GOOSE_BINARY_SHA256});
+        d.goose_states
+            .lock()
+            .expect("states")
+            .insert(old.pid, "stopping");
         let exit = old.stop().await;
+        d.goose_states.lock().expect("states").insert(
+            old.pid,
+            if exit == "exited" {
+                "exited"
+            } else {
+                "unknown"
+            },
+        );
         let refused = after_replaced_stop(
             exit,
             old_record,
@@ -583,9 +604,96 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
         }
     };
     d.record_children(Some(&g));
+    d.goose_states
+        .lock()
+        .expect("states")
+        .insert(g.pid, "running");
     *d.process_budget.lock().expect("budget") = Some(wanted);
     *slot = Some(g.clone());
     Ok(g)
+}
+
+/// What a new Host generation keeps from `confirm_previous_children`: the
+/// original records (pid, pgid, start time) of every previous child whose
+/// disappearance was not confirmed, carried into this generation's children
+/// record; and, while any is unresolved, a refusal that keeps this generation
+/// from starting a Goose process. An unreadable previous record cannot be
+/// carried entry by entry, so the file is kept beside the new one
+/// (`children.json.unresolved`) and Goose is refused too.
+fn recovery_state(path: &std::path::Path, previous: &[Value]) -> (Vec<Value>, Option<Refusal>) {
+    let mut carried = vec![];
+    // A record set aside earlier stays unresolved until someone removes it.
+    let mut unreadable = path.with_extension("json.unresolved").exists();
+    for p in previous {
+        if p["termination"] != "unknown" {
+            continue;
+        }
+        if p["previous"].is_object() {
+            carried.push(p["previous"].clone());
+        } else {
+            unreadable = true;
+        }
+    }
+    if previous
+        .iter()
+        .any(|p| p["termination"] == "unknown" && !p["previous"].is_object())
+    {
+        let _ = std::fs::copy(path, path.with_extension("json.unresolved"));
+    }
+    let refusal = (!carried.is_empty() || unreadable).then(|| Refusal {
+        code: "goose_unavailable".into(),
+        detail: format!(
+            "{} child process(es) of an earlier Host generation are not confirmed gone{}",
+            carried.len(),
+            if unreadable {
+                " and the children record was unreadable"
+            } else {
+                ""
+            }
+        ),
+    });
+    (carried, refusal)
+}
+
+/// The `goose` block of a run snapshot. A run reports its Goose session and
+/// process only once its prompt was written (or may have been: a failed
+/// partial write); a run still starting reports the process it will use; any
+/// other run (refused, or stopped before its prompt) is `not_started`. The
+/// process state is always what the Host observed (`state`).
+fn run_goose_view(
+    candidate: Option<&(String, u32)>,
+    dispatched: u8,
+    status: &str,
+    current: Option<(String, u32)>,
+    state: &dyn Fn(u32) -> &'static str,
+) -> Value {
+    let view = |sid: &str, pid: u32| json!({"session_id": sid, "pid": pid, "process_group": pid, "process_state": state(pid)});
+    match (candidate, current) {
+        (Some((sid, pid)), _) if dispatched != DISPATCH_NONE => view(sid, *pid),
+        (None, Some((sid, pid))) if status == "starting" => view(&sid, pid),
+        _ => {
+            json!({"session_id": null, "pid": null, "process_group": null, "process_state": "not_started"})
+        }
+    }
+}
+
+/// `kill(pid, 0)`: the process (or an unreaped zombie) still exists.
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only probes.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// The reported state of a run's Goose process from what the Host observed
+/// (`None`: never recorded) and whether the pid still exists.
+fn observed_goose_state(observed: Option<&'static str>, alive: bool) -> &'static str {
+    match observed {
+        Some("running") if alive => "running",
+        // Live per the Host but gone: it ended on its own (no stop was sent).
+        Some("running") => "exited",
+        Some("exited") => "exited",
+        // A stop is in progress, or the stop did not observe the exit.
+        _ => "unknown",
+    }
 }
 
 /// After stopping a Goose process being replaced: an exit that was not
@@ -718,12 +826,15 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
     let offset = goose.observed()["assistant_text"]
         .as_str()
         .map_or(0, str::len);
-    let bound = (goose.session_id(), goose.pid);
+    let candidate = (goose.session_id(), goose.pid);
+    let mut dispatched = None;
     set_run(&d, &run_id, |r| {
         r.status = "running".into();
         r.text_offset = offset;
-        r.goose_bound = Some(bound);
+        r.goose_candidate = Some(candidate);
+        dispatched = Some(r.dispatched.clone());
     });
+    let dispatched = dispatched.expect("run");
     let key = d
         .runs
         .lock()
@@ -737,7 +848,7 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
         return finish(&d, "cancelled", None);
     }
     d.gateway.set_caller(key);
-    let result = goose.prompt(&text, &stop).await;
+    let result = goose.prompt(&text, &stop, &dispatched).await;
     let all = goose.observed()["assistant_text"]
         .as_str()
         .unwrap_or("")
@@ -901,6 +1012,10 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
     let children_path = cfg.profile_root.join("children.json");
     let journal = cfg.profile_root.join("invocations.jsonl");
     let previous_children = confirm_previous_children(&children_path);
+    // Children of an earlier generation that could not be confirmed gone stay
+    // in the record (and keep this generation from starting Goose) until a
+    // later start confirms them gone.
+    let (carried_children, unresolved_refusal) = recovery_state(&children_path, &previous_children);
     let recovered = recover(&journal)?;
     let generation = std::fs::read_to_string(cfg.profile_root.join("generation"))
         .ok()
@@ -984,13 +1099,14 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
         pairing,
         workers: workers.clone(),
         goose: Mutex::new(None),
-        goose_refusal: std::sync::Mutex::new(None),
+        goose_refusal: std::sync::Mutex::new(unresolved_refusal),
         runs: std::sync::Mutex::new(HashMap::new()),
         active: std::sync::Mutex::new(None),
         goose_session_owner: std::sync::Mutex::new(None),
         session_kind: std::sync::Mutex::new("chat"),
+        goose_states: std::sync::Mutex::new(HashMap::new()),
         goose_restarts: std::sync::atomic::AtomicU64::new(0),
-        unconfirmed_goose: std::sync::Mutex::new(Vec::new()),
+        unconfirmed_goose: std::sync::Mutex::new(carried_children),
         process_budget: std::sync::Mutex::new(None),
         children_path,
         token: random_id()?,
@@ -1116,7 +1232,8 @@ mod tests {
             (worker_unknown.clone(), "unknown"),
         ];
         let written =
-            super::write_shutdown_children(&path, &stopped, &[old_goose.clone()]).unwrap();
+            super::write_shutdown_children(&path, &stopped, std::slice::from_ref(&old_goose))
+                .unwrap();
         let on_disk: Vec<serde_json::Value> =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(on_disk, written);
@@ -1125,6 +1242,109 @@ mod tests {
         let none = super::write_shutdown_children(&path, &[(goose, "exited")], &[]).unwrap();
         assert!(none.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+    }
+
+    /// The next-start path: `run` calls `confirm_previous_children` and then
+    /// `recovery_state`; an unresolved previous child is carried (original
+    /// record) and Goose is refused; a confirmed-gone child is not carried.
+    #[test]
+    fn next_start_carries_unresolved_children_and_refuses_goose() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("children.json");
+        // A real, already-exited process: confirmed gone by the real check.
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let gone_pid = child.id();
+        child.wait().unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!([{"role":"goose","pid":gone_pid,"pgid":gone_pid,"start_time":"gone"}])).unwrap(),
+        )
+        .unwrap();
+        let previous = super::confirm_previous_children(&path);
+        assert!(
+            previous[0]["termination"]
+                .as_str()
+                .unwrap()
+                .starts_with("confirmed_gone")
+        );
+        let (carried, refusal) = super::recovery_state(&path, &previous);
+        assert!(carried.is_empty() && refusal.is_none());
+
+        // An unresolved one (what confirm_previous_children reports when the
+        // group would not go away) is carried with its original record.
+        let old = serde_json::json!({"role":"goose","pid":4242,"pgid":4242,"start_time":"t0","generation":3});
+        let unresolved = vec![
+            serde_json::json!({"previous": old, "termination": "unknown", "group_members_found": [4242]}),
+            serde_json::json!({"previous": {"role":"worker","pid":7}, "termination": "confirmed_gone", "group_members_found": []}),
+        ];
+        let (carried, refusal) = super::recovery_state(&path, &unresolved);
+        assert_eq!(carried, vec![old.clone()]);
+        assert_eq!(refusal.expect("goose refused").code, "goose_unavailable");
+        // ... and it is what this generation's children record will contain.
+        assert_eq!(super::children_record(vec![], &carried), vec![old]);
+
+        // An unreadable record is kept aside and keeps refusing on later starts.
+        std::fs::write(&path, b"not json").unwrap();
+        let previous = super::confirm_previous_children(&path);
+        let (_, refusal) = super::recovery_state(&path, &previous);
+        assert!(refusal.is_some());
+        assert_eq!(
+            std::fs::read(path.with_extension("json.unresolved")).unwrap(),
+            b"not json"
+        );
+        std::fs::write(&path, b"[]").unwrap();
+        let (_, refusal) = super::recovery_state(&path, &super::confirm_previous_children(&path));
+        assert!(
+            refusal.is_some(),
+            "still unresolved until the kept record is removed"
+        );
+    }
+
+    /// A run's Goose state comes from what the Host observed, never from which
+    /// process is current: a stop in progress or an unconfirmed stop is unknown.
+    #[test]
+    fn goose_state_is_what_the_host_observed() {
+        use super::observed_goose_state as st;
+        assert_eq!(st(Some("running"), true), "running");
+        assert_eq!(st(Some("running"), false), "exited");
+        assert_eq!(st(Some("stopping"), true), "unknown");
+        assert_eq!(st(Some("stopping"), false), "unknown");
+        assert_eq!(st(Some("exited"), false), "exited");
+        assert_eq!(st(Some("unknown"), false), "unknown");
+        assert_eq!(st(None, true), "unknown");
+    }
+
+    /// A run whose prompt was never written reports no Goose identity, even
+    /// though a session and process had been chosen for it; a sent or
+    /// possibly-sent prompt keeps the run's own identity whatever is current.
+    #[test]
+    fn a_run_reports_goose_identity_only_for_a_written_prompt() {
+        use super::adapter::{DISPATCH_NONE, DISPATCH_SENT, DISPATCH_UNKNOWN};
+        let cand = ("sess-a".to_owned(), 100u32);
+        let other = Some(("sess-b".to_owned(), 200u32));
+        let state = |pid: u32| if pid == 100 { "unknown" } else { "running" };
+        let v = super::run_goose_view(
+            Some(&cand),
+            DISPATCH_NONE,
+            "cancelled",
+            other.clone(),
+            &state,
+        );
+        assert_eq!(v["process_state"], "not_started");
+        assert!(v["pid"].is_null() && v["session_id"].is_null());
+        let v = super::run_goose_view(Some(&cand), DISPATCH_NONE, "refused", None, &state);
+        assert_eq!(v["process_state"], "not_started");
+        for d in [DISPATCH_SENT, DISPATCH_UNKNOWN] {
+            let v = super::run_goose_view(Some(&cand), d, "completed", other.clone(), &state);
+            assert_eq!(v["pid"], 100);
+            assert_eq!(v["session_id"], "sess-a");
+            assert_eq!(
+                v["process_state"], "unknown",
+                "observed state, not the current process's"
+            );
+        }
+        let v = super::run_goose_view(None, DISPATCH_NONE, "starting", other, &state);
+        assert_eq!(v["pid"], 200);
     }
 
     #[test]
