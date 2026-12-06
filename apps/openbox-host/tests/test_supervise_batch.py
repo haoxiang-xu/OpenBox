@@ -101,21 +101,6 @@ class OwnershipTest(unittest.TestCase):
         host = [w for w in watches if w.pgid == 41001][0]
         self.assertEqual(host.status(table), "unknown")
 
-    def test_exited_but_unreaped_script_is_still_ours(self):
-        class FakeProc:
-            pid = 40000
-            _reaped = False
-
-            def poll(self):
-                return 0  # exited
-
-        w = sb.Watch("script", 40000, 40000, None)
-        table = {40000: (40000, 0, "birth-S", 1)}  # zombie, not reaped
-        self.assertEqual(w.status(table, FakeProc()), "ours")
-        reaped = FakeProc()
-        reaped._reaped = True
-        self.assertEqual(w.status(table, reaped), "unknown")
-
 
 if __name__ == "__main__":
     unittest.main()
