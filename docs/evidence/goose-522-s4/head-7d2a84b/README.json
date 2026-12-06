@@ -14,7 +14,10 @@
     "polling the old run while a replacement is in progress (Code Owner check)",
     "S1 tools suite (no S1 code changed)",
     "real model API (D3)",
-    "PuPu GUI (S5)"
+    "PuPu GUI (S5)",
+    "a replaced or retired Goose that never confirms its exit (unit tests only; a real Goose cannot be made to ignore SIGKILL)",
+    "Goose output ending while idle and the next run replacing it (no actual-Goose case)",
+    "the 5 s input-lock limit in Goose::stop was never triggered"
   ],
-  "note": "the build step took 2.1 s because the binaries for this exact tree were already built (cargo found nothing to rebuild); the first launch attempt at 8a8ef4d never ran a case (launch-line error) and is not evidence"
+  "note": "the build step was a cargo no-op (2.1 s): the binaries for this tree were already built, so the binary-to-tree correspondence was not independently re-proven by a fresh compile; every PASS here comes from the implementer's single run (not an independent reproduction); R1's record lists only pass/fail, not the values its newer assertions observed; the first launch attempt at 8a8ef4d never ran a case (launch-line error) and is not evidence"
 }
