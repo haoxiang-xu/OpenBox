@@ -205,13 +205,8 @@ impl Dev {
         }
         // Replaced Goose processes whose exit was not confirmed stay recorded,
         // so the next Host start finds and stops them.
-        children.extend(
-            self.unconfirmed_goose
-                .lock()
-                .expect("unconfirmed")
-                .iter()
-                .cloned(),
-        );
+        let unconfirmed = self.unconfirmed_goose.lock().expect("unconfirmed").clone();
+        let children = children_record(children, &unconfirmed);
         let _ = std::fs::write(
             &self.children_path,
             serde_json::to_vec_pretty(&children).unwrap_or_default(),
@@ -518,20 +513,14 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
         let old_record = json!({"role":"goose","pid":old.pid,"pgid":old.pid,"start_time":start_time(old.pid),
                                 "generation":d.generation,"binary_sha256":GOOSE_BINARY_SHA256});
         let exit = old.stop().await;
-        if exit != "exited" {
-            // Never forget a process whose exit was not observed.
-            d.unconfirmed_goose
-                .lock()
-                .expect("unconfirmed")
-                .push(old_record);
-        }
+        let refused = after_replaced_stop(
+            exit,
+            old_record,
+            &mut d.unconfirmed_goose.lock().expect("unconfirmed"),
+        );
         d.record_children(None);
         d.goose_restarts.fetch_add(1, Ordering::SeqCst);
-        if exit != "exited" {
-            let r = Refusal {
-                code: "goose_unavailable".into(),
-                detail: format!("replacing Goose for other budgets: previous process exit {exit}"),
-            };
+        if let Some(r) = refused {
             *d.goose_refusal.lock().expect("refusal") = Some(r.clone());
             return Err(r);
         }
@@ -597,6 +586,32 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
     *d.process_budget.lock().expect("budget") = Some(wanted);
     *slot = Some(g.clone());
     Ok(g)
+}
+
+/// After stopping a Goose process being replaced: an exit that was not
+/// observed keeps the process (`old_record`: pid, start time) among the
+/// unconfirmed ones, and the replacement is refused; an observed exit lets the
+/// replacement go ahead.
+fn after_replaced_stop(
+    exit: &str,
+    old_record: Value,
+    unconfirmed: &mut Vec<Value>,
+) -> Option<Refusal> {
+    if exit == "exited" {
+        return None;
+    }
+    unconfirmed.push(old_record);
+    Some(Refusal {
+        code: "goose_unavailable".into(),
+        detail: format!("replacing Goose for other budgets: previous process exit {exit}"),
+    })
+}
+
+/// The children record: the current workers and Goose, plus every replaced
+/// Goose whose exit was not confirmed (so the next Host start finds them).
+fn children_record(mut current: Vec<Value>, unconfirmed: &[Value]) -> Vec<Value> {
+    current.extend(unconfirmed.iter().cloned());
+    current
 }
 
 /// `g<generation>` for the generation's first Goose process, then
@@ -1028,6 +1043,25 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unconfirmed_replaced_goose_is_kept_and_the_replacement_refused() {
+        let old = serde_json::json!({"role":"goose","pid":4242,"pgid":4242,"start_time":"Sat Dec  5 20:00:00 2026","generation":1});
+        let mut unconfirmed = vec![];
+        for exit in ["unknown", "killed"] {
+            let r = super::after_replaced_stop(exit, old.clone(), &mut unconfirmed);
+            assert_eq!(r.expect("refused").code, "goose_unavailable");
+        }
+        assert_eq!(unconfirmed, vec![old.clone(), old.clone()]);
+        // An observed exit adds nothing and lets the replacement go ahead.
+        assert!(super::after_replaced_stop("exited", old.clone(), &mut unconfirmed).is_none());
+        assert_eq!(unconfirmed.len(), 2);
+        // The children record keeps it next to the current processes, so the
+        // next Host start's confirm_previous_children finds it.
+        let worker = serde_json::json!({"role":"worker","pid":10});
+        let rec = super::children_record(vec![worker.clone()], &unconfirmed[..1]);
+        assert_eq!(rec, vec![worker, old]);
+    }
+
     #[test]
     fn replacement_goose_processes_get_their_own_directory() {
         assert_eq!(super::goose_dir_name(3, 0), "g3");
