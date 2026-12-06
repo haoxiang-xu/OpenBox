@@ -74,6 +74,33 @@ class OwnershipTest(unittest.TestCase):
         self.assertEqual([w.pgid for w in watches], [44001])
         self.assertTrue(any(e.startswith("children record unreadable") for e in errors))
 
+    def test_provisional_ledger_row_is_upgraded_through_its_verified_parent(self):
+        # Sample 1: the script's members are not known yet; the ledger already
+        # has the Host's provisional line (no start time).
+        script = sb.Watch("script", 40000, 40000, None)
+        watches = [script]
+        self.ledger.write_text('{"role":"host:main","pid":41001,"pgid":41001,"start_time":null,"profile_root":"%s"}\n' % self.dir.name)
+        table = {40000: (40000, 10, "birth-S", 1), 41001: (41001, 10, "birth-H", 40000)}
+        sb.discover(str(self.ledger), watches, table, [])
+        host = [w for w in watches if w.pgid == 41001][0]
+        self.assertEqual(host.status(table), "unknown")  # unverified for now
+        # Sample 2: the script's member is noted; the start-time line never
+        # came. Discovery upgrades the Host through its verified parent.
+        script.note_members(table)
+        sb.discover(str(self.ledger), watches, table, [])
+        self.assertEqual(host.status(table), "ours")
+
+    def test_unverifiable_parent_leaves_the_provisional_group_unverified(self):
+        script = sb.Watch("script", 40000, 40000, None)
+        script.members.add((40000, "birth-S"))
+        watches = [script]
+        self.ledger.write_text('{"role":"host:main","pid":41001,"pgid":41001,"start_time":null,"profile_root":"%s"}\n' % self.dir.name)
+        # The Host's parent is not a watched member (reparented to init).
+        table = {40000: (40000, 10, "birth-S", 1), 41001: (41001, 10, "birth-H", 1)}
+        sb.discover(str(self.ledger), watches, table, [])
+        host = [w for w in watches if w.pgid == 41001][0]
+        self.assertEqual(host.status(table), "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

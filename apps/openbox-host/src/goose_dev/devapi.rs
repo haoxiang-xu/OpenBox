@@ -719,11 +719,15 @@ fn run_goose_view(
 /// next run starts a new process in its own directory. If the exit is not
 /// observed it stays in the children record and further runs are refused
 /// (goose_unavailable) instead of reusing or doubling it.
-async fn retire_goose(d: &Arc<Dev>) {
+async fn retire_goose(d: &Arc<Dev>, caller_key: Option<&str>) {
     // Close the tool entry first: from here no late tool call of the old turn
-    // is admitted (the gateway refuses calls with no active caller), before
-    // anything below awaits.
+    // is admitted (the gateway refuses calls with no active caller), and every
+    // call it already admitted is cancelled (a pending approval can no longer
+    // be answered into a dispatch), before anything below awaits.
     d.gateway.set_caller(None);
+    if let Some(key) = caller_key {
+        cancel_caller_invocations(&d.core, key);
+    }
     let mut slot = d.goose.lock().await;
     let Some(g) = slot.take() else { return };
     let instance = d.goose_states.lock().expect("states").current;
@@ -759,6 +763,17 @@ async fn retire_goose(d: &Arc<Dev>) {
         );
         *d.goose_refusal.lock().expect("refusal") = Some(r);
     }
+}
+
+/// Cancel every not-yet-finished invocation attributed to `caller_key` (one
+/// run/attempt). Pending approvals are cancelled and their answers refused;
+/// nothing new is dispatched for them. Returns how many were cancelled.
+pub(crate) fn cancel_caller_invocations(core: &Core, caller_key: &str) -> usize {
+    core.records()
+        .into_iter()
+        .filter(|r| r.caller.id == caller_key && r.outcome.is_none())
+        .filter(|r| core.cancel(&r.invocation_id))
+        .count()
 }
 
 /// The terminal status of a run from its prompt's result and what happened to
@@ -1014,7 +1029,7 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
     if stop.load(Ordering::SeqCst) {
         return finish(&d, "cancelled", None);
     }
-    d.gateway.set_caller(key);
+    d.gateway.set_caller(key.clone());
     let result = goose.prompt(&text, &stop, &dispatched).await;
     let all = goose.observed()["assistant_text"]
         .as_str()
@@ -1027,7 +1042,7 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
         // The turn may still be running inside Goose: it must never leak into
         // a later run (late tool calls, text). Stop this Goose process before
         // the run releases the profile; the next run gets a new one.
-        retire_goose(&d).await;
+        retire_goose(&d, key.as_deref()).await;
     }
     finish(&d, status, refusal)
 }

@@ -21,8 +21,10 @@ Identity is (pid, start time). A group counts as this batch's only with
 evidence: a member seen earlier still runs with the start time it had then,
 or the recorded leader runs with its recorded start time. If the recorded
 leader's pid now has another start time and no earlier member remains, the
-group is never signalled. A group with processes but no evidence leaves the
-result `unconfirmed`. An unreadable ledger or children record is a cleanup
+group is never signalled. A watched group seen with live processes but no evidence (for example a
+provisional ledger row whose start time never arrived and whose parent could
+not be verified) is recorded as an error, so the result is `unconfirmed`;
+such a group is upgraded as soon as its parent can be verified. An unreadable ledger or children record is a cleanup
 error (result `unconfirmed`), never "no processes".
 
 Supervision is sampling, not an exact stop: every 2 s one `ps` call (10 s
@@ -144,7 +146,12 @@ def discover(ledger_path, watches, table, errors):
             for m in w.members:
                 member_of[m] = w
         for pid, (pgid, _, start, ppid) in table.items():
-            if pgid != pid or pgid in known:
+            if pgid != pid:
+                continue
+            existing = known.get(pgid)
+            # Only new groups, or known ones still without any verified
+            # identity (a provisional ledger row whose start time never came).
+            if existing is not None and (existing.members or existing.leader_start):
                 continue
             parent = table.get(ppid)
             if parent is None:
@@ -152,7 +159,8 @@ def discover(ledger_path, watches, table, errors):
             owner = member_of.get((ppid, parent[2]))
             if owner is None or parent[0] != owner.pgid:
                 continue
-            add(f"child-of:{owner.role}", pgid, pid, start)
+            if existing is None:
+                add(f"child-of:{owner.role}", pgid, pid, start)
             known[pgid].members.add((pid, start))
     profiles = []
     try:
@@ -242,9 +250,17 @@ def main():
             discover(ledger, watches, table, errors)
             total = 0
             for w in watches:
-                if w.status(table, script) == "ours":
+                st = w.status(table, script)
+                if st == "ours":
                     w.note_members(table)
                     total += sum(table[p][1] for p in w.rows(table))
+                elif st == "unknown" and w.rows(table):
+                    # A watched group with live processes but no verified
+                    # identity: its memory is not counted and it cannot be
+                    # stopped safely, so the batch cannot be confirmed.
+                    note = f"unverified live group {w.role}/{w.pgid}"
+                    if note not in errors:
+                        errors.append(note)
             peak_mb = max(peak_mb, total / 1024)
             if total / 1024 > cap_mb:
                 reason = f"rss_cap {total / 1024:.0f}MB > {cap_mb:.0f}MB (sampled, all watched groups)"
