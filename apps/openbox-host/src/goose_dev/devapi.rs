@@ -1659,6 +1659,7 @@ mod tests {
                 Default::default(),
                 Default::default(),
                 Default::default(),
+                Default::default(),
             )
             .await;
             assert_eq!(rx_other.await.unwrap()["result"], serde_json::json!({}));
