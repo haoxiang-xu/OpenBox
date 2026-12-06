@@ -24,7 +24,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -192,6 +192,30 @@ fn test_fault() -> Option<String> {
     }
 }
 
+/// Test-only phase barrier, read from `OPENBOX_GOOSE_DEV_TEST_HOLD` in debug
+/// builds only (`<phase>:<dir>`). At the named phase the Host writes
+/// `<dir>/<phase>.held` and waits until `<dir>/<phase>.release` exists, so a
+/// test can act (e.g. Stop) at a fixed point. A release build never reads it.
+pub async fn test_hold(phase: &str) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(v) = std::env::var("OPENBOX_GOOSE_DEV_TEST_HOLD") else {
+        return;
+    };
+    let Some((p, dir)) = v.split_once(':') else {
+        return;
+    };
+    if p != phase {
+        return;
+    }
+    let dir = Path::new(dir);
+    let _ = std::fs::write(dir.join(format!("{phase}.held")), b"");
+    while !dir.join(format!("{phase}.release")).exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[derive(Default)]
 struct Observed {
     commands: Vec<String>,
@@ -214,6 +238,7 @@ pub struct Goose {
     observed: Arc<std::sync::Mutex<Observed>>,
     spec: GooseSpec,
     first_preflight: std::sync::Mutex<Value>,
+    prompts_sent: AtomicU64,
 }
 
 /// Exactly `http://127.0.0.1:<port>` (no userinfo, path or other host form).
@@ -511,6 +536,7 @@ impl Goose {
             observed,
             spec,
             first_preflight: std::sync::Mutex::new(Value::Null),
+            prompts_sent: AtomicU64::new(0),
         };
         let init = goose
             .request(
@@ -779,9 +805,20 @@ impl Goose {
             .then(|| format!("'/{word}' is a Goose command"))
     }
 
-    pub async fn prompt(&self, text: &str) -> Result<Value, Refusal> {
+    /// Send one prompt unless `stop` is latched. The latch is checked before
+    /// the preflight and again while holding the stdin lock, immediately before
+    /// `session/prompt` is written; Stop latches it before it writes
+    /// `session/cancel` through the same lock. So either the prompt is never
+    /// written, or it is written before the cancel and Goose cancels that turn.
+    /// A prompt that was not written returns `prompt_sent: false` with stop
+    /// reason `cancelled`.
+    pub async fn prompt(&self, text: &str, stop: &AtomicBool) -> Result<Value, Refusal> {
+        let not_sent = || json!({"result": {"stopReason": "cancelled"}, "prompt_sent": false});
         if let Some(why) = self.command_prefix(text) {
             return Err(refuse("goose_command_prefix", why));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Ok(not_sent());
         }
         for c in self.preflight(false).await {
             if c["pass"] != true {
@@ -791,14 +828,51 @@ impl Goose {
                 ));
             }
         }
-        let r = self
-            .request(
-                "session/prompt",
-                json!({"sessionId": self.session_id, "prompt": [{"type":"text","text":text}]}),
-                Duration::from_secs(1800),
-            )
-            .await;
-        Ok(r)
+        test_hold("preflight").await;
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        let msg = json!({"jsonrpc":"2.0","id":id,"method":"session/prompt",
+            "params":{"sessionId": self.session_id, "prompt": [{"type":"text","text":text}]}});
+        let written = {
+            let mut g = self.stdin.lock().await;
+            if stop.load(Ordering::SeqCst) {
+                None
+            } else {
+                let mut line = msg.to_string().into_bytes();
+                line.push(b'\n');
+                Some(match g.as_mut() {
+                    None => Err("goose stdin closed".to_owned()),
+                    Some(w) => match w.write_all(&line).await {
+                        Ok(()) => w.flush().await.map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    },
+                })
+            }
+        };
+        match written {
+            None => {
+                self.pending.lock().await.remove(&id);
+                return Ok(not_sent());
+            }
+            Some(Err(e)) => {
+                self.pending.lock().await.remove(&id);
+                return Ok(json!({"error":{"code":-32000,"message":e}}));
+            }
+            Some(Ok(())) => {}
+        }
+        self.prompts_sent.fetch_add(1, Ordering::SeqCst);
+        Ok(match timeout(Duration::from_secs(1800), rx).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                self.pending.lock().await.remove(&id);
+                json!({"error":{"code":-32000,"message":"timeout"}})
+            }
+        })
+    }
+
+    pub fn prompts_sent(&self) -> u64 {
+        self.prompts_sent.load(Ordering::SeqCst)
     }
 
     /// PuPu Stop: `session/cancel` (a notification). The caller also cancels the

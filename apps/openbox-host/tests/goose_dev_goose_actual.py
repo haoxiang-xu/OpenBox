@@ -192,6 +192,41 @@ class Ctx:
     pass
 
 
+def stop_at(ctx: "Ctx", phase: str) -> dict:
+    """Stop a run while the Host is held at `phase`, then release it."""
+    hold = ctx.out / f"hold-{phase}"
+    hold.mkdir()
+    pv = Provider([{"text": "second run after the stopped one"}])
+    hx = DevHost(ctx, f"stop-{phase}", pv, extra_env={"OPENBOX_GOOSE_DEV_TEST_HOLD": f"{phase}:{hold}"})
+    first = hx.start("this prompt must never reach Goose")
+    deadline = time.monotonic() + 60
+    while not (hold / f"{phase}.held").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    held = (hold / f"{phase}.held").exists()
+    t0 = time.monotonic()
+    stop_snap = hx.cancel(first["run_id"])
+    stop_seconds = round(time.monotonic() - t0, 3)
+    requests_while_held = len(pv.requests)
+    (hold / f"{phase}.release").write_text("")
+    end = hx.wait(first["run_id"], lambda x: x["status"] not in ("starting", "running", "waiting"), 60)
+    time.sleep(1.0)  # a wrongly sent prompt would reach the provider in this window
+    requests_after_stop = len(pv.requests)
+    second = hx.run("hello again")
+    hx.stop()
+    return {
+        "held": held,
+        "stop_returned_in_s": stop_seconds,
+        "stop_snapshot_status": stop_snap.get("status"),
+        "final_status": end["status"],
+        "identity_kept": [end["request_id"], end["attempt_id"]] == [first["request_id"], first["attempt_id"]],
+        "invocations": len(end["invocations"]),
+        "model_requests_while_held": requests_while_held,
+        "model_requests_after_stop": requests_after_stop,
+        "second_run_status": second["status"],
+        "model_requests_total": len(pv.requests),
+    }
+
+
 def tool_messages(req: dict) -> list[str]:
     out = []
     for m in req["body"].get("messages") or []:
@@ -224,6 +259,11 @@ def main() -> None:
     expected = hashlib.sha256(readme.read_bytes()).hexdigest()
     target = ctx.ws / "notes" / "hash.txt"
     goose_sha = sha256_file(ctx.goose)
+    if os.environ.get("OPENBOX_EVIDENCE_ONLY") == "stop-phases":
+        # Negative control: run only the Stop-at-phase cases (e.g. against a
+        # Host built without the Stop latch) and report what was observed.
+        print(json.dumps({ph: stop_at(ctx, ph) for ph in ("startup", "preflight")}, indent=2))
+        return
 
     # ---------------- A: the §13 scenario (chat path), approve both ----------------
     prov = Provider([
@@ -540,6 +580,20 @@ def main() -> None:
         "a dev workspace that overlaps the Host-owned profile (Goose start dir and home) is refused at Host start",
         set(overlap.values()) == {"host refused to start"},
         observed=overlap,
+    )
+
+    # ---------------- G2: Stop at fixed phases before the prompt (debug-build barrier) ----------------
+    stops = {ph: stop_at(ctx, ph) for ph in ("startup", "preflight")}
+    case(
+        "Stop while Goose startup is held, and Stop while the prompt preflight is held: the run ends cancelled with its own request/attempt identity, no prompt reaches the provider and nothing is dispatched; the Stop answer does not wait for startup; the next run on the same Host completes",
+        all(
+            v["held"] and v["final_status"] == "cancelled" and v["identity_kept"] and v["invocations"] == 0
+            and v["model_requests_while_held"] == 0 and v["model_requests_after_stop"] == 0
+            and v["second_run_status"] == "completed" and v["model_requests_total"] >= 1
+            and v["stop_returned_in_s"] < 5
+            for v in stops.values()
+        ),
+        observed=stops,
     )
 
     # ---------------- H: injected faults must be caught by the named check (debug build) ----------------

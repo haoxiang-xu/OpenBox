@@ -35,7 +35,10 @@ use std::{
     collections::{HashMap, HashSet},
     io::Write,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::Mutex;
@@ -114,6 +117,11 @@ struct Run {
     text_offset: usize,
     user_text: String,
     output: Option<String>,
+    /// Stop latch for this run/attempt. Set by Stop before it awaits anything;
+    /// checked after Goose startup, before the gateway caller is installed, and
+    /// (by the adapter) before the preflight and under the stdin lock right
+    /// before `session/prompt` is written.
+    stop: Arc<AtomicBool>,
 }
 
 struct Dev {
@@ -191,7 +199,8 @@ impl Dev {
     }
 
     async fn snapshot(&self, run_id: &str) -> Option<Value> {
-        let goose = self.goose.lock().await.clone();
+        // Goose startup holds the slot; a poll during startup must not wait for it.
+        let goose = self.goose.try_lock().ok().and_then(|g| g.clone());
         let runs = self.runs.lock().expect("runs");
         let r = runs.get(run_id)?;
         let records = self.core.records();
@@ -379,6 +388,7 @@ async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) 
             text_offset: 0,
             user_text: text.clone(),
             output: None,
+            stop: Arc::new(AtomicBool::new(false)),
         },
     );
     if refusal.is_none() {
@@ -403,6 +413,8 @@ async fn ensure_goose(d: &Arc<Dev>) -> Result<Arc<Goose>, Refusal> {
             detail: "Goose exited; a new Host generation is needed".into(),
         });
     }
+    // Test-only barrier (debug builds): hold Goose startup with the slot held.
+    super::adapter::test_hold("startup").await;
     let p = &d.cfg.provider;
     let spec = GooseSpec {
         binary: d.cfg.goose_binary.clone(),
@@ -464,10 +476,21 @@ async fn drive(d: Arc<Dev>, run_id: String, text: String) {
         d.gateway.set_caller(None);
         *d.active.lock().expect("active") = None;
     };
+    let stop = d
+        .runs
+        .lock()
+        .expect("runs")
+        .get(&run_id)
+        .map(|r| r.stop.clone())
+        .expect("run");
     let goose = match ensure_goose(&d).await {
         Ok(g) => g,
         Err(r) => return finish(&d, "refused", Some(r)),
     };
+    // Stop during startup: no session use, no caller, no prompt.
+    if stop.load(Ordering::SeqCst) {
+        return finish(&d, "cancelled", None);
+    }
     let offset = goose.observed()["assistant_text"]
         .as_str()
         .map_or(0, str::len);
@@ -481,8 +504,14 @@ async fn drive(d: Arc<Dev>, run_id: String, text: String) {
         .expect("runs")
         .get(&run_id)
         .map(|r| r.caller_key.clone());
+    // No await between this check and installing the caller: a Stop latched
+    // after it also clears the caller (gateway admission refuses), and the
+    // adapter re-checks the latch before writing the prompt.
+    if stop.load(Ordering::SeqCst) {
+        return finish(&d, "cancelled", None);
+    }
     d.gateway.set_caller(key);
-    let result = goose.prompt(&text).await;
+    let result = goose.prompt(&text, &stop).await;
     let all = goose.observed()["assistant_text"]
         .as_str()
         .unwrap_or("")
@@ -571,6 +600,9 @@ async fn cancel(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes)
         let runs = d.runs.lock().expect("runs");
         match runs.get(&b.run_id) {
             Some(r) if r.session_id == b.session_id && b.profile_id == d.cfg.profile_id => {
+                // Latch first, before any await: from here no later phase of
+                // this run may create a prompt or admit a tool call.
+                r.stop.store(true, Ordering::SeqCst);
                 r.caller_key.clone()
             }
             _ => return bad(StatusCode::NOT_FOUND, "unknown_run"),
@@ -579,8 +611,16 @@ async fn cancel(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes)
     // Stop the shared Goose turn only when this run is the active one; a
     // finished run's cancel must not stop another run.
     let active = d.active.lock().expect("active").as_deref() == Some(b.run_id.as_str());
-    if active && let Some(g) = d.goose.lock().await.clone() {
-        g.cancel().await;
+    if active {
+        // New gateway calls are refused from now on (no active caller).
+        d.gateway.set_caller(None);
+        // During Goose startup the slot is held and no prompt exists yet; the
+        // latch stops the run when startup returns. Otherwise send
+        // `session/cancel` (ordered after any prompt already written).
+        let g = d.goose.try_lock().ok().and_then(|g| g.clone());
+        if let Some(g) = g {
+            g.cancel().await;
+        }
     }
     for r in d.core.records() {
         if r.caller.id == key && r.outcome.is_none() {
