@@ -110,6 +110,11 @@ class Watch:
         """'empty' | 'ours' | 'unknown' from one ps table (None: ps failed)."""
         if self.role == "script" and script is not None and script.poll() is None:
             return "ours"
+        if (self.role == "script" and script is not None and table is not None
+                and table.get(script.pid, (None,))[0] == self.pgid and getattr(script, "_reaped", False) is False):
+            # Our own child, exited but not reaped yet: its pid cannot have been
+            # reused, so this group is still ours.
+            return "ours"
         if table is None:
             return "unknown"
         pids = self.rows(table)
@@ -281,6 +286,7 @@ def main():
                 stop_groups(lambda w: not is_script(w) and not is_host(w), watches, ledger, script, CHILD_GRACE_S, errors)
                 try:
                     script.wait(timeout=CHILD_GRACE_S)
+                    script._reaped = True
                 except Exception as e:
                     errors.append(f"reap: {type(e).__name__}")
                 deadline = time.monotonic() + RECHECK_S
