@@ -136,14 +136,24 @@ def discover(ledger_path, watches, table, errors):
             known[pgid].leader_start = " ".join(start.split())
 
     if table is not None:
-        parents = {}
+        # A new group is claimed only through a parent that is still the very
+        # member seen before: same pid AND same start time, and still in that
+        # watched group. A recycled parent pid claims nothing.
+        member_of = {}
         for w in watches:
-            for pid, _ in w.members:
-                parents[pid] = w.role
+            for m in w.members:
+                member_of[m] = w
         for pid, (pgid, _, start, ppid) in table.items():
-            if ppid in parents and pgid == pid and pgid not in known:
-                add(f"child-of:{parents[ppid]}", pgid, pid, start)
-                known[pgid].members.add((pid, start))
+            if pgid != pid or pgid in known:
+                continue
+            parent = table.get(ppid)
+            if parent is None:
+                continue
+            owner = member_of.get((ppid, parent[2]))
+            if owner is None or parent[0] != owner.pgid:
+                continue
+            add(f"child-of:{owner.role}", pgid, pid, start)
+            known[pgid].members.add((pid, start))
     profiles = []
     try:
         lines = Path(ledger_path).read_text().splitlines()
