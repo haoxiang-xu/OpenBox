@@ -1019,11 +1019,26 @@ impl Goose {
             Some(Ok(())) => dispatched.store(DISPATCH_SENT, Ordering::SeqCst),
         }
         self.prompts_sent.fetch_add(1, Ordering::SeqCst);
-        Ok(match timeout(prompt_reply_timeout(), rx).await {
-            Ok(Ok(v)) => v,
-            _ => {
+        // Wait for the reply, but stop waiting as soon as Goose's output is
+        // gone (the reader may have ended just before this request was
+        // registered, so it would never be answered).
+        let deadline = tokio::time::Instant::now() + prompt_reply_timeout();
+        tokio::pin!(rx);
+        let reply = loop {
+            tokio::select! {
+                r = &mut rx => break r.ok(),
+                () = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if self.output_ended.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                }
+            }
+        };
+        Ok(match reply {
+            Some(v) => v,
+            None => {
                 self.pending.lock().await.remove(&id);
-                // No reply (timeout, or Goose gone and the reply channel
+                // No reply (output gone, timeout, or the reply channel
                 // dropped) after the prompt was written.
                 json!({"error":{"code":-32000,"message":"no reply"},"openbox_transport_error":true})
             }
@@ -1069,7 +1084,13 @@ impl Goose {
     /// Orderly stop: close stdin (EOF), wait, then SIGKILL the group; `exited`
     /// only after the exit was observed.
     pub async fn stop(&self) -> &'static str {
-        self.stdin.lock().await.take();
+        // Close Goose's input (EOF) for an orderly exit, but never wait
+        // indefinitely for the input lock: a writer stuck on a Goose that no
+        // longer reads its input must not hold the stop. Without the lock the
+        // stop goes straight to the group kill below.
+        if let Ok(mut stdin) = timeout(Duration::from_secs(5), self.stdin.lock()).await {
+            stdin.take();
+        }
         let mut child = self.child.lock().await;
         let first = timeout(Duration::from_secs(5), child.wait()).await.is_ok();
         // SAFETY: the group was created for this child.
