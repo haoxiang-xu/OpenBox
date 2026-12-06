@@ -249,6 +249,68 @@ def main() -> None:
     t.join(30)
     case("approve Python write through the gateway; file read back independently", target.read_text() == expected + "\n" and box["reply"]["result"]["isError"] is False, reply=box["reply"])
 
+    # Real CoreToolkit refusals (pinned producer error objects carry extra
+    # fields such as `path`) must become worker failures, never successes.
+    def approved_call(tool: str, args: dict) -> tuple[dict, dict]:
+        t, box = call_async(p, tool, args)
+        r = p.wait_pending(tool, seen)
+        p.respond(r, "approve")
+        t.join(30)
+        rec_ = p.record_for(lambda x: x["invocation_id"] == r["invocation_id"])
+        return box.get("reply", {}), rec_
+
+    def refused(reply: dict, rec_: dict, code: str) -> bool:
+        o = rec_.get("outcome") or {}
+        return (
+            reply.get("result", {}).get("isError") is True
+            and o.get("status") == "failed"
+            and (o.get("error") or {}).get("code") == code
+            and rec_.get("dispatch", {}).get("sent") is True
+        )
+
+    readme_before = readme.read_bytes()
+    reply, rec_r = approved_call("write", {"path": str(ws_real / "README.md"), "content": "overwritten without a read\n"})
+    case(
+        "real CoreToolkit refusal: write to an existing file not read first is a failed (denied) outcome, file unchanged",
+        refused(reply, rec_r, "denied") and readme.read_bytes() == readme_before,
+        reply=reply, outcome=rec_r.get("outcome"),
+    )
+    missing_parent = ws_real / "no-such-dir" / "x.txt"
+    reply, rec_r = approved_call("write", {"path": str(missing_parent), "content": "x"})
+    case(
+        "real CoreToolkit refusal: write under a nonexistent parent is a failed (invalid_arguments) outcome, nothing created",
+        refused(reply, rec_r, "invalid_arguments") and not missing_parent.parent.exists(),
+        reply=reply, outcome=rec_r.get("outcome"),
+    )
+    outside = out / "outside-workspace.txt"
+    reply, rec_r = approved_call("write", {"path": str(outside), "content": "x"})
+    case(
+        "real CoreToolkit refusal: write outside the workspace is a failed (denied) outcome, nothing created",
+        refused(reply, rec_r, "denied") and not outside.exists(),
+        reply=reply, outcome=rec_r.get("outcome"),
+    )
+    outside_read = out / "outside-read.txt"
+    outside_read.write_text("not in the workspace\n")
+    reply, rec_r = approved_call("read", {"path": str(outside_read)})
+    case(
+        "real CoreToolkit refusal: read outside the workspace is a failed (denied) outcome",
+        refused(reply, rec_r, "denied"),
+        reply=reply, outcome=rec_r.get("outcome"),
+    )
+    reply_read, rec_read = approved_call("read", {"path": str(ws_real / "README.md")})
+    new_text = "README rewritten after a full read.\n"
+    reply_write, rec_write = approved_call("write", {"path": str(ws_real / "README.md"), "content": new_text})
+    case(
+        "valid read then write of the same existing file succeeds; content read back independently",
+        reply_read.get("result", {}).get("isError") is False
+        and (rec_read.get("outcome") or {}).get("status") == "completed"
+        and reply_write.get("result", {}).get("isError") is False
+        and (rec_write.get("outcome") or {}).get("status") == "completed"
+        and readme.read_text() == new_text,
+        read_reply=reply_read, write_reply=reply_write,
+    )
+    readme.write_text("OpenBox Goose dev experiment workspace.\n")
+
     # deny Python write
     denied_path = ws_real / "notes" / "denied.txt"
     t, box = call_async(p, "write", {"path": str(denied_path), "content": "x"})

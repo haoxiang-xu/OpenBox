@@ -26,6 +26,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// - `hold`: blocks until the file `release` exists, then returns;
 /// - `spawn_child`: starts `/bin/sleep 600` in the worker's group, writes
 ///   "<worker pid> <child pid>" to `pid_file`, then blocks.
+///
+/// Every invoke message the worker receives is appended verbatim to
+/// `<env>/invokes.jsonl`, so tests can assert on the actual wire.
 const FAKE_WORKER: &str = r#"#!/usr/bin/env python3
 import json, os, signal, subprocess, sys, threading, time
 S = "openbox.worker.v1"
@@ -52,6 +55,8 @@ for line in sys.stdin:
         send({"type": "describe_result", "environment_id": "env.fake", "tools": TOOLS,
               "process": {"pid": os.getpid(), "executable": os.path.realpath(sys.argv[0])}})
     elif m["type"] == "invoke":
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[0]))), "invokes.jsonl"), "a") as f:
+            f.write(json.dumps(m) + "\n")
         threading.Thread(target=run, args=(m,), daemon=True).start()
 if os.getpgrp() == os.getpid():
     os.killpg(os.getpgrp(), signal.SIGKILL)
@@ -139,6 +144,15 @@ fn caller() -> Caller {
         kind: "goose_gateway".into(),
         id: "s1".into(),
     }
+}
+
+/// Invoke messages the fake worker actually received.
+fn invokes(f: &Fixture) -> Vec<Value> {
+    std::fs::read_to_string(f.root.join("env/invokes.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 async fn pending(core: &Core, id: &str) -> Record {
@@ -585,4 +599,88 @@ async fn dev_gateway_serves_no_control_routes() {
         .await;
         assert_eq!(code, 404, "{r}");
     }
+}
+
+// Fence: a cancel accepted before the spawned run task first polls must stop
+// dispatch. `#[tokio::test]` is a current-thread runtime, so `call` returns
+// before the run task starts; the cancel lands in that window.
+#[tokio::test]
+async fn cancel_accepted_before_dispatch_sends_nothing_to_the_worker() {
+    let f = fixture(&[], 5000).await;
+    let (id, rx) = f
+        .core
+        .call(caller(), "echo", json!({"x": 1}), None)
+        .unwrap();
+    assert!(f.core.cancel(&id), "cancel accepted");
+    let reply = rx.await.unwrap();
+    assert_eq!(reply.status, "cancelled");
+    let rec = settled(&f.core, &id).await;
+    assert!(rec.dispatch.is_none(), "no dispatch intent: {rec:?}");
+    assert_eq!(rec.outcome.as_ref().unwrap().status, "cancelled");
+    assert!(!rec.late);
+    // A later call on the same core still dispatches, so the worker is live and
+    // the empty wire below is the fence, not a dead worker.
+    let (id2, rx2) = f
+        .core
+        .call(caller(), "echo", json!({"x": 2}), None)
+        .unwrap();
+    assert_eq!(rx2.await.unwrap().status, "completed");
+    let wire = invokes(&f);
+    assert_eq!(
+        wire.len(),
+        1,
+        "only the second call reached the worker: {wire:?}"
+    );
+    assert_eq!(wire[0]["invocation_id"], json!(id2));
+}
+
+#[tokio::test]
+async fn close_accepted_before_dispatch_sends_nothing_to_the_worker() {
+    let f = fixture(&[], 5000).await;
+    let (id, rx) = f
+        .core
+        .call(caller(), "echo", json!({"x": 1}), None)
+        .unwrap();
+    f.core.close();
+    let reply = rx.await.unwrap();
+    assert_eq!(reply.status, "cancelled");
+    let rec = settled(&f.core, &id).await;
+    assert!(rec.dispatch.is_none(), "no dispatch intent: {rec:?}");
+    // Give a wrongly dispatched invoke time to reach the worker's log.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(invokes(&f).is_empty(), "worker received nothing");
+}
+
+#[tokio::test]
+async fn approved_invoke_carries_the_decided_approval_id() {
+    let f = fixture(&["echo"], 5000).await;
+    let (id, rx) = f
+        .core
+        .call(caller(), "echo", json!({"x": 1}), None)
+        .unwrap();
+    let r = pending(&f.core, &id).await;
+    let approval_id = r.approval.as_ref().unwrap().approval_id.clone();
+    f.core.respond(&answer(&r, Decision::Approve)).unwrap();
+    assert_eq!(rx.await.unwrap().status, "completed");
+    let rec = settled(&f.core, &id).await;
+    let approval = rec.approval.as_ref().unwrap();
+    assert_eq!(approval.decision, "approved");
+    assert_eq!(approval.approval_id, approval_id);
+    let wire = invokes(&f);
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire[0]["invocation_id"], json!(id));
+    assert_eq!(wire[0]["approval_ref"], json!(approval_id), "{:?}", wire[0]);
+}
+
+#[tokio::test]
+async fn allow_policy_invoke_has_no_approval_ref() {
+    let f = fixture(&[], 5000).await;
+    let (_id, rx) = f
+        .core
+        .call(caller(), "echo", json!({"x": 1}), None)
+        .unwrap();
+    assert_eq!(rx.await.unwrap().status, "completed");
+    let wire = invokes(&f);
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire[0]["approval_ref"], Value::Null);
 }
