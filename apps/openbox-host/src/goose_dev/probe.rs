@@ -87,6 +87,22 @@ pub async fn pin_env(args: &[String]) -> std::io::Result<()> {
 }
 
 /// `ps -o lstart= -p <pid>`; `None` when the process does not exist.
+/// Like [`start_time`] but tells "no such process" (`Ok(None)`) apart from
+/// "could not tell" (`Err`: `ps` did not run or answered oddly).
+pub(crate) fn read_start_time(pid: u32) -> Result<Option<String>, ()> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env_clear()
+        .output()
+        .map_err(|_| ())?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    match (out.status.success(), s.is_empty()) {
+        (true, false) => Ok(Some(s)),
+        (false, true) => Ok(None),
+        _ => Err(()),
+    }
+}
+
 pub(crate) fn start_time(pid: u32) -> Option<String> {
     let out = std::process::Command::new("/bin/ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])

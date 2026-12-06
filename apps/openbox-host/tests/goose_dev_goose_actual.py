@@ -620,6 +620,23 @@ def main() -> None:
         observed=stops,
     )
 
+    # ---------------- G3: no reply from the provider -> outcome_unknown, Goose retired ----------------
+    pn = Provider([{"text": "never delivered"}, {"text": "fresh process answer"}], delay=120)
+    hn = DevHost(ctx, "no-reply", pn, extra_env={"OPENBOX_GOOSE_DEV_TEST_PROMPT_TIMEOUT_MS": "5000"})
+    r1 = hn.run("this turn never gets an answer", seconds=60)
+    old_pid = r1["goose"]["pid"]
+    old_gone = old_pid is not None and not alive(old_pid)
+    pn.srv.delay = 0
+    r2 = hn.run("next run after an unknown outcome", seconds=90)
+    hn.stop()
+    case(
+        "a prompt with no reply ends outcome_unknown and that Goose process is stopped before the profile is released; the next run gets a new process, completes, and carries no text or invocation of the old turn",
+        r1["status"] == "outcome_unknown" and old_gone and r2["status"] == "completed" and r2["goose"]["pid"] != old_pid
+        and "never delivered" not in (r2["output"] or {}).get("message", "") and r2["invocations"] == [],
+        first=r1["status"], first_goose=r1["goose"], old_process_gone=old_gone, second=r2["status"], second_goose=r2["goose"],
+        second_output=r2["output"],
+    )
+
     # ---------------- H: injected faults must be caught by the named check (debug build) ----------------
     expect = {
         "developer_enabled": "config_matches_generated",

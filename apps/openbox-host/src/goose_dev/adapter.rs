@@ -196,6 +196,20 @@ fn test_fault() -> Option<String> {
 /// builds only (`<phase>:<dir>`). At the named phase the Host writes
 /// `<dir>/<phase>.held` and waits until `<dir>/<phase>.release` exists, so a
 /// test can act (e.g. Stop) at a fixed point. A release build never reads it.
+/// How long a prompt waits for Goose's reply: 30 minutes. Debug builds read
+/// `OPENBOX_GOOSE_DEV_TEST_PROMPT_TIMEOUT_MS` so a test can reach the no-reply
+/// path without waiting; a release build never reads it.
+fn prompt_reply_timeout() -> Duration {
+    if cfg!(debug_assertions)
+        && let Some(ms) = std::env::var("OPENBOX_GOOSE_DEV_TEST_PROMPT_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(1800)
+}
+
 /// What happened to a run's `session/prompt` (see [`Goose::prompt`]).
 pub const DISPATCH_NONE: u8 = 0;
 pub const DISPATCH_SENT: u8 = 1;
@@ -979,7 +993,7 @@ impl Goose {
             Some(Ok(())) => dispatched.store(DISPATCH_SENT, Ordering::SeqCst),
         }
         self.prompts_sent.fetch_add(1, Ordering::SeqCst);
-        Ok(match timeout(Duration::from_secs(1800), rx).await {
+        Ok(match timeout(prompt_reply_timeout(), rx).await {
             Ok(Ok(v)) => v,
             _ => {
                 self.pending.lock().await.remove(&id);

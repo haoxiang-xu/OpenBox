@@ -20,7 +20,7 @@ use super::canon::random_id;
 use super::core::{Core, CoreConfig, Decision, Policy, Respond, Route, recover};
 use super::env::read_record;
 use super::gateway::Gateway;
-use super::probe::{confirm_previous_children, start_time};
+use super::probe::{confirm_previous_children, read_start_time, start_time};
 use super::projection::{
     OutputRow, Projection, ProjectionInput, SYSTEM_PROMPT_KEY, project, render_output,
 };
@@ -203,7 +203,7 @@ impl Dev {
         self.goose_states
             .lock()
             .expect("states")
-            .state(instance, &start_time)
+            .state(instance, &read_start_time)
     }
 
     fn record_children(&self, goose: Option<&Goose>) {
@@ -631,9 +631,10 @@ fn recovery_state(
     path: &std::path::Path,
     previous: &[Value],
 ) -> std::io::Result<(Vec<Value>, Option<Refusal>)> {
+    let kept = path.with_extension("json.unresolved");
     let mut carried = vec![];
     // A record set aside earlier stays unresolved until someone removes it.
-    let mut unreadable = path.with_extension("json.unresolved").exists();
+    let mut unreadable = kept.exists();
     let mut unreadable_now = false;
     for p in previous {
         if p["termination"] != "unknown" {
@@ -648,20 +649,45 @@ fn recovery_state(
     }
     if unreadable_now && path.exists() {
         // The original is about to be overwritten: keeping its copy must
-        // succeed, or this Host does not start.
-        std::fs::copy(path, path.with_extension("json.unresolved"))?;
+        // succeed, or this Host does not start, and says why and what to do.
+        std::fs::copy(path, &kept).map_err(|e| {
+            std::io::Error::other(format!(
+                "cannot keep a copy of the unreadable children record {} as {} ({e}). Manual step: \
+                 confirm that no OpenBox Goose or worker process of this dev profile is still \
+                 running, then move {} away; the Host starts again after that.",
+                path.display(),
+                kept.display(),
+                path.display()
+            ))
+        })?;
     }
-    let refusal = (!carried.is_empty() || unreadable).then(|| Refusal {
-        code: "goose_unavailable".into(),
-        detail: format!(
-            "{} child process(es) of an earlier Host generation are not confirmed gone{}",
-            carried.len(),
-            if unreadable {
-                " and the children record was unreadable"
-            } else {
-                ""
+    let refusal = (!carried.is_empty() || unreadable).then(|| {
+        let mut detail = String::new();
+        if !carried.is_empty() {
+            let pids: Vec<String> = carried.iter().map(|c| c["pid"].to_string()).collect();
+            detail.push_str(&format!(
+                "process(es) {} of an earlier Host generation are not confirmed gone; the next Host \
+                 start tries again. Manual step if that keeps failing: stop those processes, then \
+                 restart PuPu.",
+                pids.join(", ")
+            ));
+        }
+        if unreadable {
+            if !detail.is_empty() {
+                detail.push(' ');
             }
-        ),
+            detail.push_str(&format!(
+                "The previous children record could not be read and was kept as {}. Manual step: \
+                 confirm that no OpenBox Goose or worker process of this dev profile is still \
+                 running, then delete {}; Goose dev runs are refused until then.",
+                kept.display(),
+                kept.display()
+            ));
+        }
+        Refusal {
+            code: "goose_unavailable".into(),
+            detail,
+        }
     });
     Ok((carried, refusal))
 }
@@ -685,6 +711,49 @@ fn run_goose_view(
         _ => {
             json!({"session_id": null, "pid": null, "process_group": null, "process_state": "not_started"})
         }
+    }
+}
+
+/// Retire the current Goose process after a run whose outcome is unknown:
+/// cancel its turn, stop it (exit observed), and leave the slot empty so the
+/// next run starts a new process in its own directory. If the exit is not
+/// observed it stays in the children record and further runs are refused
+/// (goose_unavailable) instead of reusing or doubling it.
+async fn retire_goose(d: &Arc<Dev>) {
+    let mut slot = d.goose.lock().await;
+    let Some(g) = slot.take() else { return };
+    let instance = d.goose_states.lock().expect("states").current;
+    d.goose_states
+        .lock()
+        .expect("states")
+        .set(instance, "stopping");
+    let record = json!({"role":"goose","pid":g.pid,"pgid":g.pid,"start_time":start_time(g.pid),
+                        "generation":d.generation,"binary_sha256":GOOSE_BINARY_SHA256});
+    g.cancel().await;
+    let exit = g.stop().await;
+    d.goose_states.lock().expect("states").set(
+        instance,
+        if exit == "exited" {
+            "exited"
+        } else {
+            "unknown"
+        },
+    );
+    let refused = after_replaced_stop(
+        exit,
+        record,
+        &mut d.unconfirmed_goose.lock().expect("unconfirmed"),
+    );
+    d.record_children(None);
+    d.goose_restarts.fetch_add(1, Ordering::SeqCst);
+    d.gateway.restrict(None);
+    *d.session_kind.lock().expect("kind") = "chat";
+    if let Some(mut r) = refused {
+        r.detail = format!(
+            "{}; the Goose process of a run with an unknown outcome did not confirm its exit",
+            r.detail
+        );
+        *d.goose_refusal.lock().expect("refusal") = Some(r);
     }
 }
 
@@ -753,15 +822,25 @@ impl GooseObservations {
     }
 
     /// The reported state of an instance. `start_time_of` reads a pid's
-    /// current start time: the instance is alive only while its own pid still
-    /// has the start time recorded for it.
-    fn state(&self, instance: u64, start_time_of: &dyn Fn(u32) -> Option<String>) -> &'static str {
+    /// current start time (`Ok(None)`: no such process; `Err`: could not
+    /// tell). A running instance is alive only while its own pid still has
+    /// the start time recorded for it; if either start time cannot be read,
+    /// its state is `unknown`, never `exited`.
+    fn state(
+        &self,
+        instance: u64,
+        start_time_of: &dyn Fn(u32) -> Result<Option<String>, ()>,
+    ) -> &'static str {
         match self.by_instance.get(&instance) {
             None => "unknown",
-            Some((pid, started, observed)) => {
-                let alive = started.is_some() && start_time_of(*pid) == *started;
-                observed_goose_state(Some(*observed), alive)
+            Some((_, _, observed)) if *observed != "running" => {
+                observed_goose_state(Some(*observed), false)
             }
+            Some((pid, started, _)) => match (started, start_time_of(*pid)) {
+                (Some(rec), Ok(Some(now))) if *rec == now => "running",
+                (Some(_), Ok(_)) => "exited",
+                _ => "unknown",
+            },
         }
     }
 }
@@ -940,6 +1019,12 @@ async fn drive(d: Arc<Dev>, run_id: String, job: Job) {
     let reply = all.get(offset..).unwrap_or("").to_owned();
     set_run(&d, &run_id, |r| r.output = Some(reply));
     let (status, refusal) = settle_prompt(result, dispatched.load(Ordering::SeqCst));
+    if status == "outcome_unknown" {
+        // The turn may still be running inside Goose: it must never leak into
+        // a later run (late tool calls, text). Stop this Goose process before
+        // the run releases the profile; the next run gets a new one.
+        retire_goose(&d).await;
+    }
     finish(&d, status, refusal)
 }
 
@@ -1450,7 +1535,16 @@ mod tests {
         assert_eq!(previous[0]["termination"], "unknown");
         let (carried, refusal) = super::recovery_state(&path, &previous).unwrap();
         assert!(carried.is_empty());
-        assert_eq!(refusal.expect("refused").code, "goose_unavailable");
+        let refusal = refusal.expect("refused");
+        assert_eq!(refusal.code, "goose_unavailable");
+        assert!(
+            refusal
+                .detail
+                .contains(&path.with_extension("json.unresolved").display().to_string())
+                && refusal.detail.contains("Manual step"),
+            "{}",
+            refusal.detail
+        );
         assert_eq!(
             std::fs::read(path.with_extension("json.unresolved")).unwrap(),
             [0xff_u8, 0xfe, 0x00, b'[']
@@ -1461,7 +1555,13 @@ mod tests {
         std::fs::write(&path2, [0xff_u8]).unwrap();
         std::fs::create_dir(path2.with_extension("json.unresolved")).unwrap();
         let previous2 = super::confirm_previous_children(&path2);
-        assert!(super::recovery_state(&path2, &previous2).is_err());
+        let err = super::recovery_state(&path2, &previous2)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("children.json.unresolved") && err.contains("Manual step"),
+            "{err}"
+        );
         // A missing record is the only "no previous children".
         let none = super::confirm_previous_children(&dir.path().join("absent.json"));
         assert!(none.is_empty());
@@ -1508,12 +1608,12 @@ mod tests {
         let mut obs = super::GooseObservations::default();
         let first = obs.start(777, Some("t-first".into()));
         obs.set(Some(first), "stopping");
-        assert_eq!(obs.state(first, &|_| Some("t-first".into())), "unknown");
+        assert_eq!(obs.state(first, &|_| Ok(Some("t-first".into()))), "unknown");
         obs.set(Some(first), "exited");
         // The OS gives the same pid to the replacement.
         let second = obs.start(777, Some("t-second".into()));
         assert_ne!(first, second);
-        let now = |_: u32| Some("t-second".to_owned());
+        let now = |_: u32| Ok(Some("t-second".to_owned()));
         assert_eq!(obs.state(first, &now), "exited");
         assert_eq!(obs.state(second, &now), "running");
         // An unconfirmed stop of the first never reads as the second's state.
@@ -1521,10 +1621,15 @@ mod tests {
         let a = obs2.start(888, Some("ta".into()));
         obs2.set(Some(a), "unknown");
         let b = obs2.start(888, Some("tb".into()));
-        assert_eq!(obs2.state(a, &|_| Some("tb".into())), "unknown");
-        assert_eq!(obs2.state(b, &|_| Some("tb".into())), "running");
+        assert_eq!(obs2.state(a, &|_| Ok(Some("tb".into()))), "unknown");
+        assert_eq!(obs2.state(b, &|_| Ok(Some("tb".into()))), "running");
         // A running instance whose pid now has another start time has exited.
-        assert_eq!(obs2.state(b, &|_| Some("other".into())), "exited");
+        assert_eq!(obs2.state(b, &|_| Ok(Some("other".into()))), "exited");
+        assert_eq!(obs2.state(b, &|_| Ok(None)), "exited");
+        // Start time unreadable (now, or when it started): unknown, not exited.
+        assert_eq!(obs2.state(b, &|_| Err(())), "unknown");
+        let c = obs2.start(999, None);
+        assert_eq!(obs2.state(c, &|_| Ok(Some("x".into()))), "unknown");
     }
 
     #[test]
