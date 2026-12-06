@@ -1,0 +1,806 @@
+//! The frozen dev Host API (S0 §4.3, `openbox.goose_dev.*.v1`), chat path.
+//!
+//! Host mode `--dev-goose <config.json>`. Nothing here is mounted in any other
+//! Host mode. One dev profile and one binding generation per Host process: the
+//! Host confirms the previous generation's children are gone (or `unknown`),
+//! recovers the invocation journal (open calls become `unknown`, nothing is
+//! re-dispatched), verifies and starts the tool workers, the invocation core and
+//! the gateway, and starts Goose on the first `start`.
+//!
+//! Routes (bearer dev-API token from the bootstrap line, exact `Host`, no `Origin`):
+//! `POST /v1/dev/goose/{capabilities,start,poll,respond,cancel}`. Poll never
+//! dispatches; a run in `outcome_unknown` is never re-sent; `cancel` is the only
+//! stop request.
+
+use super::adapter::{
+    GOOSE_BINARY_SHA256, GOOSE_COMMIT, GOOSE_VERSION, Goose, GooseSpec, Pairing, ProviderSpec,
+    Refusal,
+};
+use super::canon::random_id;
+use super::core::{Core, CoreConfig, Decision, Policy, Respond, Route, recover};
+use super::env::read_record;
+use super::gateway::Gateway;
+use super::probe::{confirm_previous_children, start_time};
+use super::worker::{Worker, WorkerSpec};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::Mutex;
+
+pub const REFUSAL_CODES: &[&str] = &[
+    "dev_profile_required",
+    "goose_unavailable",
+    "goose_digest_mismatch",
+    "environment_changed",
+    "provider_not_allowlisted",
+    "goose_command_prefix",
+    "developer_absent",
+    "extensions_equal_gateway",
+    "tools_all_gateway",
+    "config_matches_generated",
+    "mode_is_approve",
+    "provider_allowlisted",
+    "no_system_config",
+    "no_custom_providers",
+    "no_plugins",
+    "no_skills",
+    "no_slash_commands",
+    "budget_effective",
+    "permission_store_empty",
+    "real_provider_not_authorized",
+    "run_busy",
+];
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct EnvConfig {
+    record: PathBuf,
+    dir: PathBuf,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct ProviderConfig {
+    name: String,
+    model: String,
+    host: String,
+    #[serde(default)]
+    base_path: Option<String>,
+    api_key: String,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct DevConfig {
+    profile_id: String,
+    profile_root: PathBuf,
+    goose_binary: PathBuf,
+    workspace_root: PathBuf,
+    environments: Vec<EnvConfig>,
+    policy_revision: String,
+    needs_approval: Vec<String>,
+    #[serde(default)]
+    deny: Vec<String>,
+    approval_ttl_ms: u64,
+    cancel_grace_ms: u64,
+    provider: ProviderConfig,
+    max_tokens: Option<u64>,
+    context_limit: Option<u64>,
+}
+
+struct Run {
+    session_id: String,
+    run_id: String,
+    request_id: String,
+    attempt_id: String,
+    status: String,
+    refusal: Option<Refusal>,
+    /// Every invocation is attributed to exactly one run: the gateway records
+    /// this key as the caller of each call made while the run is active.
+    caller_key: String,
+    text_offset: usize,
+    user_text: String,
+    output: Option<String>,
+    /// Stop latch for this run/attempt. Set by Stop before it awaits anything;
+    /// checked after Goose startup, before the gateway caller is installed, and
+    /// (by the adapter) before the preflight and under the stdin lock right
+    /// before `session/prompt` is written.
+    stop: Arc<AtomicBool>,
+}
+
+struct Dev {
+    cfg: DevConfig,
+    generation: u64,
+    core: Arc<Core>,
+    gateway: Gateway,
+    pairing: Arc<Pairing>,
+    workers: Vec<Arc<Worker>>,
+    goose: Mutex<Option<Arc<Goose>>>,
+    /// A refused Goose start is final for this generation; later runs get the
+    /// same refusal instead of a second start attempt.
+    goose_refusal: std::sync::Mutex<Option<Refusal>>,
+    runs: std::sync::Mutex<HashMap<String, Run>>,
+    active: std::sync::Mutex<Option<String>>,
+    goose_session_owner: std::sync::Mutex<Option<String>>,
+    children_path: PathBuf,
+    token: String,
+    authority: String,
+}
+
+fn authorized(h: &HeaderMap, d: &Dev) -> bool {
+    let auth = format!("Bearer {}", d.token);
+    h.get_all("host").iter().count() == 1
+        && h.get("host").and_then(|v| v.to_str().ok()) == Some(&d.authority)
+        && !h.contains_key("origin")
+        && h.get_all("authorization").iter().count() == 1
+        && h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&auth)
+}
+
+fn id_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+impl Dev {
+    fn record_children(&self, goose: Option<&Goose>) {
+        let mut children: Vec<Value> = self
+            .workers
+            .iter()
+            .map(|w| {
+                json!({"role":"worker","environment_id":w.environment_id,"pid":w.pid,"pgid":w.pid,
+                       "start_time":start_time(w.pid),"generation":self.generation})
+            })
+            .collect();
+        if let Some(g) = goose {
+            children.push(
+                json!({"role":"goose","pid":g.pid,"pgid":g.pid,"start_time":start_time(g.pid),
+                                 "generation":self.generation,"binary_sha256":GOOSE_BINARY_SHA256}),
+            );
+        }
+        let _ = std::fs::write(
+            &self.children_path,
+            serde_json::to_vec_pretty(&children).unwrap_or_default(),
+        );
+    }
+
+    fn capabilities(&self) -> Value {
+        json!({
+            "schema": "openbox.goose_dev.capabilities.v1",
+            "contract": "goose-dev-v1",
+            "dev_profile_id": self.cfg.profile_id,
+            "goose": {"version": GOOSE_VERSION, "commit": GOOSE_COMMIT, "binary_sha256": GOOSE_BINARY_SHA256,
+                      "verified": std::fs::read(&self.cfg.goose_binary).map(|b| super::canon::sha256_hex(&b) == GOOSE_BINARY_SHA256).unwrap_or(false)},
+            "host": {"version": env!("CARGO_PKG_VERSION"), "commit": option_env!("OPENBOX_HOST_COMMIT").unwrap_or("unknown"),
+                     "binary_sha256": std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).map(|b| super::canon::sha256_hex(&b)).unwrap_or_default()},
+            "environments": self.workers.iter().map(|w| json!({"environment_id": w.environment_id, "revision": w.env_rev})).collect::<Vec<_>>(),
+            "matrix": {"chat": true, "builder_single_agent": false},
+            "real_provider": false,
+            "refusal_codes": REFUSAL_CODES,
+        })
+    }
+
+    async fn snapshot(&self, run_id: &str) -> Option<Value> {
+        // Goose startup holds the slot; a poll during startup must not wait for it.
+        let goose = self.goose.try_lock().ok().and_then(|g| g.clone());
+        let runs = self.runs.lock().expect("runs");
+        let r = runs.get(run_id)?;
+        let records = self.core.records();
+        let mine: Vec<_> = records
+            .iter()
+            .filter(|x| x.caller.id == r.caller_key)
+            .cloned()
+            .collect();
+        let pending = mine
+            .iter()
+            .find(|x| x.approval.as_ref().is_some_and(|a| a.decision == "pending"))
+            .map(|x| {
+                let a = x.approval.as_ref().expect("approval");
+                json!({"kind":"tool_approval","interaction_id":a.approval_id,"invocation_id":x.invocation_id,
+                       "tool":x.tool,"environment_id":x.environment_id,
+                       "arguments": self.core.arguments(&x.invocation_id).unwrap_or(json!({})),
+                       "arguments_sha256":x.arguments_sha256,"expires_at":a.expires_at})
+            });
+        let status = if r.status == "running" && pending.is_some() {
+            "waiting".to_owned()
+        } else {
+            r.status.clone()
+        };
+        let mut messages = vec![json!({"role":"user","text":r.user_text})];
+        if let Some(o) = &r.output {
+            messages.push(json!({"role":"assistant","text":o}));
+        }
+        Some(json!({
+            "schema": "openbox.goose_dev.run.v1",
+            "profile_id": self.cfg.profile_id,
+            "session_id": r.session_id, "run_id": r.run_id, "request_id": r.request_id, "attempt_id": r.attempt_id,
+            "status": status,
+            "refusal": r.refusal.as_ref().map(|f| json!({"code": f.code, "detail": f.detail})),
+            "pending": pending,
+            "invocations": mine,
+            "messages": messages,
+            "goose": {
+                "session_id": goose.as_ref().map(|g| g.session_id.clone()),
+                "pid": goose.as_ref().map(|g| g.pid),
+                "process_group": goose.as_ref().map(|g| g.pid),
+                "process_state": match &goose { None => "not_started", Some(g) if g.alive() => "running", Some(_) => "exited" },
+            },
+            "projection_sha256": null,
+            "output": if r.status == "completed" { r.output.as_ref().map(|o| json!({"message": o})) } else { None },
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatBody {
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartBody {
+    schema: String,
+    profile_id: String,
+    session_id: String,
+    run_id: String,
+    request_id: String,
+    workspace_root: String,
+    #[serde(default)]
+    chat: Option<ChatBody>,
+    #[serde(default)]
+    builder: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunRef {
+    profile_id: String,
+    session_id: String,
+    run_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RespondBody {
+    schema: String,
+    profile_id: String,
+    session_id: String,
+    run_id: String,
+    attempt_id: String,
+    interaction_id: String,
+    arguments_sha256: String,
+    decision: String,
+}
+
+fn bad(code: StatusCode, refused: &str) -> Response {
+    (code, Json(json!({"refused": refused}))).into_response()
+}
+
+macro_rules! guard {
+    ($d:expr, $h:expr, $raw:expr, $ty:ty) => {{
+        if !authorized(&$h, &$d) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        match serde_json::from_slice::<$ty>(&$raw) {
+            Ok(b) => b,
+            Err(_) => return bad(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
+        }
+    }};
+}
+
+async fn capabilities(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) -> Response {
+    let _: Value = guard!(d, h, raw, Value);
+    Json(d.capabilities()).into_response()
+}
+
+async fn start(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) -> Response {
+    let b: StartBody = guard!(d, h, raw, StartBody);
+    if b.schema != "openbox.goose_dev.start.v1"
+        || ![&b.session_id, &b.run_id, &b.request_id]
+            .iter()
+            .all(|s| id_ok(s))
+    {
+        return bad(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
+    }
+    let refuse_now = |code: &str, detail: &str| -> Option<Refusal> {
+        Some(Refusal {
+            code: code.into(),
+            detail: detail.into(),
+        })
+    };
+    let mut refusal = None;
+    if b.profile_id != d.cfg.profile_id {
+        refusal = refuse_now(
+            "dev_profile_required",
+            "profile is not this Host's dev profile",
+        );
+    } else if b.workspace_root != d.cfg.workspace_root.to_string_lossy() {
+        refusal = refuse_now(
+            "dev_profile_required",
+            "workspace is not the declared dev workspace",
+        );
+    } else if b.builder.is_some() || b.chat.is_none() {
+        // Builder runs are S3.
+        refusal = refuse_now("run_busy", "builder runs are not available in this slice");
+    }
+    {
+        let runs = d.runs.lock().expect("runs");
+        if runs.contains_key(&b.run_id) {
+            return bad(StatusCode::CONFLICT, "run_exists");
+        }
+    }
+    let attempt_id = random_id().unwrap_or_default();
+    let text = b.chat.as_ref().map(|c| c.text.clone()).unwrap_or_default();
+    if refusal.is_none() {
+        let mut active = d.active.lock().expect("active");
+        if active.is_some() {
+            refusal = refuse_now("run_busy", "another run is active in this dev profile");
+        } else {
+            let mut owner = d.goose_session_owner.lock().expect("owner");
+            match owner.as_ref() {
+                Some(s) if s != &b.session_id => {
+                    refusal = refuse_now(
+                        "run_busy",
+                        "this Host generation serves another dev session",
+                    )
+                }
+                _ => {
+                    *owner = Some(b.session_id.clone());
+                    *active = Some(b.run_id.clone());
+                }
+            }
+        }
+    }
+    let caller_key = format!("{}/{}/{}", b.session_id, b.run_id, attempt_id);
+    d.runs.lock().expect("runs").insert(
+        b.run_id.clone(),
+        Run {
+            session_id: b.session_id.clone(),
+            run_id: b.run_id.clone(),
+            request_id: b.request_id.clone(),
+            attempt_id,
+            status: if refusal.is_some() {
+                "refused".into()
+            } else {
+                "starting".into()
+            },
+            refusal: refusal.clone(),
+            caller_key,
+            text_offset: 0,
+            user_text: text.clone(),
+            output: None,
+            stop: Arc::new(AtomicBool::new(false)),
+        },
+    );
+    if refusal.is_none() {
+        let dev = d.clone();
+        let run_id = b.run_id.clone();
+        tokio::spawn(async move { drive(dev, run_id, text).await });
+    }
+    Json(d.snapshot(&b.run_id).await).into_response()
+}
+
+async fn ensure_goose(d: &Arc<Dev>) -> Result<Arc<Goose>, Refusal> {
+    let mut slot = d.goose.lock().await;
+    if let Some(r) = d.goose_refusal.lock().expect("refusal").clone() {
+        return Err(r);
+    }
+    if let Some(g) = slot.as_ref() {
+        if g.alive() {
+            return Ok(g.clone());
+        }
+        return Err(Refusal {
+            code: "goose_unavailable".into(),
+            detail: "Goose exited; a new Host generation is needed".into(),
+        });
+    }
+    // Test-only barrier (debug builds): hold Goose startup with the slot held.
+    super::adapter::test_hold("startup").await;
+    let p = &d.cfg.provider;
+    let spec = GooseSpec {
+        binary: d.cfg.goose_binary.clone(),
+        generation_root: d
+            .cfg
+            .profile_root
+            .join("goose")
+            .join(format!("g{}", d.generation)),
+        provider: ProviderSpec {
+            name: p.name.clone(),
+            model: p.model.clone(),
+            host: p.host.clone(),
+            base_path: p.base_path.clone(),
+            api_key: p.api_key.clone(),
+        },
+        max_tokens: d.cfg.max_tokens,
+        context_limit: d.cfg.context_limit,
+        // This slice is offline only: there is no configuration that reaches a
+        // real provider (D3 is not authorized). The adapter accepts only a
+        // loopback provider host and runs Goose network-sandboxed.
+        offline: true,
+        gateway_url: d.gateway.endpoint.clone(),
+        gateway_authorization: format!("Bearer {}", d.gateway.token()),
+        gateway_tools: d
+            .core
+            .tools()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect(),
+        stderr_log: d
+            .cfg
+            .profile_root
+            .join(format!("goose-g{}.stderr.log", d.generation)),
+    };
+    let g = match Goose::start(spec, d.pairing.clone()).await {
+        Ok(g) => g,
+        Err(r) => {
+            *d.goose_refusal.lock().expect("refusal") = Some(r.clone());
+            return Err(r);
+        }
+    };
+    d.record_children(Some(&g));
+    *slot = Some(g.clone());
+    Ok(g)
+}
+
+fn set_run<F: FnOnce(&mut Run)>(d: &Dev, run_id: &str, f: F) {
+    if let Some(r) = d.runs.lock().expect("runs").get_mut(run_id) {
+        f(r);
+    }
+}
+
+async fn drive(d: Arc<Dev>, run_id: String, text: String) {
+    let finish = |d: &Dev, status: &str, refusal: Option<Refusal>| {
+        set_run(d, &run_id, |r| {
+            r.status = status.into();
+            r.refusal = refusal;
+        });
+        d.gateway.set_caller(None);
+        *d.active.lock().expect("active") = None;
+    };
+    let stop = d
+        .runs
+        .lock()
+        .expect("runs")
+        .get(&run_id)
+        .map(|r| r.stop.clone())
+        .expect("run");
+    let goose = match ensure_goose(&d).await {
+        Ok(g) => g,
+        Err(r) => return finish(&d, "refused", Some(r)),
+    };
+    // Stop during startup: no session use, no caller, no prompt.
+    if stop.load(Ordering::SeqCst) {
+        return finish(&d, "cancelled", None);
+    }
+    let offset = goose.observed()["assistant_text"]
+        .as_str()
+        .map_or(0, str::len);
+    set_run(&d, &run_id, |r| {
+        r.status = "running".into();
+        r.text_offset = offset;
+    });
+    let key = d
+        .runs
+        .lock()
+        .expect("runs")
+        .get(&run_id)
+        .map(|r| r.caller_key.clone());
+    // No await between this check and installing the caller: a Stop latched
+    // after it also clears the caller (gateway admission refuses), and the
+    // adapter re-checks the latch before writing the prompt.
+    if stop.load(Ordering::SeqCst) {
+        return finish(&d, "cancelled", None);
+    }
+    d.gateway.set_caller(key);
+    let result = goose.prompt(&text, &stop).await;
+    let all = goose.observed()["assistant_text"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let reply = all.get(offset..).unwrap_or("").to_owned();
+    set_run(&d, &run_id, |r| r.output = Some(reply));
+    match result {
+        Err(r) => finish(&d, "refused", Some(r)),
+        Ok(v) => {
+            let status = match v["result"]["stopReason"].as_str() {
+                Some("end_turn") | Some("max_tokens") | Some("max_turn_requests") => "completed",
+                Some("cancelled") => "cancelled",
+                Some(_) => "failed",
+                // No answer: Goose died or the pipe broke mid-turn. Never re-sent.
+                None if !goose.alive() => "outcome_unknown",
+                None => "failed",
+            };
+            finish(&d, status, None)
+        }
+    }
+}
+
+async fn poll(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) -> Response {
+    let b: RunRef = guard!(d, h, raw, RunRef);
+    match d.snapshot(&b.run_id).await {
+        Some(s)
+            if s["profile_id"] == b.profile_id.as_str()
+                && s["session_id"] == b.session_id.as_str() =>
+        {
+            Json(s).into_response()
+        }
+        _ => bad(StatusCode::NOT_FOUND, "unknown_run"),
+    }
+}
+
+async fn respond(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) -> Response {
+    let b: RespondBody = guard!(d, h, raw, RespondBody);
+    if b.schema != "openbox.goose_dev.respond.v1" {
+        return bad(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request");
+    }
+    let decision = match b.decision.as_str() {
+        "approve" => Decision::Approve,
+        "deny" => Decision::Deny,
+        _ => return bad(StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
+    };
+    let key = {
+        let runs = d.runs.lock().expect("runs");
+        match runs.get(&b.run_id) {
+            Some(r)
+                if b.profile_id == d.cfg.profile_id
+                    && r.session_id == b.session_id
+                    && r.attempt_id == b.attempt_id =>
+            {
+                r.caller_key.clone()
+            }
+            _ => return bad(StatusCode::CONFLICT, "approval_foreign"),
+        }
+    };
+    // Only an approval of an invocation attributed to this run can be answered
+    // with this run's identity.
+    let Some(rec) = d.core.records().into_iter().find(|r| {
+        r.caller.id == key
+            && r.approval
+                .as_ref()
+                .is_some_and(|a| a.approval_id == b.interaction_id)
+    }) else {
+        return bad(StatusCode::CONFLICT, "approval_foreign");
+    };
+    let req = Respond {
+        binding_id: rec.binding_id.clone(),
+        binding_generation: rec.binding_generation,
+        invocation_id: rec.invocation_id.clone(),
+        approval_id: b.interaction_id.clone(),
+        arguments_sha256: b.arguments_sha256.clone(),
+        decision,
+    };
+    match d.core.respond(&req) {
+        Ok(()) => Json(d.snapshot(&b.run_id).await).into_response(),
+        Err(r) => bad(StatusCode::CONFLICT, r.code()),
+    }
+}
+
+async fn cancel(State(d): State<Arc<Dev>>, h: HeaderMap, raw: axum::body::Bytes) -> Response {
+    let b: RunRef = guard!(d, h, raw, RunRef);
+    let key = {
+        let runs = d.runs.lock().expect("runs");
+        match runs.get(&b.run_id) {
+            Some(r) if r.session_id == b.session_id && b.profile_id == d.cfg.profile_id => {
+                // Latch first, before any await: from here no later phase of
+                // this run may create a prompt or admit a tool call.
+                r.stop.store(true, Ordering::SeqCst);
+                r.caller_key.clone()
+            }
+            _ => return bad(StatusCode::NOT_FOUND, "unknown_run"),
+        }
+    };
+    // Stop the shared Goose turn only when this run is the active one; a
+    // finished run's cancel must not stop another run.
+    let active = d.active.lock().expect("active").as_deref() == Some(b.run_id.as_str());
+    if active {
+        // New gateway calls are refused from now on (no active caller).
+        d.gateway.set_caller(None);
+        // During Goose startup the slot is held and no prompt exists yet; the
+        // latch stops the run when startup returns. Otherwise send
+        // `session/cancel` (ordered after any prompt already written).
+        let g = d.goose.try_lock().ok().and_then(|g| g.clone());
+        if let Some(g) = g {
+            g.cancel().await;
+        }
+    }
+    for r in d.core.records() {
+        if r.caller.id == key && r.outcome.is_none() {
+            d.core.cancel(&r.invocation_id);
+        }
+    }
+    Json(d.snapshot(&b.run_id).await).into_response()
+}
+
+pub async fn run(args: &[String]) -> std::io::Result<()> {
+    let [config] = args else {
+        return Err(std::io::Error::other("usage: --dev-goose <config.json>"));
+    };
+    let cfg: DevConfig = serde_json::from_slice(&std::fs::read(config)?)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    std::fs::create_dir_all(&cfg.profile_root)?;
+    // The dev workspace and the Host-owned profile (which holds the Goose start
+    // dir and Goose home) must not overlap: a gateway tool could otherwise write
+    // skills, plugins or config that Goose reads.
+    let ws = cfg.workspace_root.canonicalize()?;
+    let profile = cfg.profile_root.canonicalize()?;
+    if ws.starts_with(&profile) || profile.starts_with(&ws) {
+        return Err(std::io::Error::other(
+            "workspace_root and profile_root overlap; refused",
+        ));
+    }
+    let children_path = cfg.profile_root.join("children.json");
+    let journal = cfg.profile_root.join("invocations.jsonl");
+    let previous_children = confirm_previous_children(&children_path);
+    let recovered = recover(&journal)?;
+    let generation = std::fs::read_to_string(cfg.profile_root.join("generation"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        + 1;
+    std::fs::write(cfg.profile_root.join("generation"), generation.to_string())?;
+    let mut routes = HashMap::new();
+    let mut workers = vec![];
+    let mut refusals = vec![];
+    for e in &cfg.environments {
+        let record = read_record(&e.record).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let spec = WorkerSpec {
+            record: record.clone(),
+            dir: e.dir.clone(),
+            workspace_roots: vec![cfg.workspace_root.clone()],
+            home: cfg
+                .profile_root
+                .join("homes")
+                .join(format!("{}-g{generation}", record.environment_id)),
+            stderr_log: cfg
+                .profile_root
+                .join(format!("{}.stderr.log", record.environment_id)),
+            extra_args: vec![],
+        };
+        match Worker::start(spec).await {
+            Ok(w) => {
+                for d in w.describe["tools"].as_array().cloned().unwrap_or_default() {
+                    let name = d["name"].as_str().unwrap_or_default().to_owned();
+                    if routes.contains_key(&name) {
+                        refusals.push(json!({"environment_id": w.environment_id, "refused": format!("duplicate_tool:{name}")}));
+                        continue;
+                    }
+                    routes.insert(
+                        name,
+                        Route {
+                            worker: w.clone(),
+                            descriptor: d,
+                        },
+                    );
+                }
+                workers.push(w);
+            }
+            Err(e) => refusals
+                .push(json!({"environment_id": record.environment_id, "refused": e.to_string()})),
+        }
+    }
+    let core = Core::new(
+        CoreConfig {
+            binding_id: format!("{}-binding", cfg.profile_id),
+            generation,
+            binding_rev: format!("{}-g{generation}", cfg.profile_id),
+            approval_ttl: Duration::from_millis(cfg.approval_ttl_ms),
+            cancel_grace: Duration::from_millis(cfg.cancel_grace_ms),
+            journal,
+        },
+        Policy {
+            revision: cfg.policy_revision.clone(),
+            needs_approval: cfg.needs_approval.iter().cloned().collect::<HashSet<_>>(),
+            deny: cfg.deny.iter().cloned().collect(),
+        },
+        routes,
+    )?;
+    let pairing = Arc::new(Pairing::default());
+    let gateway = Gateway::start(
+        core.clone(),
+        "goose-dev-session",
+        Duration::from_secs(1800),
+        Some(pairing.clone()),
+    )
+    .await?;
+    // No run is active yet: Goose calls are refused until a run starts.
+    gateway.set_caller(None);
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let authority = listener.local_addr()?.to_string();
+    let dev = Arc::new(Dev {
+        cfg: cfg.clone(),
+        generation,
+        core: core.clone(),
+        gateway,
+        pairing,
+        workers: workers.clone(),
+        goose: Mutex::new(None),
+        goose_refusal: std::sync::Mutex::new(None),
+        runs: std::sync::Mutex::new(HashMap::new()),
+        active: std::sync::Mutex::new(None),
+        goose_session_owner: std::sync::Mutex::new(None),
+        children_path,
+        token: random_id()?,
+        authority: authority.clone(),
+    });
+    dev.record_children(None);
+    let router = Router::new()
+        .route("/v1/dev/goose/capabilities", post(capabilities))
+        .route("/v1/dev/goose/start", post(start))
+        .route("/v1/dev/goose/poll", post(poll))
+        .route("/v1/dev/goose/respond", post(respond))
+        .route("/v1/dev/goose/cancel", post(cancel))
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
+        .with_state(dev.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "{}",
+            json!({
+                "schema": "openbox.goose_dev.bootstrap.v1",
+                "host_pid": std::process::id(),
+                "generation": generation,
+                "endpoint": format!("http://{authority}"),
+                "token": dev.token,
+                "workers": workers.iter().map(|w| json!({"environment_id": w.environment_id, "env_rev": w.env_rev, "pid": w.pid})).collect::<Vec<_>>(),
+                "refusals": refusals,
+                "previous_children": previous_children,
+                "recovered_unknown": recovered.iter().map(|r| r.invocation_id.clone()).collect::<Vec<_>>(),
+            })
+        )?;
+        out.flush()?;
+    }
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+    // Orderly stop: cancel Goose's turn, revoke the gateway token and cancel open
+    // invocations, stop Goose and the workers, record exits only when observed.
+    let goose = dev.goose.lock().await.clone();
+    if let Some(g) = &goose {
+        g.cancel().await;
+    }
+    dev.gateway.revoke();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut exits = vec![];
+    if let Some(g) = &goose {
+        exits.push(json!({"role":"goose","pid":g.pid,"exit":g.stop().await}));
+    }
+    for w in &workers {
+        exits.push(json!({"role":"worker","environment_id":w.environment_id,"pid":w.pid,"exit":w.stop().await}));
+    }
+    server.abort();
+    std::fs::write(&dev.children_path, b"[]")?;
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "{}",
+        json!({"schema":"openbox.goose_dev.stop.v1","exits":exits,
+        "goose_observed": goose.as_ref().map(|g| g.observed()), "records": core.records()})
+    )?;
+    out.flush()
+}

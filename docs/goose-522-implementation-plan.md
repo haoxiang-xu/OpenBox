@@ -185,3 +185,51 @@ acceptance. Claude does not merge.
    in the PR instead, and says so.
 4. **Python environment.** The worker env is built offline from the local `uv` cache. If a package
    is missing from the cache, that is a download and is asked for first.
+
+## 8. Findings from the actual Goose (S2, 2026-12-05)
+
+Observed on the official v1.61.1 macOS arm64 binary (asset sha256 `1da551c5…d1d0dc`, binary
+sha256 `87dce2da…281732`, tag → `66a0e6c`) behind the dev Host API; evidence in
+[evidence/goose-522-s2](evidence/goose-522-s2/evidence.json).
+
+1. **A non-gateway tool is always offered: `load_skill`, with two built-in skills.** Goose
+   registers `SkillOperation` unconditionally (crates/goose/src/agents/state_machine_builder.rs#L135-L137
+   at `66a0e6c`), so every model request lists `load_skill` next to the gateway tools, and the
+   system prompt always lists the two skills compiled into the binary, `goose-doc-guide` and
+   `web-search` (crates/goose/src/skills/builtins). Neither can be turned off by configuration at
+   this commit. `load_skill` is not an extension, so `_goose/unstable/tools/list` and
+   `tools_all_gateway` (readback) cannot see it; only the provider wire does. Besides the two
+   built-ins it reads seven skill folders (three under the session working dir, four under the
+   Goose home: `.agents/skills`, `config/skills`, `.claude/skills`, `.config/agents/skills`);
+   `no_skills` requires all seven to be empty **before every prompt**, and the evidence asserts on
+   the wire that the model is shown exactly the two built-ins. When the model calls `load_skill`,
+   Goose asks for permission and the Host guard answers `reject_once` (observed). A built-in skill
+   is text only; it cannot act without a tool, and the only tools are the gateway's. Accepted for
+   the dev experiment by the project review; owner/Codex confirmation pending.
+2. **Goose fetches `https://models.dev/api.json` on every start** (`model_catalog::initialize`,
+   crates/goose-cli/src/main.rs#L25 and crates/goose/src/model_catalog.rs#L7). That is network
+   egress outside the gateway and outside the provider. In offline mode the Host runs Goose under
+   the same loopback-only `sandbox-exec` profile its other offline engines use, and the fetch fails
+   (observed: no catalog written). A real-provider run (D3) needs an explicit egress decision for
+   it (allow the catalog host, or keep it blocked and accept stale model limits); the project
+   review recommends keeping it blocked. There is no configuration in this slice that reaches a
+   real provider: the dev config has no `offline` switch, the network sandbox is mandatory, and the
+   provider host must be exactly `http://127.0.0.1:<port>`.
+3. **`_goose/unstable/config/read-all` is an effective view**: it includes environment overrides
+   and the default entry of every bundled extension (for example `analyze`, `apps` with
+   `enabled: true`) even though the session loads none of them. `config_matches_generated`
+   therefore checks that the file on disk is byte-identical to the generated one and that the
+   effective mode, provider, model and `developer.enabled` equal the binding; the loaded set is
+   proven by the session readback (`extensions_equal_gateway`).
+4. **Client extension selection beats config**: with `developer.enabled: true` injected into the
+   config, `_meta.enabledExtensions` still loads only the gateway (observed), so the refusal comes
+   from `config_matches_generated`, not `developer_absent`. Both levers are kept.
+5. **Host hard crash (architecture §6.10, previously NOT_RUN)**: with the Host SIGKILLed while
+   Goose was idle, waiting on the provider, or holding a gateway call waiting for approval, Goose
+   exited on stdin EOF within the 15 s window in every case, and so did the workers; the next start
+   confirmed all three processes gone and recorded the pending call `unknown`.
+6. **Plugin discovery writes to the config file**: a plugin planted in the Goose home changed
+   `config.yaml`, so both `config_matches_generated` and `no_plugins` refuse.
+7. **Workspace and Goose home must not overlap.** A gateway tool writing into the Goose start dir
+   or home could plant skills, plugins or config. The Host refuses to start when the dev workspace
+   and the profile root overlap in either direction.

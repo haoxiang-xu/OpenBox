@@ -1,0 +1,30 @@
+{
+  "label": "negative control: Host built from this tree with the Stop latch checks replaced by false (all four stop.load sites), same script mode OPENBOX_EVIDENCE_ONLY=stop-phases, official Goose v1.61.1",
+  "host_binary_sha256": "b633d008ddbe5bb19c6d7ca049123a553af34e669009e8b702e5d2ca06e35324",
+  "observed": {
+    "startup": {
+      "held": true,
+      "stop_returned_in_s": 0.0,
+      "stop_snapshot_status": "starting",
+      "final_status": "completed",
+      "identity_kept": true,
+      "invocations": 0,
+      "model_requests_while_held": 0,
+      "model_requests_after_stop": 2,
+      "second_run_status": "completed",
+      "model_requests_total": 4
+    },
+    "preflight": {
+      "held": true,
+      "stop_returned_in_s": 0.001,
+      "stop_snapshot_status": "running",
+      "final_status": "completed",
+      "identity_kept": true,
+      "invocations": 0,
+      "model_requests_while_held": 0,
+      "model_requests_after_stop": 2,
+      "second_run_status": "completed",
+      "model_requests_total": 4
+    }
+  }
+}

@@ -427,13 +427,13 @@ async fn http(endpoint: &str, path: &str, token: &str, body: &Value) -> (u16, St
 #[tokio::test]
 async fn gateway_token_cannot_reach_control_routes() {
     let f = fixture(&["echo"], 5000).await;
-    let g = Gateway::start(f.core.clone(), "s1", Duration::from_secs(5))
+    let g = Gateway::start_with_test_control(f.core.clone(), "s1", Duration::from_secs(5), None)
         .await
         .unwrap();
     let decl = g.declaration();
     let goose_auth = decl["headers"]["Authorization"].as_str().unwrap();
     let goose_token = goose_auth.trim_start_matches("Bearer ");
-    assert!(!decl.to_string().contains(g.control_token()));
+    assert!(!decl.to_string().contains(g.control_token().unwrap()));
     let mcp_base = g.endpoint.trim_end_matches("/mcp").to_owned();
     let routes = ["records", "respond", "cancel", "direct", "policy"];
     for r in routes {
@@ -448,7 +448,9 @@ async fn gateway_token_cannot_reach_control_routes() {
     }
     let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
     assert_eq!(
-        http(&g.endpoint, "/mcp", g.control_token(), &list).await.0,
+        http(&g.endpoint, "/mcp", g.control_token().unwrap(), &list)
+            .await
+            .0,
         401
     );
     let (code, body) = http(&g.endpoint, "/mcp", goose_token, &list).await;
@@ -456,7 +458,7 @@ async fn gateway_token_cannot_reach_control_routes() {
     let (code, _) = http(
         &g.control_endpoint,
         "/v1/dev/tools/records",
-        g.control_token(),
+        g.control_token().unwrap(),
         &json!({}),
     )
     .await;
@@ -467,7 +469,7 @@ async fn gateway_token_cannot_reach_control_routes() {
 #[tokio::test]
 async fn mcp_disconnect_during_approval_cancels_it() {
     let f = fixture(&["echo"], 5000).await;
-    let g = Gateway::start(f.core.clone(), "s1", Duration::from_secs(30))
+    let g = Gateway::start_with_test_control(f.core.clone(), "s1", Duration::from_secs(30), None)
         .await
         .unwrap();
     let goose_token = g.token().to_owned();
@@ -500,6 +502,103 @@ async fn mcp_disconnect_during_approval_cancels_it() {
     assert_eq!(rec.outcome.as_ref().unwrap().status, "cancelled");
     assert!(rec.dispatch.is_none());
     assert!(f.core.respond(&answer(&r, Decision::Approve)).is_err());
+}
+
+/// S1 re-review note: the caller can leave after the approval was given but
+/// before the intent is written. Nothing may be dispatched in that window.
+#[tokio::test]
+async fn caller_gone_after_approval_before_dispatch_dispatches_nothing() {
+    let f = fixture(&["echo"], 5000).await;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *f.core.hold_before_dispatch.lock().unwrap() = Some((reached.clone(), release.clone()));
+    let (id, rx) = f.core.call(caller(), "echo", json!({}), None).unwrap();
+    let r = pending(&f.core, &id).await;
+    f.core.respond(&answer(&r, Decision::Approve)).unwrap();
+    reached.notified().await;
+    drop(rx);
+    release.notify_one();
+    let rec = settled(&f.core, &id).await;
+    assert_eq!(rec.approval.as_ref().unwrap().decision, "approved");
+    assert_eq!(rec.outcome.as_ref().unwrap().status, "cancelled");
+    assert!(rec.dispatch.is_none(), "dispatched after the caller left");
+    assert!(!rec.late);
+}
+
+#[test]
+fn pairing_takes_only_unambiguous_matches() {
+    let p = super::adapter::Pairing::default();
+    p.offer("write", "a", "c1");
+    p.offer("read", "b", "c2");
+    p.offer("read", "b", "c3");
+    assert_eq!(p.take("write", "a"), Some("c1".into()));
+    assert_eq!(p.take("write", "a"), None, "taken once");
+    assert_eq!(p.take("read", "b"), None, "ambiguous stays unknown");
+    assert_eq!(p.take("read", "x"), None);
+}
+
+#[test]
+fn only_a_plain_loopback_provider_host_is_accepted() {
+    use super::adapter::is_loopback_host;
+    assert!(is_loopback_host("http://127.0.0.1:8080"));
+    for bad in [
+        "https://api.openai.com",
+        "http://127.0.0.1:443@api.openai.com",
+        "http://127.0.0.1:80/../x",
+        "http://localhost:8080",
+        "http://127.0.0.1.example.com:80",
+        "http://127.0.0.1:",
+    ] {
+        assert!(!is_loopback_host(bad), "{bad}");
+    }
+}
+
+#[test]
+fn the_provider_target_keeps_the_checked_origin() {
+    use super::adapter::provider_target;
+    assert_eq!(
+        provider_target("http://127.0.0.1:8080", Some("v1/chat/completions")).as_deref(),
+        Some("http://127.0.0.1:8080/v1/chat/completions")
+    );
+    assert!(provider_target("http://127.0.0.1:8080", None).is_some());
+    for bp in [
+        "http://127.0.0.1:9/v1/chat/completions",
+        "https://api.openai.com/v1/chat/completions",
+        "//api.openai.com/v1",
+        "/v1/chat/completions",
+        "../v1",
+        "v1/x:y",
+    ] {
+        assert!(
+            provider_target("http://127.0.0.1:8080", Some(bp)).is_none(),
+            "{bp}"
+        );
+    }
+    assert!(provider_target("http://127.0.0.1:8080/extra", None).is_none());
+    assert!(provider_target("http://127.0.0.1:0", None).is_none());
+}
+
+/// S2 re-review: the gateway the dev Host API uses serves no control surface at
+/// all, so no token in its startup output can bypass per-run ownership.
+#[tokio::test]
+async fn dev_gateway_serves_no_control_routes() {
+    let f = fixture(&["echo"], 5000).await;
+    let g = Gateway::start(f.core.clone(), "s1", Duration::from_secs(5), None)
+        .await
+        .unwrap();
+    assert!(g.control_token().is_none());
+    assert!(g.control_endpoint.is_empty());
+    let mcp_base = g.endpoint.trim_end_matches("/mcp").to_owned();
+    for r in ["records", "respond", "cancel", "direct", "policy"] {
+        let (code, _) = http(
+            &mcp_base,
+            &format!("/v1/dev/tools/{r}"),
+            g.token(),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(code, 404, "{r}");
+    }
 }
 
 // Fence: a cancel accepted before the spawned run task first polls must stop

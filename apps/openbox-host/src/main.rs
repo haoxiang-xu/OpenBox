@@ -61,6 +61,10 @@ async fn main() -> std::io::Result<()> {
         return openbox_host::goose_dev::probe::pin_env(&args[2..]).await;
     }
     #[cfg(unix)]
+    if args.get(1).is_some_and(|a| a == "--dev-goose") {
+        return openbox_host::goose_dev::devapi::run(&args[2..]).await;
+    }
+    #[cfg(unix)]
     if args.get(1).is_some_and(|a| a == "--goose-dev-tools-probe") {
         return openbox_host::goose_dev::probe::tools_probe(&args[2..]).await;
     }

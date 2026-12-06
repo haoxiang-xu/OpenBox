@@ -122,7 +122,7 @@ struct ProbeConfig {
 }
 
 /// `ps -o lstart= -p <pid>`; `None` when the process does not exist.
-fn start_time(pid: u32) -> Option<String> {
+pub(crate) fn start_time(pid: u32) -> Option<String> {
     let out = std::process::Command::new("/bin/ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
         .env_clear()
@@ -160,7 +160,7 @@ fn group_members(pgid: i64) -> Vec<u32> {
 /// members behind. A group ID is not reused while the group has members, so
 /// members found under a recorded group whose leader is dead belong to that
 /// generation and are killed with the group.
-fn confirm_previous_children(path: &Path) -> Vec<Value> {
+pub(crate) fn confirm_previous_children(path: &Path) -> Vec<Value> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return vec![];
     };
@@ -291,7 +291,13 @@ pub async fn tools_probe(args: &[String]) -> std::io::Result<()> {
         },
         routes,
     )?;
-    let gateway = Gateway::start(core.clone(), &cfg.caller_id, Duration::from_secs(600)).await?;
+    let gateway = Gateway::start_with_test_control(
+        core.clone(),
+        &cfg.caller_id,
+        Duration::from_secs(600),
+        None,
+    )
+    .await?;
     let boot = json!({
         "schema": "openbox.goose_dev.tools_probe.v1",
         "host_pid": std::process::id(),
@@ -299,7 +305,7 @@ pub async fn tools_probe(args: &[String]) -> std::io::Result<()> {
         "gateway": gateway.declaration(),
         // The gateway credential is only inside `gateway` (what Goose gets); the
         // control credential is only here, for the parent process.
-        "control": {"endpoint": gateway.control_endpoint, "token": gateway.control_token()},
+        "control": {"endpoint": gateway.control_endpoint, "token": gateway.control_token().unwrap_or_default()},
         "workers": workers.iter().map(|w| json!({"environment_id":w.environment_id,"env_rev":w.env_rev,"pid":w.pid,"describe":w.describe})).collect::<Vec<_>>(),
         "refusals": refusals,
         "previous_children": previous_children,

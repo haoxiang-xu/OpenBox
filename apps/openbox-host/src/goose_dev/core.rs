@@ -209,6 +209,9 @@ struct State {
     records: HashMap<String, Record>,
     approvals: HashMap<String, Waiting>,
     cancels: HashMap<String, Arc<Notify>>,
+    /// Frozen arguments, kept so an approval UI can show exactly what the
+    /// digest in the record covers. Not journaled (they may be large).
+    arguments: HashMap<String, Value>,
     /// Cancellation latch: invocations whose cancel was accepted. Checked under
     /// the same lock that writes dispatch intent, so an accepted cancel and
     /// dispatch admission are linearized.
@@ -223,6 +226,10 @@ pub struct Core {
     state: Mutex<State>,
     journal: Mutex<std::fs::File>,
     changes: watch::Sender<u64>,
+    /// Test hook: hold every call between the approval and the pre-dispatch
+    /// caller check, so a test can close the caller inside that window.
+    #[cfg(test)]
+    pub(crate) hold_before_dispatch: std::sync::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 fn journal_append(file: &Mutex<std::fs::File>, record: &Record) {
@@ -308,6 +315,8 @@ impl Core {
             state: Mutex::new(State::default()),
             journal: Mutex::new(journal),
             changes,
+            #[cfg(test)]
+            hold_before_dispatch: std::sync::Mutex::new(None),
         }))
     }
 
@@ -353,6 +362,10 @@ impl Core {
             .iter()
             .filter_map(|id| s.records.get(id).cloned())
             .collect()
+    }
+
+    pub fn arguments(&self, id: &str) -> Option<Value> {
+        self.state.lock().expect("state").arguments.get(id).cloned()
     }
 
     pub fn record(&self, id: &str) -> Option<Record> {
@@ -412,6 +425,7 @@ impl Core {
             }
             s.order.push(invocation_id.clone());
             s.records.insert(invocation_id.clone(), record.clone());
+            s.arguments.insert(invocation_id.clone(), arguments.clone());
             s.cancels
                 .insert(invocation_id.clone(), Arc::new(Notify::new()));
         }
@@ -550,6 +564,14 @@ impl Core {
                 message: "policy revision changed before dispatch".into(),
             };
             return self.reply_or_late(&id, tx, "denied", None, Some(e));
+        }
+        #[cfg(test)]
+        {
+            let hook = self.hold_before_dispatch.lock().expect("hook").clone();
+            if let Some((reached, release)) = hook {
+                reached.notify_one();
+                release.notified().await;
+            }
         }
         // A caller that stopped waiting before dispatch gets nothing dispatched:
         // a retry by that caller must not produce a second effect.
