@@ -522,7 +522,10 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
     // the wanted budgets below. Its Goose sessions (chat history) do not carry
     // over. If the old process's exit cannot be confirmed, the run is refused
     // and no second process is started.
-    if slot.is_some() && *d.process_budget.lock().expect("budget") != Some(wanted) {
+    // Also replaced: a process that can no longer be used (its output reader
+    // stopped, or it is gone), so a run never waits on it.
+    let unusable = slot.as_ref().is_some_and(|g| !g.usable());
+    if slot.is_some() && (unusable || *d.process_budget.lock().expect("budget") != Some(wanted)) {
         let old = slot.take().expect("slot");
         // Identify it (pid + start time) before stopping it.
         let old_record = json!({"role":"goose","pid":old.pid,"pgid":old.pid,"start_time":start_time(old.pid),
@@ -714,6 +717,10 @@ fn run_goose_view(
     }
 }
 
+/// How long the Host waits to hand Goose a `session/cancel` while retiring
+/// or shutting down; the stop that follows does not depend on it.
+const CANCEL_WRITE_LIMIT: Duration = Duration::from_secs(5);
+
 /// Retire the current Goose process after a run whose outcome is unknown:
 /// cancel its turn, stop it (exit observed), and leave the slot empty so the
 /// next run starts a new process in its own directory. If the exit is not
@@ -737,7 +744,8 @@ async fn retire_goose(d: &Arc<Dev>, caller_key: Option<&str>) {
         .set(instance, "stopping");
     let record = json!({"role":"goose","pid":g.pid,"pgid":g.pid,"start_time":start_time(g.pid),
                         "generation":d.generation,"binary_sha256":GOOSE_BINARY_SHA256});
-    g.cancel().await;
+    // Bounded: a Goose that never takes the cancel cannot hold the retirement.
+    let _ = tokio::time::timeout(CANCEL_WRITE_LIMIT, g.cancel()).await;
     let exit = g.stop().await;
     d.goose_states.lock().expect("states").set(
         instance,
@@ -1338,7 +1346,7 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
         .expect("states")
         .set(shutting, "stopping");
     if let Some(g) = &goose {
-        g.cancel().await;
+        let _ = tokio::time::timeout(CANCEL_WRITE_LIMIT, g.cancel()).await;
     }
     dev.gateway.revoke();
     tokio::time::sleep(Duration::from_millis(300)).await;

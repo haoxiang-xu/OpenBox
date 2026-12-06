@@ -263,6 +263,8 @@ pub struct Goose {
     first_preflight: std::sync::Mutex<Value>,
     last_preflight: std::sync::Mutex<Value>,
     prompts_sent: AtomicU64,
+    /// Set when Goose's output reader stopped (EOF or read error).
+    output_ended: Arc<AtomicBool>,
 }
 
 /// Every folder Goose reads skills or plugins from, for a start dir and home.
@@ -615,17 +617,18 @@ impl Goose {
         let pending: Pending = Arc::default();
         let observed: Arc<std::sync::Mutex<Observed>> = Arc::default();
         let session_tools = Arc::new(std::sync::Mutex::new(spec.gateway_tools.clone()));
+        let output_ended = Arc::new(AtomicBool::new(false));
         {
             let (pending, observed, stdin) = (pending.clone(), observed.clone(), stdin.clone());
             let tools = session_tools.clone();
-            tokio::spawn(read_goose_output(
-                stdout,
-                pending,
-                observed,
-                stdin,
-                tools,
-                pairing.clone(),
-            ));
+            let ended = output_ended.clone();
+            let pairing = pairing.clone();
+            tokio::spawn(async move {
+                read_goose_output(stdout, pending, observed, stdin, tools, pairing).await;
+                // Goose's output is gone (exit or unreadable): this process can
+                // no longer answer anything; it is replaced on the next run.
+                ended.store(true, Ordering::SeqCst);
+            });
         }
         let goose = Self {
             pid,
@@ -643,6 +646,7 @@ impl Goose {
             first_preflight: std::sync::Mutex::new(Value::Null),
             last_preflight: std::sync::Mutex::new(Value::Null),
             prompts_sent: AtomicU64::new(0),
+            output_ended,
         };
         let init = goose
             .request(
@@ -1050,6 +1054,11 @@ impl Goose {
             "updates": o.updates.len(),
             "first_preflight": *self.first_preflight.lock().expect("preflight"),
         })
+    }
+
+    /// Usable for a new run: the process exists and its output is still read.
+    pub fn usable(&self) -> bool {
+        self.alive() && !self.output_ended.load(Ordering::SeqCst)
     }
 
     pub fn alive(&self) -> bool {
