@@ -34,12 +34,14 @@ function base({ id, prompt, toolkits, outputTokens, jsonSchema, kernel = true, e
 
 // Real PuPu toolkit IDs only: `core` is PuPu's ID for Unchain's CoreToolkit
 // (unchain_adapter.py toolkit map); `mcp.workspace.filesystem` is a PuPu MCP
-// toolkit ID. OpenBox's Rust tool has no PuPu toolkit yet (S4).
+// toolkit ID. OpenBox's Rust tool is PuPu's dev toolkit `openbox.dev` (S4).
 const TOOLS = [{ id: 'core', enabled_tools: ['read', 'write'] }];
 const PROMPT = 'You are a careful file assistant. Do exactly what the task asks. Task: {{#input.text#}}';
 const out = {};
 out.copy = base({ id: 'goose-dev-copy', prompt: PROMPT, toolkits: TOOLS, outputTokens: 512 }).doc;
 out.foreign_toolkit = base({ id: 'goose-dev-foreign', prompt: PROMPT, toolkits: [{ id: 'mcp.workspace.filesystem', enabled_tools: ['write'] }], outputTokens: 512 }).doc;
+// The PuPu dev toolkit for OpenBox's Rust tool (S4): `openbox.dev`.
+out.rust_tool = base({ id: 'goose-dev-rust-tool', prompt: PROMPT, toolkits: [{ id: 'openbox.dev', enabled_tools: ['file_sha256'] }], outputTokens: 512 }).doc;
 out.read_only = base({ id: 'goose-dev-read-only', prompt: PROMPT, toolkits: [{ id: 'core', enabled_tools: ['read'] }], outputTokens: 512 }).doc;
 out.no_kernel = base({ id: 'goose-dev-no-kernel', prompt: PROMPT, toolkits: TOOLS, kernel: false }).doc;
 out.tool_unavailable = base({ id: 'goose-dev-shell', prompt: PROMPT, toolkits: [{ id: 'core', enabled_tools: ['read', 'shell', 'lsp'] }], outputTokens: 512 }).doc;

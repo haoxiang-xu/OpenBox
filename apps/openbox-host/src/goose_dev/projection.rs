@@ -591,7 +591,7 @@ mod tests {
         [
             ("core", "read"),
             ("core", "write"),
-            ("openbox.rust", "file_sha256"),
+            ("openbox.dev", "file_sha256"),
         ]
         .iter()
         .map(|(k, t)| (k.to_string(), t.to_string()))
@@ -880,5 +880,18 @@ mod tests {
         set(&mut doc, "agent", "/inputs/0/value/path", json!(["query"]));
         let p = project_doc(&doc, &t).unwrap();
         assert_eq!(p.task, canonical(&json!({"text": "x"})));
+    }
+
+    /// S4: PuPu's dev toolkit `openbox.dev` names OpenBox's Rust tool, so a
+    /// Builder Agent saved by PuPu can use it; a same-named tool under another
+    /// toolkit still cannot.
+    #[test]
+    fn pupu_dev_toolkit_reaches_the_rust_tool() {
+        let p = run("rust_tool", json!({"text": "hash README.md"}), |_| {}).unwrap();
+        assert_eq!(p.tools, ["file_sha256"]);
+        assert_eq!(
+            p.recipe["extensions"][0]["available_tools"],
+            json!(["file_sha256"])
+        );
     }
 }

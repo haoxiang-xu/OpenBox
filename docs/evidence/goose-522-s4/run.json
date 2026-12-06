@@ -1,0 +1,59 @@
+{
+  "label": "PR 16 real-Goose acceptance run on 942a2db (offline fixture provider, no model API)",
+  "approved_by": "Owner in the PuPu room (messages 216, 234, 262)",
+  "head": "942a2dbc8253de2aeedecbc10080ecbbfb7eecbc",
+  "steps": {
+    "build": {
+      "supervisor": "run_window.py (single group)",
+      "command": "CARGO_BUILD_JOBS=2 cargo build -p openbox-host && cargo build --release -p openbox-host",
+      "result_line_as_captured": "{\"started\": true, \"pid\": 28152, \"pgid\": 28152, \"leader_exit\": 0, \"seconds\": 30.4, \"peak_sampled_rss_mb\": 653, \"sample_interval_s\": 2.0, \"exit_grace_s\": 10.0, \"stopped_by\": null, \"cleanup\": \"confirmed_",
+      "note": "the supervisor's JSON line was cut at 200 characters by the capture command; the visible part shows leader_exit 0, 30.4 s, peak sampled RSS 653 MB and cleanup starting with confirmed_"
+    },
+    "release_check": {
+      "command": "target/release/openbox-host --goose-dev-tools-probe x",
+      "exit": 1,
+      "stderr": "--goose-dev-tools-probe is a test mode of debug builds only",
+      "strings_v1_dev_tools": 0,
+      "checked_on": "79facd6 release build (942a2db changes no code on this path)"
+    },
+    "builder": {
+      "supervisor": "apps/openbox-host/tests/supervise_batch.py",
+      "result": {
+        "started": true,
+        "pid": 28279,
+        "script_exit": 0,
+        "seconds": 145.8,
+        "peak_sampled_rss_mb_all_groups": 389,
+        "stopped_by": null,
+        "cleanup": "confirmed_empty",
+        "left": [],
+        "cleanup_errors": []
+      },
+      "groups_watched": 32,
+      "suite": "18/18 passed",
+      "evidence": "builder/evidence.json"
+    },
+    "s2": {
+      "supervisor": "apps/openbox-host/tests/supervise_batch.py",
+      "result": {
+        "started": true,
+        "pid": 28766,
+        "script_exit": 0,
+        "seconds": 415.1,
+        "peak_sampled_rss_mb_all_groups": 381,
+        "stopped_by": null,
+        "cleanup": "confirmed_empty",
+        "left": [],
+        "cleanup_errors": []
+      },
+      "groups_watched": 106,
+      "suite": "30/30 passed",
+      "evidence": "s2/evidence.json"
+    }
+  },
+  "not_run": [
+    "S1 tools suite (no S1 code changed in S4)",
+    "real model API (D3, not authorized)",
+    "PuPu GUI (S5)"
+  ]
+}
