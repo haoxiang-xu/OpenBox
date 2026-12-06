@@ -1,0 +1,23 @@
+# Separate Cargo workspace: env.rust.core is pinned by its own Cargo.lock and
+# binary digest, independent of the Host workspace.
+[workspace]
+
+[package]
+name = "openbox-rs-worker"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "OpenBox Rust tool worker (openbox.worker.v1): file_sha256"
+
+[dependencies]
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+
+[features]
+# Adds the test-only `test_block` tool. A binary built with it has a different
+# digest and descriptor set, so admission never accepts it as env.rust.core.
+test-tools = []
+
+[profile.release]
+codegen-units = 1

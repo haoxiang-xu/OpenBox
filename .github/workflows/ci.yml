@@ -64,6 +64,20 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo run --locked -p openbox-lab -- --active --headless --deny
+      # Goose dev tool workers (PuPu#522). The Rust worker is its own Cargo
+      # workspace pinned by its own Cargo.lock; the Python worker's protocol
+      # layer is stdlib-only. Both are Unix-only (process groups).
+      - if: runner.os == 'Linux'
+        name: Rust tool worker (fmt, clippy with test tools, locked build)
+        run: |
+          cargo fmt --manifest-path workers/rust/Cargo.toml --check
+          cargo clippy --manifest-path workers/rust/Cargo.toml --all-features --locked -- -D warnings
+          cargo build --manifest-path workers/rust/Cargo.toml --release --locked
+      - if: runner.os == 'Linux'
+        name: Python tool worker (byte-compile, protocol tests)
+        run: |
+          python3 -B -m py_compile workers/python/openbox_py_worker/*.py workers/python/build_env.py
+          python3 -B -m unittest discover -s workers/python/tests -v
 
   # macOS arm64: the Host's real target. Builds the exact PR head commit, runs
   # fmt/clippy/tests and every Host *_offline.py against pinned native engines,

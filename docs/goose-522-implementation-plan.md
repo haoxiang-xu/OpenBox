@@ -54,10 +54,11 @@ frontend validators, and #135/#423 routes. The dev consumer uses its own closed 
 
 | Component | Repo / path (new unless noted) | Owner | Slice |
 | --- | --- | --- | --- |
-| Tool environment records + worker supervisor | OpenBox `apps/openbox-host/src/goose_dev/workers.rs` | Claude | S1 |
-| Python worker `openbox_py_worker` | OpenBox `workers/python/` (own `pyproject.toml` + `uv.lock`) | Claude | S1 |
+| Tool environment records | OpenBox `apps/openbox-host/src/goose_dev/env.rs` | Claude | S1 |
+| Worker supervisor | OpenBox `apps/openbox-host/src/goose_dev/worker.rs` | Claude | S1 |
+| Python worker `openbox_py_worker` | OpenBox `workers/python/` (stdlib-only package; the environment's lock of record is Unchain's own `uv.lock` at the pinned commit, built offline by `build_env.py`) | Claude | S1 |
 | Rust worker `openbox-rs-worker` (`file_sha256`) | OpenBox `workers/rust/` (own Cargo workspace and `Cargo.lock`) | Claude | S1 |
-| Invocation core (BC-050) | OpenBox `apps/openbox-host/src/goose_dev/invocations.rs` | Claude | S1 |
+| Invocation core (BC-050) | OpenBox `apps/openbox-host/src/goose_dev/core.rs` | Claude | S1 |
 | Goose gateway (MCP over loopback HTTP) | OpenBox `apps/openbox-host/src/goose_dev/gateway.rs` | Claude | S1 |
 | Goose process adapter, generated config, preflight readback, one-shot guard | OpenBox `apps/openbox-host/src/goose_dev/adapter.rs` | Claude | S2 |
 | Loopback fixture provider (OpenAI-compatible, scripted) | OpenBox `apps/openbox-offline-fixture/goose_provider.py` | Claude | S2 |
@@ -96,6 +97,15 @@ validate them against these schemas; a sample that does not come from that path 
   deny`), `approval` (id, decision, decided_at, expires_at, bound arguments SHA-256), `dispatch`
   (intent_written_at, sent), `outcome` (`completed | failed | denied | cancelled | unknown`, once),
   `result_sha256`, `late` (bool), timestamps.
+- `late` means: the call was dispatched to a worker and its caller had stopped waiting when the
+  outcome arrived. A caller that stops waiting **before dispatch** (for example the MCP request
+  from Goose disconnects or times out while the approval is pending) cancels the call: the
+  approval is recorded `cancelled`, the outcome `cancelled`, nothing is dispatched, and a later
+  answer to that approval is refused. A retry by that caller is a new invocation with a new
+  approval, so it cannot produce a second effect from the old one.
+- Credentials: the gateway token Goose receives in its extension declaration authorizes the MCP
+  endpoint only. Approval answers, cancel, policy changes and record reads need the separate
+  control credential, served on a separate listener, which no Goose-visible configuration contains.
 
 ### 4.3 Dev Host API (PuPu Main ↔ Host, BC-048/BC-051)
 
