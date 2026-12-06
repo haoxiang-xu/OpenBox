@@ -128,7 +128,11 @@ def main() -> None:
         {"tool": "write", "arguments": {"path": str(ctx.ws / "notes" / "denied.txt"), "content": "x"}},
         {"text": "The write was denied, so nothing was written."},
     ])
-    h = s2.DevHost(ctx, "builder", prov)
+    # This Host's chat budgets equal the saved Builder budgets (512 output
+    # tokens, 1047576 context), so chat and Builder runs may share its Goose
+    # process; mismatched budgets are refused (case "Builder first, then chat").
+    copy_kernel = next(n for n in variant("copy")[0]["nodes"] if n["type"] == "agent")["config"]["kernel"]
+    h = s2.DevHost(ctx, "builder", prov, cfg_override={"max_tokens": copy_kernel["output_tokens"], "context_limit": copy_kernel["profile"]["context_window"]})
     code, caps = h.post("/v1/dev/goose/capabilities", {})
     snap = builder_run(h, "copy", {"text": task})
     wire = prov.scripted()
@@ -200,7 +204,7 @@ def main() -> None:
     chat_tools = sorted({t["function"]["name"] for t in prov.scripted()[before]["body"].get("tools") or []})
     st = h.stop()
     case(
-        "a chat run after Builder runs opens a chat session again with every gateway tool",
+        "a chat run after Builder runs (Host chat budgets equal to the Builder's) opens a chat session again with every gateway tool",
         chat["status"] == "completed" and chat_tools == ["load_skill", "openbox__file_sha256", "openbox__read", "openbox__write"],
         offered=chat_tools,
     )
