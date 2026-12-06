@@ -724,8 +724,6 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
                 "generation": generation,
                 "endpoint": format!("http://{authority}"),
                 "token": dev.token,
-                // Test surface of the S1 probe (records for evidence); PuPu uses /v1/dev/goose/*.
-                "control": {"endpoint": dev.gateway.control_endpoint, "token": dev.gateway.control_token()},
                 "workers": workers.iter().map(|w| json!({"environment_id": w.environment_id, "env_rev": w.env_rev, "pid": w.pid})).collect::<Vec<_>>(),
                 "refusals": refusals,
                 "previous_children": previous_children,
