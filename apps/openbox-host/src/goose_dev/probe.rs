@@ -126,8 +126,16 @@ fn group_members(pgid: i64) -> Vec<u32> {
 /// members found under a recorded group whose leader is dead belong to that
 /// generation and are killed with the group.
 pub(crate) fn confirm_previous_children(path: &Path) -> Vec<Value> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return vec![];
+    // Only a missing record means there were no previous children. Any other
+    // read failure (permissions, I/O, invalid UTF-8) is unresolved.
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return vec![],
+        Err(e) => {
+            return vec![
+                json!({"termination":"unknown","reason":format!("children record unreadable: {:?}", e.kind())}),
+            ];
+        }
     };
     let Ok(prev) = serde_json::from_str::<Vec<Value>>(&text) else {
         return vec![json!({"termination":"unknown","reason":"children record unreadable"})];

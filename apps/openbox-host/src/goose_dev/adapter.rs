@@ -972,7 +972,9 @@ impl Goose {
             Some(Err(e)) => {
                 dispatched.store(DISPATCH_UNKNOWN, Ordering::SeqCst);
                 self.pending.lock().await.remove(&id);
-                return Ok(json!({"error":{"code":-32000,"message":e}}));
+                return Ok(
+                    json!({"error":{"code":-32000,"message":e},"openbox_transport_error":true}),
+                );
             }
             Some(Ok(())) => dispatched.store(DISPATCH_SENT, Ordering::SeqCst),
         }
@@ -981,7 +983,9 @@ impl Goose {
             Ok(Ok(v)) => v,
             _ => {
                 self.pending.lock().await.remove(&id);
-                json!({"error":{"code":-32000,"message":"timeout"}})
+                // No reply (timeout, or Goose gone and the reply channel
+                // dropped) after the prompt was written.
+                json!({"error":{"code":-32000,"message":"no reply"},"openbox_transport_error":true})
             }
         })
     }
