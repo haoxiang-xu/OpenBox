@@ -96,11 +96,26 @@ pub(crate) fn read_start_time(pid: u32) -> Result<Option<String>, ()> {
         .output()
         .map_err(|_| ())?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    match (out.status.success(), s.is_empty()) {
-        (true, false) => Ok(Some(s)),
-        (false, true) => Ok(None),
-        _ => Err(()),
+    if out.status.success() && !s.is_empty() {
+        return Ok(Some(s));
     }
+    // `ps` gave no start time. Only the kernel saying "no such process"
+    // (kill(pid, 0) -> ESRCH) means the process is gone; anything else is a
+    // failed probe.
+    if pid_is_gone(pid) { Ok(None) } else { Err(()) }
+}
+
+/// `kill(pid, 0)` failed with ESRCH: no process has this pid.
+pub(crate) fn pid_is_gone(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 pub(crate) fn start_time(pid: u32) -> Option<String> {

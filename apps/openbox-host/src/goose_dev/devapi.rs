@@ -720,6 +720,10 @@ fn run_goose_view(
 /// observed it stays in the children record and further runs are refused
 /// (goose_unavailable) instead of reusing or doubling it.
 async fn retire_goose(d: &Arc<Dev>) {
+    // Close the tool entry first: from here no late tool call of the old turn
+    // is admitted (the gateway refuses calls with no active caller), before
+    // anything below awaits.
+    d.gateway.set_caller(None);
     let mut slot = d.goose.lock().await;
     let Some(g) = slot.take() else { return };
     let instance = d.goose_states.lock().expect("states").current;
@@ -1670,6 +1674,18 @@ mod tests {
                 "outcome_unknown"
             );
         }
+    }
+
+    /// "No such process" only from the kernel (ESRCH); a live process has a
+    /// start time.
+    #[test]
+    fn read_start_time_tells_gone_from_present() {
+        let me = std::process::id();
+        assert!(matches!(super::read_start_time(me), Ok(Some(_))));
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        assert_eq!(super::read_start_time(gone), Ok(None));
     }
 
     #[test]
