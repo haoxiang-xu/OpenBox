@@ -701,3 +701,46 @@ async fn allow_policy_invoke_has_no_approval_ref() {
     assert_eq!(wire.len(), 1);
     assert_eq!(wire[0]["approval_ref"], Value::Null);
 }
+
+/// Unknown-outcome retirement (devapi::retire_goose) cancels the old run's
+/// already-admitted calls through `cancel_caller_invocations`: a pending
+/// approval is cancelled, a later approve is refused, the worker gets nothing;
+/// another caller's call is untouched.
+#[tokio::test]
+async fn retiring_a_run_cancels_its_pending_approvals_only() {
+    let f = fixture(&["echo"], 5000).await;
+    let old = Caller {
+        kind: "goose_gateway".into(),
+        id: "sess/run-old/attempt-1".into(),
+    };
+    let other = Caller {
+        kind: "goose_gateway".into(),
+        id: "sess/run-new/attempt-1".into(),
+    };
+    let (id_old, rx_old) = f
+        .core
+        .call(old.clone(), "echo", json!({"x": 1}), None)
+        .unwrap();
+    let (id_new, _rx_new) = f.core.call(other, "echo", json!({"x": 2}), None).unwrap();
+    let pending_old = pending(&f.core, &id_old).await;
+    let pending_new = pending(&f.core, &id_new).await;
+    assert_eq!(
+        super::devapi::cancel_caller_invocations(&f.core, &old.id),
+        1
+    );
+    assert_eq!(rx_old.await.unwrap().status, "cancelled");
+    let refused = f.core.respond(&answer(&pending_old, Decision::Approve));
+    assert!(refused.is_err(), "approve after retirement must be refused");
+    let rec = settled(&f.core, &id_old).await;
+    assert!(rec.dispatch.is_none());
+    assert_eq!(rec.approval.as_ref().unwrap().decision, "cancelled");
+    // The other run's approval is still open and still dispatches when approved.
+    f.core
+        .respond(&answer(&pending_new, Decision::Approve))
+        .unwrap();
+    let new_rec = settled(&f.core, &id_new).await;
+    assert_eq!(new_rec.outcome.as_ref().unwrap().status, "completed");
+    let wire = invokes(&f);
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire[0]["invocation_id"], json!(id_new));
+}

@@ -257,15 +257,17 @@ sha256 `87dce2da…281732`, tag → `66a0e6c`) behind the dev Host API; evidence
   `template_syntax_unsupported`, a refusal code added to the dev-run and capabilities schemas.
 - **Toolkit identity (S3 review).** A pool's tool matches only when its toolkit ID and tool name
   both equal a gateway tool's: the retained Python tools are Unchain CoreToolkit methods, which
-  PuPu lists under toolkit `core`; OpenBox's Rust tool has no PuPu toolkit yet (S4), so a Builder
-  Agent cannot use it in S3. A same-named tool of another toolkit (for example a user MCP
+  PuPu lists under toolkit `core`; OpenBox's Rust tool is PuPu's dev toolkit `openbox.dev` since
+  S4 (S3 called it `openbox.rust`, which no PuPu toolkit named). A same-named tool of another toolkit (for example a user MCP
   server's `write`) is refused `tool_unavailable`, never served by OpenBox's.
 - **Process-wide budgets.** `GOOSE_MAX_TOKENS`/`GOOSE_CONTEXT_LIMIT` are per Goose process, and one
   Goose process serves one binding generation. A Builder run whose saved budgets differ from the
-  running process's is refused `budget_not_preservable`; it is never run with the wrong budget.
-  After the S3 acceptance the same check applies to chat: a chat that would reuse a Goose process
-  started for a Builder run with other budgets (for example Builder first, then chat) is refused
-  `budget_not_preservable` before any prompt.
+  running process's is never run with the wrong budget. S3 refused it (`budget_not_preservable`),
+  for chat after the S3 acceptance too. Since S4 the Host replaces the process instead: the dev
+  profile admits one run at a time, so when a run needs other budgets the idle Goose process is
+  stopped (exit observed; otherwise the run is refused `goose_unavailable` and no second process
+  starts) and a new one is started in its own directory (`g<generation>-p<n>`). Goose sessions,
+  and so chat history, do not carry over to the new process.
 - **Start, Agent and End mappings (S3 acceptance).** The projection no longer skips Start and End.
   An Agent input that references a Start output is resolved through Start's output mapping to its
   run-input path. The End mapping is compiled and checked: the frozen run snapshot
@@ -290,3 +292,14 @@ sha256 `87dce2da…281732`, tag → `66a0e6c`) behind the dev Host API; evidence
   of the seven skill folders and two plugin roots (mid-turn window closed); the workspace/profile
   overlap is checked before anything is created. Local services on `127.0.0.1` remain reachable
   from Goose; the no-real-provider guarantee assumes no local proxy to a real provider.
+
+## 10. S4 Host changes (before the PuPu consumer)
+
+- **Rust tool toolkit.** The gateway lists `env.rust.core` tools under toolkit `openbox.dev`, the
+  ID of PuPu's dev toolkit; a Builder pool enabling `openbox.dev/file_sha256` reaches the Rust
+  worker (fixture variant `rust_tool`, built and saved by PuPu's own code).
+- **Budgets.** A run needing other process-wide budgets gets a new Goose process (see §9
+  "Process-wide budgets"); chat then Builder and Builder then chat both run.
+- **Tools probe.** `--goose-dev-tools-probe` and `Gateway::start_with_test_control` are compiled
+  into debug builds and tests only; a release Host refuses the flag. PuPu starts the Host only with
+  `--dev-goose`.

@@ -24,7 +24,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -178,7 +178,7 @@ impl Pairing {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+pub(crate) type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
 /// Test-only fault injection for the negative cases of goose-architecture.md
 /// §13 item 5, read from `OPENBOX_GOOSE_DEV_TEST_FAULT` in debug builds only. A
@@ -196,6 +196,25 @@ fn test_fault() -> Option<String> {
 /// builds only (`<phase>:<dir>`). At the named phase the Host writes
 /// `<dir>/<phase>.held` and waits until `<dir>/<phase>.release` exists, so a
 /// test can act (e.g. Stop) at a fixed point. A release build never reads it.
+/// How long a prompt waits for Goose's reply: 30 minutes. Debug builds read
+/// `OPENBOX_GOOSE_DEV_TEST_PROMPT_TIMEOUT_MS` so a test can reach the no-reply
+/// path without waiting; a release build never reads it.
+fn prompt_reply_timeout() -> Duration {
+    if cfg!(debug_assertions)
+        && let Some(ms) = std::env::var("OPENBOX_GOOSE_DEV_TEST_PROMPT_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(1800)
+}
+
+/// What happened to a run's `session/prompt` (see [`Goose::prompt`]).
+pub const DISPATCH_NONE: u8 = 0;
+pub const DISPATCH_SENT: u8 = 1;
+pub const DISPATCH_UNKNOWN: u8 = 2;
+
 pub async fn test_hold(phase: &str) {
     if !cfg!(debug_assertions) {
         return;
@@ -217,7 +236,7 @@ pub async fn test_hold(phase: &str) {
 }
 
 #[derive(Default)]
-struct Observed {
+pub(crate) struct Observed {
     commands: Vec<String>,
     tool_calls: HashMap<String, (String, Value)>,
     updates: Vec<Value>,
@@ -244,6 +263,8 @@ pub struct Goose {
     first_preflight: std::sync::Mutex<Value>,
     last_preflight: std::sync::Mutex<Value>,
     prompts_sent: AtomicU64,
+    /// Set when Goose's output reader stopped (EOF or read error).
+    output_ended: Arc<AtomicBool>,
 }
 
 /// Every folder Goose reads skills or plugins from, for a start dir and home.
@@ -309,6 +330,124 @@ async fn write_line(stdin: &Mutex<Option<ChildStdin>>, v: &Value) -> Result<(), 
     line.push(b'\n');
     s.write_all(&line).await.map_err(|e| e.to_string())?;
     s.flush().await.map_err(|e| e.to_string())
+}
+
+/// Read Goose's stdout until it ends or cannot be read: replies go to their
+/// pending request, session updates to `observed`, permission requests get
+/// the one-shot guard answer, anything else is refused.
+pub(crate) async fn read_goose_output<R: tokio::io::AsyncRead + Unpin>(
+    stdout: R,
+    pending: Pending,
+    observed: Arc<std::sync::Mutex<Observed>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    tools: Arc<std::sync::Mutex<Vec<String>>>,
+    pairing: Arc<Pairing>,
+) {
+    let mut lines = BufReader::new(stdout).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(m) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let method = m["method"].as_str().unwrap_or("").to_owned();
+        if method.is_empty() {
+            if let Some(id) = m["id"].as_u64()
+                && let Some(tx) = pending.lock().await.remove(&id)
+            {
+                let _ = tx.send(m);
+            }
+            continue;
+        }
+        if method == "session/update" {
+            let u = &m["params"]["update"];
+            let mut o = observed.lock().expect("observed");
+            match u["sessionUpdate"].as_str() {
+                Some("available_commands_update") => {
+                    o.commands = u["availableCommands"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c["name"].as_str().map(str::to_lowercase))
+                        .collect();
+                }
+                Some("tool_call") => {
+                    let name = u["_meta"]["goose"]["toolCall"]["toolName"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    let id = u["toolCallId"].as_str().unwrap_or("").to_owned();
+                    let args = u["rawInput"].clone();
+                    if let Some(t) = name.strip_prefix("openbox__") {
+                        pairing.offer(t, &value_sha256(&args), &id);
+                    }
+                    o.tool_calls.insert(id, (name, args));
+                }
+                Some("agent_message_chunk") => {
+                    if let Some(t) = u["content"]["text"].as_str() {
+                        o.assistant_text.push_str(t);
+                    }
+                }
+                _ => {}
+            }
+            o.updates.push(u.clone());
+            continue;
+        }
+        if method == "session/request_permission" {
+            // Guard only: the user's decision is taken by the OpenBox
+            // core at the gateway.
+            let p = &m["params"];
+            let call_id = p["toolCall"]["toolCallId"].as_str().unwrap_or("");
+            let name = observed
+                .lock()
+                .expect("observed")
+                .tool_calls
+                .get(call_id)
+                .map(|(n, _)| n.clone())
+                .unwrap_or_default();
+            let gateway_tool = name
+                .strip_prefix("openbox__")
+                .is_some_and(|t| tools.lock().expect("tools").iter().any(|x| x == t));
+            let kind = if gateway_tool {
+                "allow_once"
+            } else {
+                "reject_once"
+            };
+            let option = p["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|o| o["kind"] == kind)
+                .and_then(|o| o["optionId"].as_str())
+                .map(str::to_owned);
+            let result = match option {
+                Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
+                None => json!({"outcome":{"outcome":"cancelled"}}),
+            };
+            observed.lock().expect("observed").permissions.push(json!({
+                "tool_call_id": call_id, "tool": name, "answer": kind,
+            }));
+            let _ = write_line(
+                &stdin,
+                &json!({"jsonrpc":"2.0","id":m["id"],"result":result}),
+            )
+            .await;
+            continue;
+        }
+        // Any other client request (fs/terminal are not advertised):
+        // refuse explicitly so Goose does not wait.
+        if !m["id"].is_null() {
+            let _ = write_line(
+                &stdin,
+                &json!({"jsonrpc":"2.0","id":m["id"],"error":{"code":-32601,"message":"not supported by the OpenBox dev client"}}),
+            )
+            .await;
+        }
+    }
+    // Goose exited or its output could not be read: every request still waiting
+    // gets a transport failure (never a plain error), so a prompt that was
+    // written settles as outcome_unknown.
+    for (_, tx) in pending.lock().await.drain() {
+        let _ = tx.send(json!({"error":{"code":-32000,"message":"goose output ended"},"openbox_transport_error":true}));
+    }
 }
 
 impl Goose {
@@ -478,112 +617,17 @@ impl Goose {
         let pending: Pending = Arc::default();
         let observed: Arc<std::sync::Mutex<Observed>> = Arc::default();
         let session_tools = Arc::new(std::sync::Mutex::new(spec.gateway_tools.clone()));
+        let output_ended = Arc::new(AtomicBool::new(false));
         {
             let (pending, observed, stdin) = (pending.clone(), observed.clone(), stdin.clone());
             let tools = session_tools.clone();
+            let ended = output_ended.clone();
+            let pairing = pairing.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let Ok(m) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    let method = m["method"].as_str().unwrap_or("").to_owned();
-                    if method.is_empty() {
-                        if let Some(id) = m["id"].as_u64()
-                            && let Some(tx) = pending.lock().await.remove(&id)
-                        {
-                            let _ = tx.send(m);
-                        }
-                        continue;
-                    }
-                    if method == "session/update" {
-                        let u = &m["params"]["update"];
-                        let mut o = observed.lock().expect("observed");
-                        match u["sessionUpdate"].as_str() {
-                            Some("available_commands_update") => {
-                                o.commands = u["availableCommands"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|c| c["name"].as_str().map(str::to_lowercase))
-                                    .collect();
-                            }
-                            Some("tool_call") => {
-                                let name = u["_meta"]["goose"]["toolCall"]["toolName"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .to_owned();
-                                let id = u["toolCallId"].as_str().unwrap_or("").to_owned();
-                                let args = u["rawInput"].clone();
-                                if let Some(t) = name.strip_prefix("openbox__") {
-                                    pairing.offer(t, &value_sha256(&args), &id);
-                                }
-                                o.tool_calls.insert(id, (name, args));
-                            }
-                            Some("agent_message_chunk") => {
-                                if let Some(t) = u["content"]["text"].as_str() {
-                                    o.assistant_text.push_str(t);
-                                }
-                            }
-                            _ => {}
-                        }
-                        o.updates.push(u.clone());
-                        continue;
-                    }
-                    if method == "session/request_permission" {
-                        // Guard only: the user's decision is taken by the OpenBox
-                        // core at the gateway.
-                        let p = &m["params"];
-                        let call_id = p["toolCall"]["toolCallId"].as_str().unwrap_or("");
-                        let name = observed
-                            .lock()
-                            .expect("observed")
-                            .tool_calls
-                            .get(call_id)
-                            .map(|(n, _)| n.clone())
-                            .unwrap_or_default();
-                        let gateway_tool = name
-                            .strip_prefix("openbox__")
-                            .is_some_and(|t| tools.lock().expect("tools").iter().any(|x| x == t));
-                        let kind = if gateway_tool {
-                            "allow_once"
-                        } else {
-                            "reject_once"
-                        };
-                        let option = p["options"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .find(|o| o["kind"] == kind)
-                            .and_then(|o| o["optionId"].as_str())
-                            .map(str::to_owned);
-                        let result = match option {
-                            Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
-                            None => json!({"outcome":{"outcome":"cancelled"}}),
-                        };
-                        observed.lock().expect("observed").permissions.push(json!({
-                            "tool_call_id": call_id, "tool": name, "answer": kind,
-                        }));
-                        let _ = write_line(
-                            &stdin,
-                            &json!({"jsonrpc":"2.0","id":m["id"],"result":result}),
-                        )
-                        .await;
-                        continue;
-                    }
-                    // Any other client request (fs/terminal are not advertised):
-                    // refuse explicitly so Goose does not wait.
-                    if !m["id"].is_null() {
-                        let _ = write_line(
-                            &stdin,
-                            &json!({"jsonrpc":"2.0","id":m["id"],"error":{"code":-32601,"message":"not supported by the OpenBox dev client"}}),
-                        )
-                        .await;
-                    }
-                }
-                for (_, tx) in pending.lock().await.drain() {
-                    let _ = tx.send(json!({"error":{"code":-32000,"message":"goose exited"}}));
-                }
+                read_goose_output(stdout, pending, observed, stdin, tools, pairing).await;
+                // Goose's output is gone (exit or unreadable): this process can
+                // no longer answer anything; it is replaced on the next run.
+                ended.store(true, Ordering::SeqCst);
             });
         }
         let goose = Self {
@@ -602,6 +646,7 @@ impl Goose {
             first_preflight: std::sync::Mutex::new(Value::Null),
             last_preflight: std::sync::Mutex::new(Value::Null),
             prompts_sent: AtomicU64::new(0),
+            output_ended,
         };
         let init = goose
             .request(
@@ -713,13 +758,13 @@ impl Goose {
         let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         if let Err(e) = write_line(&self.stdin, &msg).await {
             self.pending.lock().await.remove(&id);
-            return json!({"error":{"code":-32000,"message":e}});
+            return json!({"error":{"code":-32000,"message":e},"openbox_transport_error":true});
         }
         match timeout(wait, rx).await {
             Ok(Ok(v)) => v,
             _ => {
                 self.pending.lock().await.remove(&id);
-                json!({"error":{"code":-32000,"message":"timeout"}})
+                json!({"error":{"code":-32000,"message":"timeout"},"openbox_transport_error":true})
             }
         }
     }
@@ -912,7 +957,16 @@ impl Goose {
     /// written, or it is written before the cancel and Goose cancels that turn.
     /// A prompt that was not written returns `prompt_sent: false` with stop
     /// reason `cancelled`.
-    pub async fn prompt(&self, text: &str, stop: &AtomicBool) -> Result<Value, Refusal> {
+    /// `dispatched` reports what happened to the prompt itself: it stays
+    /// `DISPATCH_NONE` when nothing was written, becomes `DISPATCH_SENT` once the
+    /// whole `session/prompt` line was written, and `DISPATCH_UNKNOWN` when a
+    /// write failed part-way (Goose may or may not have read it).
+    pub async fn prompt(
+        &self,
+        text: &str,
+        stop: &AtomicBool,
+        dispatched: &AtomicU8,
+    ) -> Result<Value, Refusal> {
         let not_sent = || json!({"result": {"stopReason": "cancelled"}, "prompt_sent": false});
         if let Some(why) = self.command_prefix(text) {
             return Err(refuse("goose_command_prefix", why));
@@ -956,17 +1010,38 @@ impl Goose {
                 return Ok(not_sent());
             }
             Some(Err(e)) => {
+                dispatched.store(DISPATCH_UNKNOWN, Ordering::SeqCst);
                 self.pending.lock().await.remove(&id);
-                return Ok(json!({"error":{"code":-32000,"message":e}}));
+                return Ok(
+                    json!({"error":{"code":-32000,"message":e},"openbox_transport_error":true}),
+                );
             }
-            Some(Ok(())) => {}
+            Some(Ok(())) => dispatched.store(DISPATCH_SENT, Ordering::SeqCst),
         }
         self.prompts_sent.fetch_add(1, Ordering::SeqCst);
-        Ok(match timeout(Duration::from_secs(1800), rx).await {
-            Ok(Ok(v)) => v,
-            _ => {
+        // Wait for the reply, but stop waiting as soon as Goose's output is
+        // gone (the reader may have ended just before this request was
+        // registered, so it would never be answered).
+        let deadline = tokio::time::Instant::now() + prompt_reply_timeout();
+        tokio::pin!(rx);
+        let reply = loop {
+            tokio::select! {
+                r = &mut rx => break r.ok(),
+                () = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if self.output_ended.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline {
+                        // A reply that arrived just before the output ended still counts.
+                        break rx.try_recv().ok();
+                    }
+                }
+            }
+        };
+        Ok(match reply {
+            Some(v) => v,
+            None => {
                 self.pending.lock().await.remove(&id);
-                json!({"error":{"code":-32000,"message":"timeout"}})
+                // No reply (output gone, timeout, or the reply channel
+                // dropped) after the prompt was written.
+                json!({"error":{"code":-32000,"message":"no reply"},"openbox_transport_error":true})
             }
         })
     }
@@ -997,6 +1072,11 @@ impl Goose {
         })
     }
 
+    /// Usable for a new run: the process exists and its output is still read.
+    pub fn usable(&self) -> bool {
+        self.alive() && !self.output_ended.load(Ordering::SeqCst)
+    }
+
     pub fn alive(&self) -> bool {
         // SAFETY: signal 0 probes only.
         unsafe { libc::kill(self.pid as i32, 0) == 0 }
@@ -1005,7 +1085,13 @@ impl Goose {
     /// Orderly stop: close stdin (EOF), wait, then SIGKILL the group; `exited`
     /// only after the exit was observed.
     pub async fn stop(&self) -> &'static str {
-        self.stdin.lock().await.take();
+        // Close Goose's input (EOF) for an orderly exit, but never wait
+        // indefinitely for the input lock: a writer stuck on a Goose that no
+        // longer reads its input must not hold the stop. Without the lock the
+        // stop goes straight to the group kill below.
+        if let Ok(mut stdin) = timeout(Duration::from_secs(5), self.stdin.lock()).await {
+            stdin.take();
+        }
         let mut child = self.child.lock().await;
         let first = timeout(Duration::from_secs(5), child.wait()).await.is_ok();
         // SAFETY: the group was created for this child.

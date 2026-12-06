@@ -78,6 +78,7 @@ jobs:
         run: |
           python3 -B -m py_compile workers/python/openbox_py_worker/*.py workers/python/build_env.py
           python3 -B -m unittest discover -s workers/python/tests -v
+          python3 -B -m unittest apps/openbox-host/tests/test_supervise_batch.py -v
 
   # macOS arm64: the Host's real target. Builds the exact PR head commit, runs
   # fmt/clippy/tests and every Host *_offline.py against pinned native engines,

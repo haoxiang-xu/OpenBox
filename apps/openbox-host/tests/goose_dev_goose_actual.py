@@ -83,6 +83,11 @@ class Provider:
         return [r for r in self.requests if r["scripted"]]
 
 
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location("evidence_ledger", Path(__file__).resolve().parent / "evidence_ledger.py")
+evidence_ledger = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(evidence_ledger)
+
 LIVE_HOSTS: list = []
 
 
@@ -132,6 +137,7 @@ class DevHost:
         env.update(extra_env or {})
         self.proc = subprocess.Popen([str(ctx.host), "--dev-goose", str(path)], stdout=subprocess.PIPE, stderr=open(ctx.out / f"{name}.host.stderr.log", "w"), text=True, env=env, start_new_session=True)
         LIVE_HOSTS.append(self.proc)
+        evidence_ledger.register(self.proc, self.profile_root, f"host:{name}")
         line = self.proc.stdout.readline()
         if not line:
             raise RuntimeError(f"dev host {name} did not start")
@@ -618,6 +624,23 @@ def main() -> None:
             for v in stops.values()
         ),
         observed=stops,
+    )
+
+    # ---------------- G3: no reply from the provider -> outcome_unknown, Goose retired ----------------
+    pn = Provider([{"text": "never delivered"}, {"text": "fresh process answer"}], delay=120)
+    hn = DevHost(ctx, "no-reply", pn, extra_env={"OPENBOX_GOOSE_DEV_TEST_PROMPT_TIMEOUT_MS": "5000"})
+    r1 = hn.run("this turn never gets an answer", seconds=60)
+    old_pid = r1["goose"]["pid"]
+    old_gone = old_pid is not None and not alive(old_pid)
+    pn.srv.delay = 0
+    r2 = hn.run("next run after an unknown outcome", seconds=90)
+    hn.stop()
+    case(
+        "a prompt with no reply ends outcome_unknown and that Goose process is stopped before the profile is released; the next run gets a new process, completes, and carries no text or invocation of the old turn",
+        r1["status"] == "outcome_unknown" and old_gone and r2["status"] == "completed" and r2["goose"]["pid"] != old_pid
+        and "never delivered" not in (r2["output"] or {}).get("message", "") and r2["invocations"] == [],
+        first=r1["status"], first_goose=r1["goose"], old_process_gone=old_gone, second=r2["status"], second_goose=r2["goose"],
+        second_output=r2["output"],
     )
 
     # ---------------- H: injected faults must be caught by the named check (debug build) ----------------

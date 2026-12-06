@@ -18,7 +18,7 @@
 //! are per binding generation; `revoke` makes every later gateway request 401
 //! and cancels the generation's open invocations.
 
-use super::core::{AdmitRefusal, Caller, Core, Decision, Respond};
+use super::core::{AdmitRefusal, Caller, Core};
 use axum::{
     Json, Router,
     extract::State,
@@ -26,7 +26,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -200,154 +199,163 @@ async fn mcp(State(g): State<Gate>, headers: HeaderMap, Json(v): Json<Value>) ->
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RespondBody {
-    binding_id: String,
-    binding_generation: u64,
-    invocation_id: String,
-    approval_id: String,
-    arguments_sha256: String,
-    decision: String,
-}
+/// The S1 probe's control surface (`/v1/dev/tools/*`): compiled into debug
+/// builds and tests only, so a release Host has no such routes at all.
+#[cfg(any(test, debug_assertions))]
+mod control {
+    use super::super::core::{Decision, Policy, Respond};
+    use super::*;
+    use serde::Deserialize;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CancelBody {
-    invocation_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyBody {
-    revision: String,
-    needs_approval: Vec<String>,
-    deny: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DirectBody {
-    caller_id: String,
-    tool: String,
-    arguments: Value,
-}
-
-async fn control_records(State(g): State<Gate>, headers: HeaderMap) -> Response {
-    if !authorized(&headers, &g) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RespondBody {
+        binding_id: String,
+        binding_generation: u64,
+        invocation_id: String,
+        approval_id: String,
+        arguments_sha256: String,
+        decision: String,
     }
-    Json(g.core.snapshot()).into_response()
-}
 
-async fn control_respond(
-    State(g): State<Gate>,
-    headers: HeaderMap,
-    raw: axum::body::Bytes,
-) -> Response {
-    // Authorization is checked before the body is parsed.
-    if !authorized(&headers, &g) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CancelBody {
+        invocation_id: String,
     }
-    let b: RespondBody = match serde_json::from_slice(&raw) {
-        Ok(b) => b,
-        Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
-    };
-    let decision = match b.decision.as_str() {
-        "approve" => Decision::Approve,
-        "deny" => Decision::Deny,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"refused":"invalid_decision"})),
-            )
-                .into_response();
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PolicyBody {
+        revision: String,
+        needs_approval: Vec<String>,
+        deny: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DirectBody {
+        caller_id: String,
+        tool: String,
+        arguments: Value,
+    }
+
+    pub(super) async fn control_records(State(g): State<Gate>, headers: HeaderMap) -> Response {
+        if !authorized(&headers, &g) {
+            return StatusCode::UNAUTHORIZED.into_response();
         }
-    };
-    let req = Respond {
-        binding_id: b.binding_id,
-        binding_generation: b.binding_generation,
-        invocation_id: b.invocation_id,
-        approval_id: b.approval_id,
-        arguments_sha256: b.arguments_sha256,
-        decision,
-    };
-    match g.core.respond(&req) {
-        Ok(()) => Json(json!({"accepted": true})).into_response(),
-        Err(r) => (StatusCode::CONFLICT, Json(json!({"refused": r.code()}))).into_response(),
+        Json(g.core.snapshot()).into_response()
     }
-}
 
-async fn control_cancel(
-    State(g): State<Gate>,
-    headers: HeaderMap,
-    raw: axum::body::Bytes,
-) -> Response {
-    // Authorization is checked before the body is parsed.
-    if !authorized(&headers, &g) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    pub(super) async fn control_respond(
+        State(g): State<Gate>,
+        headers: HeaderMap,
+        raw: axum::body::Bytes,
+    ) -> Response {
+        // Authorization is checked before the body is parsed.
+        if !authorized(&headers, &g) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let b: RespondBody = match serde_json::from_slice(&raw) {
+            Ok(b) => b,
+            Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+        };
+        let decision = match b.decision.as_str() {
+            "approve" => Decision::Approve,
+            "deny" => Decision::Deny,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"refused":"invalid_decision"})),
+                )
+                    .into_response();
+            }
+        };
+        let req = Respond {
+            binding_id: b.binding_id,
+            binding_generation: b.binding_generation,
+            invocation_id: b.invocation_id,
+            approval_id: b.approval_id,
+            arguments_sha256: b.arguments_sha256,
+            decision,
+        };
+        match g.core.respond(&req) {
+            Ok(()) => Json(json!({"accepted": true})).into_response(),
+            Err(r) => (StatusCode::CONFLICT, Json(json!({"refused": r.code()}))).into_response(),
+        }
     }
-    let b: CancelBody = match serde_json::from_slice(&raw) {
-        Ok(b) => b,
-        Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
-    };
-    Json(json!({"cancel_requested": g.core.cancel(&b.invocation_id)})).into_response()
-}
 
-/// Install a new policy revision; open approvals are cancelled, never carried over.
-async fn control_policy(
-    State(g): State<Gate>,
-    headers: HeaderMap,
-    raw: axum::body::Bytes,
-) -> Response {
-    // Authorization is checked before the body is parsed.
-    if !authorized(&headers, &g) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    pub(super) async fn control_cancel(
+        State(g): State<Gate>,
+        headers: HeaderMap,
+        raw: axum::body::Bytes,
+    ) -> Response {
+        // Authorization is checked before the body is parsed.
+        if !authorized(&headers, &g) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let b: CancelBody = match serde_json::from_slice(&raw) {
+            Ok(b) => b,
+            Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+        };
+        Json(json!({"cancel_requested": g.core.cancel(&b.invocation_id)})).into_response()
     }
-    let b: PolicyBody = match serde_json::from_slice(&raw) {
-        Ok(b) => b,
-        Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
-    };
-    g.core.set_policy(super::core::Policy {
-        revision: b.revision,
-        needs_approval: b.needs_approval.into_iter().collect(),
-        deny: b.deny.into_iter().collect(),
-    });
-    Json(json!({"installed": true})).into_response()
-}
 
-/// A direct (non-Goose) entry into the same core, for AC-069 equivalence.
-async fn control_direct(
-    State(g): State<Gate>,
-    headers: HeaderMap,
-    raw: axum::body::Bytes,
-) -> Response {
-    // Authorization is checked before the body is parsed.
-    if !authorized(&headers, &g) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    /// Install a new policy revision; open approvals are cancelled, never carried over.
+    pub(super) async fn control_policy(
+        State(g): State<Gate>,
+        headers: HeaderMap,
+        raw: axum::body::Bytes,
+    ) -> Response {
+        // Authorization is checked before the body is parsed.
+        if !authorized(&headers, &g) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let b: PolicyBody = match serde_json::from_slice(&raw) {
+            Ok(b) => b,
+            Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+        };
+        g.core.set_policy(Policy {
+            revision: b.revision,
+            needs_approval: b.needs_approval.into_iter().collect(),
+            deny: b.deny.into_iter().collect(),
+        });
+        Json(json!({"installed": true})).into_response()
     }
-    let b: DirectBody = match serde_json::from_slice(&raw) {
-        Ok(b) => b,
-        Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
-    };
-    let caller = Caller {
-        kind: "direct".into(),
-        id: b.caller_id,
-    };
-    match g.core.call(caller, &b.tool, b.arguments, None) {
-        Ok((id, rx)) => match tokio::time::timeout(g.call_timeout, rx).await {
-            Ok(Ok(r)) => Json(json!({
-                "invocation_id": r.invocation_id, "status": r.status, "result": r.result,
-                "error": r.error.map(|e| json!({"code": e.code, "message": e.message})),
-            }))
-            .into_response(),
-            _ => Json(json!({"invocation_id": id, "status": "pending"})).into_response(),
-        },
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"refused": format!("{e:?}")})),
-        )
-            .into_response(),
+
+    /// A direct (non-Goose) entry into the same core, for AC-069 equivalence.
+    pub(super) async fn control_direct(
+        State(g): State<Gate>,
+        headers: HeaderMap,
+        raw: axum::body::Bytes,
+    ) -> Response {
+        // Authorization is checked before the body is parsed.
+        if !authorized(&headers, &g) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let b: DirectBody = match serde_json::from_slice(&raw) {
+            Ok(b) => b,
+            Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+        };
+        let caller = Caller {
+            kind: "direct".into(),
+            id: b.caller_id,
+        };
+        match g.core.call(caller, &b.tool, b.arguments, None) {
+            Ok((id, rx)) => match tokio::time::timeout(g.call_timeout, rx).await {
+                Ok(Ok(r)) => Json(json!({
+                    "invocation_id": r.invocation_id, "status": r.status, "result": r.result,
+                    "error": r.error.map(|e| json!({"code": e.code, "message": e.message})),
+                }))
+                .into_response(),
+                _ => Json(json!({"invocation_id": id, "status": "pending"})).into_response(),
+            },
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"refused": format!("{e:?}")})),
+            )
+                .into_response(),
+        }
     }
 }
 
@@ -373,7 +381,9 @@ impl Gateway {
     /// The MCP gateway plus the `/v1/dev/tools/*` control surface (records,
     /// respond, cancel, direct, policy) with its own token. Test surface of the
     /// S1 tools probe only (`--goose-dev-tools-probe`); never mounted by
-    /// `--dev-goose`.
+    /// `--dev-goose`. Compiled into debug builds and tests only: a release Host
+    /// has no way to mount it.
+    #[cfg(any(test, debug_assertions))]
     pub async fn start_with_test_control(
         core: Arc<Core>,
         caller_id: &str,
@@ -429,14 +439,17 @@ impl Gateway {
             .route("/mcp", post(mcp))
             .layer(axum::extract::DefaultBodyLimit::max(262_144))
             .with_state(gate.clone());
+        #[cfg(any(test, debug_assertions))]
         let control_router = Router::new()
-            .route("/v1/dev/tools/records", post(control_records))
-            .route("/v1/dev/tools/respond", post(control_respond))
-            .route("/v1/dev/tools/cancel", post(control_cancel))
-            .route("/v1/dev/tools/direct", post(control_direct))
-            .route("/v1/dev/tools/policy", post(control_policy))
+            .route("/v1/dev/tools/records", post(control::control_records))
+            .route("/v1/dev/tools/respond", post(control::control_respond))
+            .route("/v1/dev/tools/cancel", post(control::control_cancel))
+            .route("/v1/dev/tools/direct", post(control::control_direct))
+            .route("/v1/dev/tools/policy", post(control::control_policy))
             .layer(axum::extract::DefaultBodyLimit::max(262_144))
             .with_state(control.clone());
+        #[cfg(not(any(test, debug_assertions)))]
+        let control_router = Router::new();
         let mut servers = vec![tokio::spawn(async move {
             let _ = axum::serve(mcp_listener, mcp_router).await;
         })];

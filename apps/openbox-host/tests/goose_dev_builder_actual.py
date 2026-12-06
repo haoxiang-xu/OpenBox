@@ -252,31 +252,71 @@ def main() -> None:
         observed=got,
     )
 
-    # ---------------- F: process-wide budgets ----------------
-    pb = s2.Provider([{"text": "chat first"}, {"text": "never"}])
-    hb = s2.DevHost(ctx, "builder-budget", pb)
-    hb.run("start Goose with the Host's chat budget")
-    rb = builder_run(hb, "copy", {"text": "x"})
-    hb.stop()
-    case(
-        "a Builder run needing other process-wide budgets than the running Goose (GOOSE_MAX_TOKENS/GOOSE_CONTEXT_LIMIT) is refused budget_not_preservable, not run with the wrong budget",
-        rb["refusal"] and rb["refusal"]["code"] == "budget_not_preservable" and len(pb.scripted()) == 1,
-        refusal=rb["refusal"],
-    )
+    # ---------------- F: process-wide budgets (S4: replace the Goose process) ----------------
+    def goose_alive(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
 
-    # S3 acceptance: Builder first, then chat. The chat must not reuse the
-    # Builder's Goose process with the Builder's budgets.
-    pc = s2.Provider([{"text": "builder done"}, {"text": "never"}])
+    kernel = next(n for n in variant("copy")[0]["nodes"] if n["type"] == "agent")["config"]["kernel"]
+    pb = s2.Provider([{"text": "chat first"}, {"text": "builder after chat"}])
+    hb = s2.DevHost(ctx, "builder-budget", pb)
+    c1 = hb.run("start Goose with the Host's chat budget")
+    pid_chat = c1["goose"]["pid"]
+    rb = builder_run(hb, "copy", {"text": "Answer with one word."})
+    pid_builder = rb["goose"]["pid"]
+    chat_gone = not goose_alive(pid_chat)
+    builder_req = pb.scripted()[-1]["body"]
+    # The earlier chat run keeps its own identity and its own Goose session/process.
+    c1_after = hb.poll(c1["run_id"])
+    hb.stop()
+    chat_identity_kept = (
+        [c1_after[k] for k in ("request_id", "attempt_id", "status", "output")] == [c1[k] for k in ("request_id", "attempt_id", "status", "output")]
+        and c1_after["goose"]["pid"] == pid_chat and c1_after["goose"]["session_id"] == c1["goose"]["session_id"]
+        and c1_after["goose"]["process_state"] == "exited"
+    )
+    gdirs = sorted(p.name for p in (ctx.out / "profiles/builder-budget/goose").iterdir())
+    case(
+        "chat, then a Builder run needing other process-wide budgets: the Host stops the chat's Goose process (gone) and runs the Builder on a new one (new Goose session) in its own directory, with the saved model and output tokens on the wire; the earlier chat run still reports its own request/attempt, output and Goose session/process (now exited)",
+        c1["status"] == "completed" and rb["status"] == "completed" and pid_builder != pid_chat and chat_gone
+        and builder_req.get("model") == kernel["profile"]["model"] and builder_req.get("max_tokens") == kernel["output_tokens"]
+        and gdirs == ["g1", "g1-p1"] and chat_identity_kept and rb["goose"]["session_id"] != c1["goose"]["session_id"],
+        chat_run_after_replacement=c1_after["goose"], chat_identity_kept=chat_identity_kept,
+        chat_pid=pid_chat, builder_pid=pid_builder, chat_process_gone=chat_gone, goose_dirs=gdirs,
+        builder_wire={"model": builder_req.get("model"), "max_tokens": builder_req.get("max_tokens")},
+    )
+    # Builder first, then chat: the chat gets its own process with the Host's budgets.
+    pc = s2.Provider([{"text": "builder done"}, {"text": "chat after builder"}])
     hc = s2.DevHost(ctx, "builder-then-chat", pc)
     rb1 = builder_run(hc, "copy", {"text": "Answer with one word."})
-    before_chat = len(pc.scripted())
     rc = hc.run("chat after a Builder run")
+    chat_req = pc.scripted()[-1]["body"]
     hc.stop()
     case(
-        "Builder first, then chat: the chat is refused budget_not_preservable before any prompt (the running Goose has the Builder's process-wide budgets, not the Host's chat budgets)",
-        rb1["status"] == "completed" and rc["refusal"] and rc["refusal"]["code"] == "budget_not_preservable"
-        and len(pc.scripted()) == before_chat == 1,
-        builder_status=rb1["status"], chat_refusal=rc["refusal"], model_requests_before_chat=before_chat, model_requests_after_chat=len(pc.scripted()),
+        "Builder first, then chat: the chat runs on a new Goose process (the Builder's is stopped), with the Host's chat model on the wire, never on the Builder's process",
+        rb1["status"] == "completed" and rc["status"] == "completed" and rc["goose"]["pid"] != rb1["goose"]["pid"]
+        and chat_req.get("model") == "gpt-4o" and len(pc.scripted()) == 2,
+        builder_pid=rb1["goose"]["pid"], chat_pid=rc["goose"]["pid"], chat_wire_model=chat_req.get("model"),
+    )
+
+    # ---------------- F1: OpenBox's Rust tool from a Builder Agent (PuPu toolkit openbox.dev) ----------------
+    pr = s2.Provider([
+        {"tool": "file_sha256", "arguments": {"path": str(readme)}},
+        {"text": "hashed"},
+    ])
+    hr2 = s2.DevHost(ctx, "builder-rust", pr)
+    rr = builder_run(hr2, "rust_tool", {"text": f"Hash {readme}."})
+    rust_tools = sorted({t["function"]["name"] for r in pr.scripted() for t in r["body"].get("tools") or []})
+    hr2.stop()
+    rec = rr["invocations"][0] if rr["invocations"] else {}
+    case(
+        "a PuPu-saved Builder Agent whose pool enables openbox.dev/file_sha256 gets exactly that gateway tool and runs it through the Rust worker; Goose receives the independently recomputed digest",
+        rr["status"] == "completed" and rust_tools == ["load_skill", "openbox__file_sha256"]
+        and rec.get("tool") == "file_sha256" and rec.get("environment_id") == "env.rust.core" and (rec.get("outcome") or {}).get("status") == "completed"
+        and any(hashlib.sha256(readme.read_bytes()).hexdigest() in m for m in s2.tool_messages(pr.scripted()[1])),
+        offered=rust_tools, invocation=rec,
     )
 
     # ---------------- F2: the saved End mapping is checked, not ignored ----------------

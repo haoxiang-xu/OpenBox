@@ -64,9 +64,17 @@ async fn main() -> std::io::Result<()> {
     if args.get(1).is_some_and(|a| a == "--dev-goose") {
         return openbox_host::goose_dev::devapi::run(&args[2..]).await;
     }
-    #[cfg(unix)]
+    // The S1 tools probe mounts a test control surface: debug builds only.
+    #[cfg(all(unix, debug_assertions))]
     if args.get(1).is_some_and(|a| a == "--goose-dev-tools-probe") {
         return openbox_host::goose_dev::probe::tools_probe(&args[2..]).await;
+    }
+    #[cfg(not(debug_assertions))]
+    if args.get(1).is_some_and(|a| a == "--goose-dev-tools-probe") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "--goose-dev-tools-probe is a test mode of debug builds only",
+        ));
     }
     if args.get(1).is_some_and(|a| a == "--offline-pupu-tool") {
         return tool_lab::run(&args).await;
