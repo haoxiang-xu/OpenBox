@@ -159,6 +159,9 @@ struct Dev {
     /// Goose processes replaced in this generation because a run needed other
     /// process-wide budgets.
     goose_restarts: std::sync::atomic::AtomicU64,
+    /// Replaced Goose processes whose exit was not confirmed (kept in the
+    /// children record until a later start confirms them gone).
+    unconfirmed_goose: std::sync::Mutex<Vec<Value>>,
     /// (GOOSE_MAX_TOKENS, GOOSE_CONTEXT_LIMIT) the Goose process was started
     /// with; these are process-wide, so a run needing others is refused.
     process_budget: std::sync::Mutex<Option<(Option<u64>, Option<u64>)>>,
@@ -200,6 +203,15 @@ impl Dev {
                                  "generation":self.generation,"binary_sha256":GOOSE_BINARY_SHA256}),
             );
         }
+        // Replaced Goose processes whose exit was not confirmed stay recorded,
+        // so the next Host start finds and stops them.
+        children.extend(
+            self.unconfirmed_goose
+                .lock()
+                .expect("unconfirmed")
+                .iter()
+                .cloned(),
+        );
         let _ = std::fs::write(
             &self.children_path,
             serde_json::to_vec_pretty(&children).unwrap_or_default(),
@@ -502,7 +514,17 @@ async fn ensure_goose(d: &Arc<Dev>, budget: Option<(u64, u64)>) -> Result<Arc<Go
     // and no second process is started.
     if slot.is_some() && *d.process_budget.lock().expect("budget") != Some(wanted) {
         let old = slot.take().expect("slot");
+        // Identify it (pid + start time) before stopping it.
+        let old_record = json!({"role":"goose","pid":old.pid,"pgid":old.pid,"start_time":start_time(old.pid),
+                                "generation":d.generation,"binary_sha256":GOOSE_BINARY_SHA256});
         let exit = old.stop().await;
+        if exit != "exited" {
+            // Never forget a process whose exit was not observed.
+            d.unconfirmed_goose
+                .lock()
+                .expect("unconfirmed")
+                .push(old_record);
+        }
         d.record_children(None);
         d.goose_restarts.fetch_add(1, Ordering::SeqCst);
         if exit != "exited" {
@@ -934,6 +956,7 @@ pub async fn run(args: &[String]) -> std::io::Result<()> {
         goose_session_owner: std::sync::Mutex::new(None),
         session_kind: std::sync::Mutex::new("chat"),
         goose_restarts: std::sync::atomic::AtomicU64::new(0),
+        unconfirmed_goose: std::sync::Mutex::new(Vec::new()),
         process_budget: std::sync::Mutex::new(None),
         children_path,
         token: random_id()?,
