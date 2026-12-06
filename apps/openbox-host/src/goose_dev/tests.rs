@@ -413,13 +413,13 @@ async fn http(endpoint: &str, path: &str, token: &str, body: &Value) -> (u16, St
 #[tokio::test]
 async fn gateway_token_cannot_reach_control_routes() {
     let f = fixture(&["echo"], 5000).await;
-    let g = Gateway::start(f.core.clone(), "s1", Duration::from_secs(5), None)
+    let g = Gateway::start_with_test_control(f.core.clone(), "s1", Duration::from_secs(5), None)
         .await
         .unwrap();
     let decl = g.declaration();
     let goose_auth = decl["headers"]["Authorization"].as_str().unwrap();
     let goose_token = goose_auth.trim_start_matches("Bearer ");
-    assert!(!decl.to_string().contains(g.control_token()));
+    assert!(!decl.to_string().contains(g.control_token().unwrap()));
     let mcp_base = g.endpoint.trim_end_matches("/mcp").to_owned();
     let routes = ["records", "respond", "cancel", "direct", "policy"];
     for r in routes {
@@ -434,7 +434,9 @@ async fn gateway_token_cannot_reach_control_routes() {
     }
     let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
     assert_eq!(
-        http(&g.endpoint, "/mcp", g.control_token(), &list).await.0,
+        http(&g.endpoint, "/mcp", g.control_token().unwrap(), &list)
+            .await
+            .0,
         401
     );
     let (code, body) = http(&g.endpoint, "/mcp", goose_token, &list).await;
@@ -442,7 +444,7 @@ async fn gateway_token_cannot_reach_control_routes() {
     let (code, _) = http(
         &g.control_endpoint,
         "/v1/dev/tools/records",
-        g.control_token(),
+        g.control_token().unwrap(),
         &json!({}),
     )
     .await;
@@ -453,7 +455,7 @@ async fn gateway_token_cannot_reach_control_routes() {
 #[tokio::test]
 async fn mcp_disconnect_during_approval_cancels_it() {
     let f = fixture(&["echo"], 5000).await;
-    let g = Gateway::start(f.core.clone(), "s1", Duration::from_secs(30), None)
+    let g = Gateway::start_with_test_control(f.core.clone(), "s1", Duration::from_secs(30), None)
         .await
         .unwrap();
     let goose_token = g.token().to_owned();
@@ -577,4 +579,27 @@ fn the_provider_target_keeps_the_checked_origin() {
     }
     assert!(provider_target("http://127.0.0.1:8080/extra", None).is_none());
     assert!(provider_target("http://127.0.0.1:0", None).is_none());
+}
+
+/// S2 re-review: the gateway the dev Host API uses serves no control surface at
+/// all, so no token in its startup output can bypass per-run ownership.
+#[tokio::test]
+async fn dev_gateway_serves_no_control_routes() {
+    let f = fixture(&["echo"], 5000).await;
+    let g = Gateway::start(f.core.clone(), "s1", Duration::from_secs(5), None)
+        .await
+        .unwrap();
+    assert!(g.control_token().is_none());
+    assert!(g.control_endpoint.is_empty());
+    let mcp_base = g.endpoint.trim_end_matches("/mcp").to_owned();
+    for r in ["records", "respond", "cancel", "direct", "policy"] {
+        let (code, _) = http(
+            &mcp_base,
+            &format!("/v1/dev/tools/{r}"),
+            g.token(),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(code, 404, "{r}");
+    }
 }

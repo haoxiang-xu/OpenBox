@@ -358,14 +358,50 @@ async fn bind() -> std::io::Result<(tokio::net::TcpListener, String)> {
 }
 
 impl Gateway {
+    /// The MCP gateway alone: no control listener, no control token. This is
+    /// what the dev Host API (`--dev-goose`) uses, so whoever can read its
+    /// bootstrap line still has to go through the dev API's per-run checks.
     pub async fn start(
         core: Arc<Core>,
         caller_id: &str,
         call_timeout: Duration,
         pairing: Option<Arc<super::adapter::Pairing>>,
     ) -> std::io::Result<Self> {
+        Self::start_inner(core, caller_id, call_timeout, pairing, false).await
+    }
+
+    /// The MCP gateway plus the `/v1/dev/tools/*` control surface (records,
+    /// respond, cancel, direct, policy) with its own token. Test surface of the
+    /// S1 tools probe only (`--goose-dev-tools-probe`); never mounted by
+    /// `--dev-goose`.
+    pub async fn start_with_test_control(
+        core: Arc<Core>,
+        caller_id: &str,
+        call_timeout: Duration,
+        pairing: Option<Arc<super::adapter::Pairing>>,
+    ) -> std::io::Result<Self> {
+        Self::start_inner(core, caller_id, call_timeout, pairing, true).await
+    }
+
+    async fn start_inner(
+        core: Arc<Core>,
+        caller_id: &str,
+        call_timeout: Duration,
+        pairing: Option<Arc<super::adapter::Pairing>>,
+        with_control: bool,
+    ) -> std::io::Result<Self> {
         let (mcp_listener, mcp_authority) = bind().await?;
-        let (control_listener, control_authority) = bind().await?;
+        // Only the test control surface gets a listener; without it nothing but
+        // `/mcp` is ever bound.
+        let control_bound = if with_control {
+            Some(bind().await?)
+        } else {
+            None
+        };
+        let control_authority = control_bound
+            .as_ref()
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default();
         let caller = Arc::new(std::sync::RwLock::new(Some(caller_id.to_owned())));
         let gate = Gate {
             core: core.clone(),
@@ -401,19 +437,21 @@ impl Gateway {
             .route("/v1/dev/tools/policy", post(control_policy))
             .layer(axum::extract::DefaultBodyLimit::max(262_144))
             .with_state(control.clone());
-        let servers = vec![
-            tokio::spawn(async move {
-                let _ = axum::serve(mcp_listener, mcp_router).await;
-            }),
-            tokio::spawn(async move {
+        let mut servers = vec![tokio::spawn(async move {
+            let _ = axum::serve(mcp_listener, mcp_router).await;
+        })];
+        let mut control_endpoint = String::new();
+        if let Some((control_listener, control_authority)) = control_bound {
+            control_endpoint = format!("http://{control_authority}");
+            servers.push(tokio::spawn(async move {
                 let _ = axum::serve(control_listener, control_router).await;
-            }),
-        ];
+            }));
+        }
         Ok(Self {
             gate,
             control,
             endpoint: format!("http://{mcp_authority}/mcp"),
-            control_endpoint: format!("http://{control_authority}"),
+            control_endpoint,
             servers,
         })
     }
@@ -433,9 +471,10 @@ impl Gateway {
         *self.gate.allowed.write().expect("allowed") = tools;
     }
 
-    /// The control token. Never part of any Goose-visible configuration.
-    pub fn control_token(&self) -> &str {
-        &self.control.token
+    /// The control token (test control surface only). Never part of any
+    /// Goose-visible configuration; `None` when no control surface is served.
+    pub fn control_token(&self) -> Option<&str> {
+        (!self.control_endpoint.is_empty()).then_some(&*self.control.token)
     }
 
     /// The extension declaration the Goose adapter puts into the recipe or

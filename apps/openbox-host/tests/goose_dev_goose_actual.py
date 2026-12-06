@@ -129,12 +129,6 @@ class DevHost:
             raw = e.read()
             return e.code, (json.loads(raw) if raw else {})
 
-    def records(self) -> list[dict]:
-        c = self.boot["control"]
-        req = Request(c["endpoint"] + "/v1/dev/tools/records", data=b"{}", headers={"Authorization": "Bearer " + c["token"], "Content-Type": "application/json"}, method="POST")
-        with OPEN.open(req, timeout=30) as r:
-            return json.load(r)["invocations"]
-
     def start(self, text: str, run_id: str | None = None) -> dict:
         self.n += 1
         run_id = run_id or f"run-{self.name}-{self.n}"
@@ -355,9 +349,8 @@ def main() -> None:
         {"calls": [{"tool": "file_sha256", "arguments": {"path": str(readme)}}, {"tool": "file_sha256", "arguments": {"path": str(readme)}}]},
         {"text": "done"},
     ])
-    n_before = len(h.records())
     d = h.run("probe platform tool and duplicates")
-    newrecs = h.records()[n_before:]
+    newrecs = d["invocations"]  # this run's own invocations
     st = h.stop()
     obs = st.get("goose_observed") or {}
     perms = obs.get("permissions", [])
@@ -404,6 +397,30 @@ def main() -> None:
         snapshot=c1,
     )
     h2.stop()
+
+    # ---------------- E1: the dev Host exposes nothing beyond the dev API ----------------
+    ex = DevHost(ctx, "exposure", Provider([{"text": "hi"}]))
+    ex.run("start Goose so every listener exists")
+    listens = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(ex.boot["host_pid"]), "-iTCP", "-sTCP:LISTEN"], capture_output=True, text=True).stdout
+    ports = sorted({l.split()[8].rsplit(":", 1)[1] for l in listens.splitlines()[1:] if l.strip()})
+    dev_port = ex.endpoint.rsplit(":", 1)[1]
+    probes = {}
+    for port in ports:
+        for path in ("/v1/dev/tools/records", "/v1/dev/tools/respond", "/v1/dev/tools/policy"):
+            req = Request(f"http://127.0.0.1:{port}{path}", data=b"{}", headers={"Authorization": "Bearer " + ex.token, "Content-Type": "application/json"}, method="POST")
+            try:
+                with OPEN.open(req, timeout=10) as r:
+                    probes[f"{port}{path}"] = r.status
+            except HTTPError as e:
+                probes[f"{port}{path}"] = e.code
+    ex.stop()
+    case(
+        "a Host started the way PuPu starts it (--dev-goose) prints one credential (the dev API token), listens on exactly two ports (dev API and gateway), and serves no control route on either: nothing in its startup output can bypass per-run ownership",
+        "control" not in ex.boot and len(ports) == 2 and dev_port in ports and all(c in (401, 404) for c in probes.values()) and not any(c == 200 for c in probes.values()),
+        bootstrap_keys=sorted(ex.boot),
+        listening_ports=ports,
+        control_route_probes=probes,
+    )
 
     # ---------------- E2: a finished run cannot see, answer or cancel a later run's calls ----------------
     provab = Provider([

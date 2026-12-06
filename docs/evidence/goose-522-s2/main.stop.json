@@ -2,19 +2,19 @@
   "exits": [
     {
       "exit": "exited",
-      "pid": 89416,
+      "pid": 717,
       "role": "goose"
     },
     {
       "environment_id": "env.python.core",
       "exit": "exited",
-      "pid": 89404,
+      "pid": 675,
       "role": "worker"
     },
     {
       "environment_id": "env.rust.core",
       "exit": "exited",
-      "pid": 89405,
+      "pid": 677,
       "role": "worker"
     }
   ],
@@ -65,8 +65,8 @@
       {
         "check": "no_plugins",
         "detail": [
-          "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/profiles/main/goose/g1/start/.agents/plugins",
-          "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/profiles/main/goose/g1/home/.agents/plugins"
+          "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g15/profiles/main/goose/g1/start/.agents/plugins",
+          "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g15/profiles/main/goose/g1/home/.agents/plugins"
         ],
         "pass": true
       },
@@ -74,13 +74,13 @@
         "check": "no_skills",
         "detail": {
           "checked": [
-            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/profiles/main/goose/g1/start/.agents/skills",
-            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/profiles/main/goose/g1/start/.goose/skills",
-            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/profiles/main/goose/g1/start/.claude/skills",
-            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/profiles/main/goose/g1/home/.agents/skills",
-            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/profiles/main/goose/g1/home/config/skills",
-            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/profiles/main/goose/g1/home/.claude/skills",
-            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/profiles/main/goose/g1/home/.config/agents/skills"
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g15/profiles/main/goose/g1/start/.agents/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g15/profiles/main/goose/g1/start/.goose/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g15/profiles/main/goose/g1/start/.claude/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g15/profiles/main/goose/g1/home/.agents/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g15/profiles/main/goose/g1/home/config/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g15/profiles/main/goose/g1/home/.claude/skills",
+            "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g15/profiles/main/goose/g1/home/.config/agents/skills"
           ],
           "non_empty": []
         },
@@ -119,7 +119,7 @@
       },
       {
         "check": "no_custom_providers",
-        "detail": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g13/profiles/main/goose/g1/home/config/custom_providers",
+        "detail": "/private/tmp/claude-501/-Users-red-Desktop-GITRepo/2d431e22-44f4-48c1-9a08-dca2f357eeaf/scratchpad/g15/profiles/main/goose/g1/home/config/custom_providers",
         "pass": true
       },
       {
@@ -166,29 +166,29 @@
     ],
     "tool_calls": [
       {
-        "arguments_sha256": "19f01e2101a39096bd9a346cf677a1ca1044c4e0199b03c4993d63ba04e4398e",
-        "tool": "openbox__file_sha256",
-        "tool_call_id": "call_fixture_0_0"
-      },
-      {
-        "arguments_sha256": "19f01e2101a39096bd9a346cf677a1ca1044c4e0199b03c4993d63ba04e4398e",
-        "tool": "openbox__file_sha256",
-        "tool_call_id": "call_fixture_7_1"
-      },
-      {
-        "arguments_sha256": "19f01e2101a39096bd9a346cf677a1ca1044c4e0199b03c4993d63ba04e4398e",
-        "tool": "openbox__file_sha256",
-        "tool_call_id": "call_fixture_7_0"
-      },
-      {
-        "arguments_sha256": "88d41acd4e5a02ef2941efac5069c313a4a7991abcefdf1da46926fe832985d4",
+        "arguments_sha256": "ec290b9b9270441c105070cbebffef9b4d29e7ffb09df9803cfe56b8726df3ca",
         "tool": "openbox__write",
         "tool_call_id": "call_fixture_1_0"
       },
       {
-        "arguments_sha256": "3d8b56bd165537a6f6b77bb7bc254cc115ff3dc3bbae62c815a79ec86849f318",
+        "arguments_sha256": "9b39fb971ac8564d96b35fd9a25ca73dafcf57acdfccec683a177863565aa4b1",
+        "tool": "openbox__file_sha256",
+        "tool_call_id": "call_fixture_7_0"
+      },
+      {
+        "arguments_sha256": "9b39fb971ac8564d96b35fd9a25ca73dafcf57acdfccec683a177863565aa4b1",
+        "tool": "openbox__file_sha256",
+        "tool_call_id": "call_fixture_0_0"
+      },
+      {
+        "arguments_sha256": "c1418014b857632e2e55dcd3bb2a5d6f95236e909b036de9dae2f31465aa4b43",
         "tool": "openbox__write",
         "tool_call_id": "call_fixture_4_0"
+      },
+      {
+        "arguments_sha256": "9b39fb971ac8564d96b35fd9a25ca73dafcf57acdfccec683a177863565aa4b1",
+        "tool": "openbox__file_sha256",
+        "tool_call_id": "call_fixture_7_1"
       },
       {
         "arguments_sha256": "023dac0d167338f8e34e81cc1591728d757055caaab3cb43304f7617447d54dd",
@@ -200,36 +200,36 @@
   },
   "records": [
     {
-      "admitted_at": "1796514316.620",
+      "admitted_at": "1796517596.194",
       "approval": {
-        "approval_id": "e75f8a6d7f92a47cd8d63fc300d6169f",
-        "arguments_sha256": "19f01e2101a39096bd9a346cf677a1ca1044c4e0199b03c4993d63ba04e4398e",
-        "decided_at": "1796514316.673",
+        "approval_id": "1be6cd09f4fe2575ec1ad932be5cf612",
+        "arguments_sha256": "9b39fb971ac8564d96b35fd9a25ca73dafcf57acdfccec683a177863565aa4b1",
+        "decided_at": "1796517596.241",
         "decision": "approved",
-        "expires_at": "1796514376.633",
-        "requested_at": "1796514316.633"
+        "expires_at": "1796517656.201",
+        "requested_at": "1796517596.201"
       },
-      "arguments_sha256": "19f01e2101a39096bd9a346cf677a1ca1044c4e0199b03c4993d63ba04e4398e",
+      "arguments_sha256": "9b39fb971ac8564d96b35fd9a25ca73dafcf57acdfccec683a177863565aa4b1",
       "binding_generation": 1,
       "binding_id": "dev-profile-s2-binding",
       "binding_rev": "dev-profile-s2-g1",
       "caller": {
-        "id": "sess-main/run-main-1/fc142bd3f7e42b8b8f7c27f7f33f925c",
+        "id": "sess-main/run-main-1/b63f94e882cbde3de0795a91bcd4f23d",
         "kind": "goose_gateway"
       },
       "dispatch": {
-        "intent_written_at": "1796514316.677",
+        "intent_written_at": "1796517596.246",
         "sent": true
       },
-      "env_rev": "sha256:09955a76f92a56e6b32a2af7479c792cbd05e426b3a73a059909f0335afb6852",
+      "env_rev": "sha256:59ac25ef8e5fe435ccba6a0bc56dd3e2ff477856bdafcedc97829a15bae26481",
       "environment_id": "env.rust.core",
       "goose_call_id": "call_fixture_0_0",
-      "invocation_id": "133b787b464b34ffcd2fdf5211aea69f",
+      "invocation_id": "a82e6413e669952a34da43647d3fa5d2",
       "late": false,
       "outcome": {
         "error": null,
-        "recorded_at": "1796514316.691",
-        "result_sha256": "0157557038f5222f364c7fd90728cf040d1393a6a511068ccd31571112762242",
+        "recorded_at": "1796517596.256",
+        "result_sha256": "2af2e1c2343a0412170ec4656353826125c07288875f60bab7fc4cb4aa32b23c",
         "status": "completed"
       },
       "policy": "needs_approval",
@@ -238,36 +238,36 @@
       "tool": "file_sha256"
     },
     {
-      "admitted_at": "1796514316.703",
+      "admitted_at": "1796517596.266",
       "approval": {
-        "approval_id": "0e550a2dcfd29502100e2b1cd2a87fb4",
-        "arguments_sha256": "88d41acd4e5a02ef2941efac5069c313a4a7991abcefdf1da46926fe832985d4",
-        "decided_at": "1796514316.781",
+        "approval_id": "7f0eb140ab642c21b18aa92cf01615a1",
+        "arguments_sha256": "ec290b9b9270441c105070cbebffef9b4d29e7ffb09df9803cfe56b8726df3ca",
+        "decided_at": "1796517596.347",
         "decision": "approved",
-        "expires_at": "1796514376.708",
-        "requested_at": "1796514316.708"
+        "expires_at": "1796517656.271",
+        "requested_at": "1796517596.271"
       },
-      "arguments_sha256": "88d41acd4e5a02ef2941efac5069c313a4a7991abcefdf1da46926fe832985d4",
+      "arguments_sha256": "ec290b9b9270441c105070cbebffef9b4d29e7ffb09df9803cfe56b8726df3ca",
       "binding_generation": 1,
       "binding_id": "dev-profile-s2-binding",
       "binding_rev": "dev-profile-s2-g1",
       "caller": {
-        "id": "sess-main/run-main-1/fc142bd3f7e42b8b8f7c27f7f33f925c",
+        "id": "sess-main/run-main-1/b63f94e882cbde3de0795a91bcd4f23d",
         "kind": "goose_gateway"
       },
       "dispatch": {
-        "intent_written_at": "1796514316.786",
+        "intent_written_at": "1796517596.351",
         "sent": true
       },
-      "env_rev": "sha256:5a3aaa3f44af6f2f225a82fe1cdace548edea6cbfb1f7321d70b5cd6bd5792d9",
+      "env_rev": "sha256:cb5813908d3007d55b8963600908566822fe5fe5416a0c0915cebcad39880a43",
       "environment_id": "env.python.core",
       "goose_call_id": "call_fixture_1_0",
-      "invocation_id": "624f7235c0c26e29913529fd9a9fe94c",
+      "invocation_id": "ab2b3e8b356c40b4b70e6703e8b8cb9c",
       "late": false,
       "outcome": {
         "error": null,
-        "recorded_at": "1796514316.801",
-        "result_sha256": "7f5f8dabbc362fefc7b0cf033aedf3a8a838675428e81f1ab88c219b0adf715b",
+        "recorded_at": "1796517596.362",
+        "result_sha256": "3cc4b24fca7333c1595c5223e64a6a43e662c72334d32e664c89c692afae56d2",
         "status": "completed"
       },
       "policy": "needs_approval",
@@ -276,35 +276,35 @@
       "tool": "write"
     },
     {
-      "admitted_at": "1796514317.735",
+      "admitted_at": "1796517597.203",
       "approval": {
-        "approval_id": "cef114dfdd2d289bde5f72167e9128fb",
-        "arguments_sha256": "3d8b56bd165537a6f6b77bb7bc254cc115ff3dc3bbae62c815a79ec86849f318",
-        "decided_at": "1796514317.769",
+        "approval_id": "28283d6ed46c6b1486495b24b002ae65",
+        "arguments_sha256": "c1418014b857632e2e55dcd3bb2a5d6f95236e909b036de9dae2f31465aa4b43",
+        "decided_at": "1796517597.253",
         "decision": "denied",
-        "expires_at": "1796514377.741",
-        "requested_at": "1796514317.741"
+        "expires_at": "1796517657.208",
+        "requested_at": "1796517597.208"
       },
-      "arguments_sha256": "3d8b56bd165537a6f6b77bb7bc254cc115ff3dc3bbae62c815a79ec86849f318",
+      "arguments_sha256": "c1418014b857632e2e55dcd3bb2a5d6f95236e909b036de9dae2f31465aa4b43",
       "binding_generation": 1,
       "binding_id": "dev-profile-s2-binding",
       "binding_rev": "dev-profile-s2-g1",
       "caller": {
-        "id": "sess-main/run-main-12/bccfbd723caaba7348464b4e5b4da76c",
+        "id": "sess-main/run-main-12/429ccc10cd7b295b931ffd5dc1c2d788",
         "kind": "goose_gateway"
       },
       "dispatch": null,
-      "env_rev": "sha256:5a3aaa3f44af6f2f225a82fe1cdace548edea6cbfb1f7321d70b5cd6bd5792d9",
+      "env_rev": "sha256:cb5813908d3007d55b8963600908566822fe5fe5416a0c0915cebcad39880a43",
       "environment_id": "env.python.core",
       "goose_call_id": "call_fixture_4_0",
-      "invocation_id": "a2486e9013e3100cac4b3dd61ee5dbf1",
+      "invocation_id": "5bf33a31bf9c712fd0640fe5a8361455",
       "late": false,
       "outcome": {
         "error": {
           "code": "denied",
           "message": "denied by the user"
         },
-        "recorded_at": "1796514317.774",
+        "recorded_at": "1796517597.257",
         "result_sha256": null,
         "status": "denied"
       },
@@ -314,36 +314,36 @@
       "tool": "write"
     },
     {
-      "admitted_at": "1796514317.852",
+      "admitted_at": "1796517597.334",
       "approval": {
-        "approval_id": "c48a521335a07509bce959d090106a01",
-        "arguments_sha256": "19f01e2101a39096bd9a346cf677a1ca1044c4e0199b03c4993d63ba04e4398e",
-        "decided_at": "1796514317.943",
+        "approval_id": "f9a75f6b780c5b77af9a7035f54f15e8",
+        "arguments_sha256": "9b39fb971ac8564d96b35fd9a25ca73dafcf57acdfccec683a177863565aa4b1",
+        "decided_at": "1796517597.423",
         "decision": "approved",
-        "expires_at": "1796514377.858",
-        "requested_at": "1796514317.858"
+        "expires_at": "1796517657.339",
+        "requested_at": "1796517597.339"
       },
-      "arguments_sha256": "19f01e2101a39096bd9a346cf677a1ca1044c4e0199b03c4993d63ba04e4398e",
+      "arguments_sha256": "9b39fb971ac8564d96b35fd9a25ca73dafcf57acdfccec683a177863565aa4b1",
       "binding_generation": 1,
       "binding_id": "dev-profile-s2-binding",
       "binding_rev": "dev-profile-s2-g1",
       "caller": {
-        "id": "sess-main/run-main-13/92de7bcf8fd4f967cd23897fb0dd151e",
+        "id": "sess-main/run-main-13/b1482bd1272a2dcbd36ae0cf967bf892",
         "kind": "goose_gateway"
       },
       "dispatch": {
-        "intent_written_at": "1796514317.949",
+        "intent_written_at": "1796517597.427",
         "sent": true
       },
-      "env_rev": "sha256:09955a76f92a56e6b32a2af7479c792cbd05e426b3a73a059909f0335afb6852",
+      "env_rev": "sha256:59ac25ef8e5fe435ccba6a0bc56dd3e2ff477856bdafcedc97829a15bae26481",
       "environment_id": "env.rust.core",
       "goose_call_id": "unknown",
-      "invocation_id": "34e294c269b906856431f50f14836771",
+      "invocation_id": "d4f12ca974747b42d163335684f632d1",
       "late": false,
       "outcome": {
         "error": null,
-        "recorded_at": "1796514317.958",
-        "result_sha256": "0157557038f5222f364c7fd90728cf040d1393a6a511068ccd31571112762242",
+        "recorded_at": "1796517597.435",
+        "result_sha256": "2af2e1c2343a0412170ec4656353826125c07288875f60bab7fc4cb4aa32b23c",
         "status": "completed"
       },
       "policy": "needs_approval",
@@ -352,36 +352,36 @@
       "tool": "file_sha256"
     },
     {
-      "admitted_at": "1796514317.862",
+      "admitted_at": "1796517597.344",
       "approval": {
-        "approval_id": "7ae85d84a08f95dfbef9aed5ab4807ab",
-        "arguments_sha256": "19f01e2101a39096bd9a346cf677a1ca1044c4e0199b03c4993d63ba04e4398e",
-        "decided_at": "1796514318.055",
+        "approval_id": "781d55e3dd690bc361d849557cabaea4",
+        "arguments_sha256": "9b39fb971ac8564d96b35fd9a25ca73dafcf57acdfccec683a177863565aa4b1",
+        "decided_at": "1796517597.526",
         "decision": "approved",
-        "expires_at": "1796514377.866",
-        "requested_at": "1796514317.866"
+        "expires_at": "1796517657.348",
+        "requested_at": "1796517597.348"
       },
-      "arguments_sha256": "19f01e2101a39096bd9a346cf677a1ca1044c4e0199b03c4993d63ba04e4398e",
+      "arguments_sha256": "9b39fb971ac8564d96b35fd9a25ca73dafcf57acdfccec683a177863565aa4b1",
       "binding_generation": 1,
       "binding_id": "dev-profile-s2-binding",
       "binding_rev": "dev-profile-s2-g1",
       "caller": {
-        "id": "sess-main/run-main-13/92de7bcf8fd4f967cd23897fb0dd151e",
+        "id": "sess-main/run-main-13/b1482bd1272a2dcbd36ae0cf967bf892",
         "kind": "goose_gateway"
       },
       "dispatch": {
-        "intent_written_at": "1796514318.062",
+        "intent_written_at": "1796517597.531",
         "sent": true
       },
-      "env_rev": "sha256:09955a76f92a56e6b32a2af7479c792cbd05e426b3a73a059909f0335afb6852",
+      "env_rev": "sha256:59ac25ef8e5fe435ccba6a0bc56dd3e2ff477856bdafcedc97829a15bae26481",
       "environment_id": "env.rust.core",
       "goose_call_id": "unknown",
-      "invocation_id": "7ee53958f3b7cf0f013f5f21ec506cc9",
+      "invocation_id": "bde435796f7446cc0fbb3ecb981abee0",
       "late": false,
       "outcome": {
         "error": null,
-        "recorded_at": "1796514318.075",
-        "result_sha256": "0157557038f5222f364c7fd90728cf040d1393a6a511068ccd31571112762242",
+        "recorded_at": "1796517597.539",
+        "result_sha256": "2af2e1c2343a0412170ec4656353826125c07288875f60bab7fc4cb4aa32b23c",
         "status": "completed"
       },
       "policy": "needs_approval",
