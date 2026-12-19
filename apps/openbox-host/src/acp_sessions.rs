@@ -731,6 +731,8 @@ fn refusal_outcome(s: &State, rid: &str, chat: &str, intent: &str) -> Option<Str
 fn dispatch_after_prompt(result: &Result<Value, String>) -> Option<&'static str> {
     result.as_ref().ok().map(|_| "observed")
 }
+/// Pre-dispatch refusal: the effective mode could not be established.
+const MODE_UNAVAILABLE: &str = "OPENBOX_MODE_UNAVAILABLE";
 fn valid_runtime_refusal(r: &Value) -> bool {
     r.as_object().is_some_and(|m| {
         let mut keys: Vec<_> = m.keys().map(String::as_str).collect();
@@ -747,6 +749,7 @@ fn valid_runtime_refusal(r: &Value) -> bool {
         string(r, "code"),
         crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH
             | crate::offline_acp_process::PROTOCOL_UNSUPPORTED
+            | MODE_UNAVAILABLE
     ) && r["mismatched_roles"].as_array().is_some_and(|a| {
         a.iter()
             .all(|x| matches!(x.as_str(), Some("adapter" | "cli" | "runtime" | "helper")))
@@ -2088,7 +2091,7 @@ impl AcpSessions {
             };
             if let Err(e) = setup {
                 return Err(if self.official_chat {
-                    "OPENBOX_MODE_UNAVAILABLE".into()
+                    MODE_UNAVAILABLE.into()
                 } else {
                     e.to_string()
                 });
@@ -2193,6 +2196,12 @@ impl AcpSessions {
                         state.options.remove(chat);
                         self.save(&state)?;
                     }
+                }
+                if error == MODE_UNAVAILABLE {
+                    // Nothing was dispatched; keep the refusal as this run
+                    // ID's original outcome (identity refused, dispatch none).
+                    self.record_runtime_refusal(chat, rid, &intent, MODE_UNAVAILABLE, vec![])
+                        .await?;
                 }
                 return Err(error);
             }
@@ -4666,18 +4675,37 @@ mod dispatch_gate_fixture_tests {
         pin(&f, false);
         let s = sessions(&f).await.expect("gate passes");
         let rid = "4".repeat(32);
+        assert_eq!(start(&s, &rid).await, Err(MODE_UNAVAILABLE.into()));
+        assert_eq!(prompts(&f), 0);
+        let answer = s.runtime(&rid, "chat-1").await.unwrap();
+        assert_eq!(answer["record"], "found");
+        assert_eq!(answer["identity"]["status"], "refused", "{answer}");
+        assert_eq!(answer["identity"]["code"], MODE_UNAVAILABLE);
+        assert_eq!(answer["dispatch"]["status"], "none");
+        // Mode fixed: the same run ID still returns its original refusal,
+        // a changed request with that ID conflicts, and only a new run ID
+        // that the user starts can dispatch.
+        fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+        assert_eq!(start(&s, &rid).await, Err(MODE_UNAVAILABLE.into()));
         assert_eq!(
-            start(&s, &rid).await,
-            Err("OPENBOX_MODE_UNAVAILABLE".into())
-        );
-        assert_eq!(
-            start(&s, &rid).await,
-            Err("OPENBOX_MODE_UNAVAILABLE".into())
+            s.start(
+                "chat-1",
+                "changed",
+                &rid,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![]
+            )
+            .await,
+            Err("run identity conflict".into())
         );
         assert_eq!(prompts(&f), 0);
         assert_eq!(
-            s.runtime(&rid, "chat-1").await.unwrap()["record"],
-            "not_found"
+            s.runtime(&rid, "chat-1").await.unwrap()["identity"]["status"],
+            "refused"
         );
         let _ = s.shutdown().await;
 
@@ -4720,6 +4748,86 @@ mod dispatch_gate_fixture_tests {
         let answer = s.runtime(&rid, "chat-1").await.unwrap();
         assert_eq!(answer["identity"]["status"], "verified");
         assert_eq!(answer["dispatch"]["status"], "unknown", "{answer}");
+        let _ = s.shutdown().await;
+
+        // O5 (fixture, positive): a canonical Claude question reaches the
+        // user on the original run, the answer goes back to the adapter's
+        // own elicitation request, and permission stays a separate flow.
+        let f = fixture("question");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let init = fs::read_to_string(f.adapter_dir.join("init.log")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(init.lines().next().unwrap()).unwrap()["elicitation"],
+            json!({"form":{}})
+        );
+        assert!(s.supports_questions());
+        let rid = "7".repeat(32);
+        start(&s, &rid).await.expect("started");
+        let mut polled = Value::Null;
+        for _ in 0..100 {
+            polled = s.poll(&rid, "chat-1").await.unwrap();
+            if polled["state"] == "question" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(polled["state"], "question", "{polled}");
+        let question = polled["question"].clone();
+        let (qid, revision) = (string(&question, "id"), string(&question, "revision"));
+        assert_eq!(question["tool_call_id"], "toolu_fixture_question");
+        assert_eq!(question["fields"][0]["key"], "choice");
+        // Another chat cannot answer this run's question.
+        assert!(
+            s.question_respond(
+                "chat-2",
+                &rid,
+                qid,
+                revision,
+                "accept",
+                json!({"choice":"beta"})
+            )
+            .await
+            .is_err()
+        );
+        s.question_respond(
+            "chat-1",
+            &rid,
+            qid,
+            revision,
+            "accept",
+            json!({"choice":"beta"}),
+        )
+        .await
+        .expect("answer delivered");
+        let mut answered = String::new();
+        let mut permission = String::new();
+        for _ in 0..100 {
+            answered =
+                fs::read_to_string(f.adapter_dir.join("elicitation.log")).unwrap_or_default();
+            permission =
+                fs::read_to_string(f.adapter_dir.join("permission.log")).unwrap_or_default();
+            if !answered.is_empty() && !permission.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let answered: Value = serde_json::from_str(answered.trim()).unwrap();
+        assert_eq!(answered["id"], "q-1");
+        assert_eq!(
+            answered["result"],
+            json!({"action":"accept","content":{"choice":"beta"}})
+        );
+        // The permission request is answered by the permission flow, never
+        // through the question channel or with the question's answer.
+        let permission: Value = serde_json::from_str(permission.trim()).unwrap();
+        // An unproposed tool's permission is cancelled by that flow.
+        assert_eq!(permission["id"], "p-1");
+        assert_eq!(
+            permission["result"],
+            json!({"outcome":{"outcome":"cancelled"}})
+        );
+        assert_eq!(prompts(&f), 1);
         let _ = s.shutdown().await;
         *TEST_PINS.lock().unwrap() = None;
     }

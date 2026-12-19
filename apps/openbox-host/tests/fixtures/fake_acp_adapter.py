@@ -20,12 +20,47 @@ def send(message):
     sys.stdout.flush()
 
 
+def log(name, value):
+    with open(os.path.join(HERE, name), "a") as out:
+        out.write(json.dumps(value) + "\n")
+
+
+def call(ident, method, params):
+    """Send a request to the Host (as ACP client) and wait for its answer."""
+    send({"jsonrpc": "2.0", "id": ident, "method": method, "params": params})
+    for reply in sys.stdin:
+        reply = json.loads(reply)
+        if reply.get("id") == ident and "method" not in reply:
+            return reply
+
+
+def ask_question(session):
+    """A canonical Claude AskUserQuestion: tool_call update, then a form
+    elicitation for that tool call, then a separate permission request."""
+    call_id = "toolu_fixture_question"
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": {
+        "sessionUpdate": "tool_call", "toolCallId": call_id, "name": "AskUserQuestion",
+        "title": "AskUserQuestion", "kind": "other", "status": "pending", "rawInput": {},
+        "_meta": {"claudeCode": {"toolName": "AskUserQuestion"}}}}})
+    log("elicitation.log", call("q-1", "elicitation/create", {
+        "sessionId": session, "toolCallId": call_id, "mode": "form", "message": "Pick one",
+        "requestedSchema": {"type": "object", "required": ["choice"], "properties": {"choice": {
+            "type": "string", "title": "Choice",
+            "oneOf": [{"const": "alpha", "title": "Alpha"}, {"const": "beta", "title": "Beta"}]}}}}))
+    log("permission.log", call("p-1", "session/request_permission", {
+        "sessionId": session,
+        "toolCall": {"toolCallId": "toolu_fixture_write", "title": "Write", "rawInput": {}},
+        "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]}))
+
+
 for line in sys.stdin:
     message = json.loads(line)
     method, ident = message.get("method"), message.get("id")
     if ident is None:
         continue
     if method == "initialize":
+        log("init.log", message.get("params", {}).get("clientCapabilities"))
         version = 2 if MODE == "protocol-v2" else 1
         result = {"protocolVersion": version, "agentInfo": {"name": NAME, "version": "0.113.0"},
                   "agentCapabilities": {"loadSession": False, "promptCapabilities": {}}}
@@ -38,10 +73,11 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "mode not accepted"}})
         continue
     elif method == "session/prompt":
-        with open(os.path.join(HERE, "prompts.log"), "a") as log:
-            log.write(json.dumps(message.get("params", {}).get("sessionId")) + "\n")
+        log("prompts.log", message.get("params", {}).get("sessionId"))
         if MODE == "prompt-no-answer":
             continue
+        if MODE == "question":
+            ask_question(message["params"]["sessionId"])
         result = {"stopReason": "end_turn"}
     else:
         result = {}
