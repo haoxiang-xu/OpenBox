@@ -1653,6 +1653,17 @@ impl AcpSessions {
         self.release_exit(chat, rid).await;
         Ok(())
     }
+    /// The one way a start registers: under the state lock, a run ID the
+    /// journal binds to another chat is refused before the registry is
+    /// touched.
+    async fn register_start(&self, rid: &str, chat: &str) -> Registered {
+        let state = self.state.lock().await;
+        if journal_binds_elsewhere(&state, rid, chat) {
+            return Registered::Refused("run identity conflict");
+        }
+        self.starts
+            .register(rid, chat, state.runs.contains_key(rid))
+    }
     /// Whether this run ID still holds the chat's adapter ownership.
     async fn owns_exit(&self, chat: &str, rid: &str) -> bool {
         self.state
@@ -1742,14 +1753,7 @@ impl AcpSessions {
                 // this loop always makes progress against other tasks.
                 tokio::task::yield_now().await;
             }
-            let registration = {
-                let state = self.state.lock().await;
-                if journal_binds_elsewhere(&state, rid, chat) {
-                    return Err("run identity conflict".into());
-                }
-                self.starts
-                    .register(rid, chat, state.runs.contains_key(rid))
-            };
+            let registration = self.register_start(rid, chat).await;
             match registration {
                 Registered::Fresh(receiver) => break (Some(receiver), true),
                 Registered::Duplicate(None) => break (None, false),
@@ -1805,11 +1809,7 @@ impl AcpSessions {
         let (cancelled_rx, registered) = if registered {
             (cancelled_rx, true)
         } else {
-            let again = {
-                let state = self.state.lock().await;
-                self.starts
-                    .register(rid, chat, state.runs.contains_key(rid))
-            };
+            let again = self.register_start(rid, chat).await;
             match again {
                 Registered::Fresh(receiver) => {
                     if !self.starts.admit(rid) {
