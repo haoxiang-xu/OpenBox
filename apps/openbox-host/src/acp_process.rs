@@ -63,7 +63,16 @@ pub struct Process {
     server_ids: Arc<Mutex<HashSet<String>>>,
     next: AtomicU64,
     stopped: AtomicBool,
+    /// Set when a frame could not be written in time: the frame may be
+    /// partly in the pipe, so the connection is never used again.
+    broken: AtomicBool,
 }
+/// How long one frame may take to reach the adapter's stdin, including the
+/// wait for the writer lock. Past it the outcome is unknown.
+#[cfg(not(test))]
+pub(crate) const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+pub(crate) const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 
 /// Stable refusal codes for the pre-dispatch gate (plan H3, §5.2).
 pub const RUNTIME_IDENTITY_MISMATCH: &str = "OPENBOX_RUNTIME_IDENTITY_MISMATCH";
@@ -539,6 +548,7 @@ impl Process {
             server_ids,
             next: AtomicU64::new(1),
             stopped: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
         };
         let capabilities = if (config.official_chat || config.pupu_chat) && config.engine == "codex"
         {
@@ -587,9 +597,22 @@ impl Process {
             return Err("ACP frame too large".into());
         }
         bytes.push(b'\n');
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(&bytes).await.map_err(|e| e.to_string())?;
-        stdin.flush().await.map_err(|e| e.to_string())
+        if self.broken.load(Ordering::Acquire) {
+            return Err("ACP connection unusable".into());
+        }
+        let write = async {
+            let mut stdin = self.stdin.lock().await;
+            stdin.write_all(&bytes).await.map_err(|e| e.to_string())?;
+            stdin.flush().await.map_err(|e| e.to_string())
+        };
+        match timeout(WRITE_DEADLINE, write).await {
+            Ok(result) => result,
+            Err(_) => {
+                // Possibly a partial frame in the pipe: retire the connection.
+                self.broken.store(true, Ordering::Release);
+                Err("ACP write timed out; outcome unknown".into())
+            }
+        }
     }
     pub async fn request_metadata_model(
         &self,
@@ -620,15 +643,16 @@ impl Process {
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         self.request_inner(method, params, false, None, None).await
     }
-    /// Sends `session/prompt`. `written` fires once the frame has been handed
-    /// to the adapter's stdin (or the write failed). It only marks the end of
+    /// Sends `session/prompt`. `written` fires once the write ends: `true`
+    /// when the whole frame was handed to the adapter's stdin, `false` when
+    /// the write failed or timed out (possibly a partial frame). It only ends
     /// the window in which a Stop can still prevent the write; it is never
     /// evidence that the adapter received the prompt.
     pub async fn request_prompt(
         &self,
         params: Value,
         waiting: Arc<AtomicBool>,
-        written: Option<oneshot::Sender<()>>,
+        written: Option<oneshot::Sender<bool>>,
     ) -> Result<Value, String> {
         self.request_inner("session/prompt", params, false, Some(waiting), written)
             .await
@@ -645,7 +669,7 @@ impl Process {
         params: Value,
         metadata_model: bool,
         waiting: Option<Arc<AtomicBool>>,
-        written: Option<oneshot::Sender<()>>,
+        written: Option<oneshot::Sender<bool>>,
     ) -> Result<Value, String> {
         if self.official
             && !self.official_chat
@@ -664,7 +688,7 @@ impl Process {
             .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await;
         if let Some(written) = written {
-            let _ = written.send(());
+            let _ = written.send(sent.is_ok());
         }
         if let Err(e) = sent {
             self.pending.lock().await.remove(&id);

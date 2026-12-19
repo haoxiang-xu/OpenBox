@@ -9,6 +9,8 @@ adapter itself, independently of Host state or logs.
 import json
 import os
 import sys
+import time
+import uuid
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 def mode():
@@ -75,8 +77,17 @@ def ask_question(session):
                     {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]}))
 
 
-for line in sys.stdin:
+while True:
     MODE = mode()
+    # stdin-stall: read at most 64 KiB of a frame, then stop reading stdin
+    # while staying alive, so a large prompt frame is left partly written.
+    raw = sys.stdin.buffer.readline(65536 if MODE == "stdin-stall" else -1)
+    if not raw:
+        break
+    if not raw.endswith(b"\n"):
+        log("stall.log", len(raw))
+        time.sleep(3600)
+    line = raw.decode()
     message = json.loads(line)
     method, ident = message.get("method"), message.get("id")
     if ident is None:
@@ -89,7 +100,10 @@ for line in sys.stdin:
     elif method == "auth/status":
         result = {"state": "authenticated"}
     elif method == "session/new":
-        result = {"sessionId": "0f0f0f0f-0000-4000-8000-000000000001",
+        # Each session/new gets its own ID, logged so tests can tell sessions apart.
+        new_session = str(uuid.uuid4())
+        log("sessions.log", new_session)
+        result = {"sessionId": new_session,
                   "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]},
                   **config_options()}
     elif method == "session/load":

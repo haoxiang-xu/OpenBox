@@ -808,6 +808,13 @@ fn take_save_fault(root: &std::path::Path, label: &str) -> Option<SaveFault> {
         .position(|(r, l, _)| r == root && l == label)?;
     Some(faults.remove(i).2)
 }
+/// A run that is settled and confirmed never dispatched, whose own adapter
+/// process (if it had one) was confirmed gone.
+fn settled_undispatched(r: &Value) -> bool {
+    string(r, "dispatch") == "none"
+        && string(r, "state") == "failed"
+        && (string(r, "tool_id") != "__generic__" || r["cancel_result"]["cleanup"] == "confirmed")
+}
 /// Checks the last configuration read-back before dispatch: the fixed mode
 /// (where it is read back at all), and the model and effort that were set.
 fn final_config_refusal(
@@ -1393,9 +1400,12 @@ impl AcpSessions {
             for (id, run) in &mut state.runs {
                 let chat = string(run, "chat_id");
                 let sid = string(run, "thread_id");
-                // A run that was never dispatched may keep the session it was
-                // admitted on after its chat moved to a fresh one.
-                let undispatched = string(run, "dispatch") == "none" && valid_session(sid);
+                // A settled, confirmed-undispatched run may keep the session
+                // it was admitted on after its chat moved to a fresh one, as
+                // long as no other chat owns that session.
+                let undispatched = settled_undispatched(run)
+                    && valid_session(sid)
+                    && !state.threads.iter().any(|(c, t)| t == sid && c != chat);
                 if !valid_id(id)
                     || (state.threads.get(chat).map(String::as_str) != Some(sid) && !undispatched)
                     || !matches!(
@@ -1477,7 +1487,32 @@ impl AcpSessions {
         tokio::spawn(async move { me.events(rx, process, None).await });
         Ok(this)
     }
+    /// Takes this run's own adapter process out of its chat slot and shuts
+    /// it down. `None`: the slot held no process of this run. `Some(true)`:
+    /// its process group is confirmed gone.
+    async fn take_generic_process(&self, chat: &str, rid: &str) -> Option<bool> {
+        #[cfg(test)]
+        if take_save_fault(&self.root, "cleanup").is_some() {
+            return Some(false);
+        }
+        let slot = {
+            let mut slots = self.generic_processes.lock().await;
+            if slots.get(chat).is_some_and(|(id, _, _)| id == rid) {
+                slots.remove(chat)
+            } else {
+                None
+            }
+        };
+        let (_, process, task) = slot?;
+        task.abort();
+        let _ = task.await;
+        Some(process.shutdown().await.is_ok())
+    }
     async fn cleanup_generic_process(&self, chat: &str, rid: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if take_save_fault(&self.root, "cleanup").is_some() {
+            return Err("injected cleanup failure".into());
+        }
         let slot = {
             let mut slots = self.generic_processes.lock().await;
             if slots.get(chat).is_some_and(|(id, _, _)| id == rid) {
@@ -1934,12 +1969,16 @@ impl AcpSessions {
             // to resume, so a new run ID starts a fresh session instead of a
             // rebind or a cold recovery. The earlier runs keep their own
             // session ID, so their records still answer by run ID.
+            // The old adapter must be proven gone first: no live process slot
+            // for the chat, and every generic run's recorded cleanup confirmed.
+            let live = self.generic_processes.lock().await.contains_key(chat);
             let mut s = self.state.lock().await;
-            let empty = s.threads.contains_key(chat)
+            let empty = !live
+                && s.threads.contains_key(chat)
                 && s.runs
                     .values()
                     .filter(|r| string(r, "chat_id") == chat)
-                    .all(|r| string(r, "dispatch") == "none" && string(r, "state") == "failed");
+                    .all(settled_undispatched);
             if empty {
                 s.threads.remove(chat);
                 s.generations.remove(chat);
@@ -2598,17 +2637,19 @@ impl AcpSessions {
             let mut stop_guard = Some(stop_guard);
             let result = tokio::select! {
                 result = &mut prompt_request => result,
-                _ = written_rx => {
-                    stop_guard.take();
+                written = written_rx => {
+                    // A whole frame went out: a Stop may now run (effects
+                    // unknown). A failed or timed-out write keeps the lock:
+                    // this task settles the run and its process first.
+                    if written.unwrap_or(false) {
+                        stop_guard.take();
+                    }
                     prompt_request.await
                 }
             };
-            drop(stop_guard);
-            drop(CancelLockCleanup {
-                locks: &me.cancel_locks,
-                rid: &rid,
-                lock: &run_lock,
-            });
+            if result.is_ok() {
+                stop_guard.take();
+            }
             // Only the adapter's response to this exact request (correlated
             // by JSON-RPC id) confirms receipt. A local pipe write, a timeout
             // or a closed connection leaves dispatch `unknown`.
@@ -2631,8 +2672,26 @@ impl AcpSessions {
             if generic_lab.is_some() {
                 me.generic_labs.lock().await.remove(&chat);
             }
-            let cleanup_failed =
-                generic_lab.is_some() && me.cleanup_generic_process(&chat, &rid).await.is_err();
+            // Process cleanup and the record of its outcome are serialized
+            // with Stop on the run's Stop lock, so a Stop either cleans the
+            // process itself or reads this outcome; it never sees neither.
+            // Declared first so the guard below is released before the map
+            // entry for this run's Stop lock is cleaned up.
+            let _lock_cleanup = CancelLockCleanup {
+                locks: &me.cancel_locks,
+                rid: &rid,
+                lock: &run_lock,
+            };
+            let _stop_guard = match stop_guard {
+                Some(guard) => guard,
+                None => run_lock.clone().lock_owned().await,
+            };
+            let cleanup = if generic_lab.is_some() {
+                me.take_generic_process(&chat, &rid).await
+            } else {
+                None
+            };
+            let cleanup_failed = cleanup == Some(false);
             let may_discard_empty = generic_lab.is_some()
                 && !rebind
                 && !cleanup_failed
@@ -2661,6 +2720,9 @@ impl AcpSessions {
                 }
                 if cleanup_failed {
                     r["error"] = json!("process cleanup unconfirmed");
+                }
+                if let Some(gone) = cleanup {
+                    r["process_cleanup"] = json!(if gone { "confirmed" } else { "unconfirmed" });
                 }
                 if let Some(snapshot) = &generic_result {
                     r["approval_history"] = snapshot["approval_history"].clone();
@@ -2926,7 +2988,31 @@ impl AcpSessions {
             .entry(rid.to_owned())
             .or_default()
             .clone();
-        let _cancel = run_lock.lock().await;
+        // The lock is held across the write-ahead and the first prompt frame,
+        // whose write is itself bounded. Stop still has its own deadline: past
+        // it, the run's own adapter process is cleaned up directly (which also
+        // ends any write in progress) and effects stay unknown.
+        let wait = super::offline_acp_process::WRITE_DEADLINE + std::time::Duration::from_secs(5);
+        let _cancel = match tokio::time::timeout(wait, run_lock.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                let generic = {
+                    let state = self.state.lock().await;
+                    state
+                        .runs
+                        .get(rid)
+                        .is_some_and(|r| string(r, "tool_id") == "__generic__")
+                };
+                if !generic {
+                    return Ok(response("unknown", "not_applicable", "unknown"));
+                }
+                let cleanup = match self.take_generic_process(chat, rid).await {
+                    Some(true) => "confirmed",
+                    _ => "unconfirmed",
+                };
+                return Ok(response("unknown", cleanup, "unknown"));
+            }
+        };
         // Drop this run's Stop lock from the map once no other Stop holds it.
         // Locals drop in reverse order, so `_cleanup` runs just before the
         // `_cancel` guard is released. That is safe: this Stop has no work left
@@ -2955,7 +3041,14 @@ impl AcpSessions {
                 return Ok(response("unavailable", "not_applicable", "unchanged"));
             }
             if !matches!(string(run, "state"), "starting" | "running" | "approval") {
-                return Ok(response("already_terminal", "not_applicable", "unknown"));
+                // The run ended on its own; report its own process cleanup
+                // only as far as it was recorded.
+                let cleanup = match string(run, "process_cleanup") {
+                    "confirmed" => "confirmed",
+                    "unconfirmed" => "unconfirmed",
+                    _ => "not_applicable",
+                };
+                return Ok(response("already_terminal", cleanup, "unknown"));
             }
             let sid = string(run, "thread_id").to_owned();
             let snapshot = if let Some(lab) = &lab {
@@ -4933,6 +5026,25 @@ mod dispatch_gate_fixture_tests {
         }
     }
     async fn builder_start(s: &Arc<AcpSessions>, rid: &str) -> Result<Value, String> {
+        builder_start_with(s, rid, vec![]).await
+    }
+    fn sessions_created(f: &Fixture) -> Vec<String> {
+        fs::read_to_string(f.adapter_dir.join("sessions.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+    fn adapters_started(f: &Fixture) -> usize {
+        fs::read_to_string(f.adapter_dir.join("init.log"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+    async fn builder_start_with(
+        s: &Arc<AcpSessions>,
+        rid: &str,
+        parts: Vec<crate::prompt_parts::PromptPart>,
+    ) -> Result<Value, String> {
         let binding: crate::generic_broker::ToolBinding = serde_json::from_value(json!({
             "schema":"openbox.tools.binding.v1","binding_id":format!("builder-{}", &rid[..8]),"revision":"r1",
             "tools":[{"name":"read_file","description":"Read a file","inputSchema":{"type":"object"},"toolkit_id":"builder"}]
@@ -4947,7 +5059,7 @@ mod dispatch_gate_fixture_tests {
             None,
             Some(binding),
             None,
-            vec![],
+            parts,
         )
         .await
     }
@@ -5344,17 +5456,116 @@ mod dispatch_gate_fixture_tests {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             assert_eq!(prompts(&f), 1, "{restart}");
+            // Two real session/new calls, two different native sessions.
+            let created = sessions_created(&f);
+            assert_eq!(created.len(), 2, "{restart} {created:?}");
+            assert_ne!(created[0], created[1]);
             let _ = s.shutdown().await;
             drop(s);
-            // Both records still load and answer by their own run ID.
+            // Both records still load, and each run ID returns to its own
+            // session: replays only, no new prompt and no new session.
             let s = sessions_with(&f, true).await.expect("reload");
             assert_eq!(
                 s.runtime(&first, "chat-t").await.unwrap()["dispatch"]["status"],
                 "none"
             );
             assert_eq!(s.runtime(&next, "chat-t").await.unwrap()["record"], "found");
+            assert_eq!(
+                builder_start(&s, &first).await.unwrap()["thread_id"],
+                created[0]
+            );
+            assert_eq!(
+                builder_start(&s, &next).await.unwrap()["thread_id"],
+                created[1]
+            );
+            assert_eq!((prompts(&f), sessions_created(&f).len()), (1, 2));
             let _ = s.shutdown().await;
+            drop(s);
+            // A history that does not hold together is refused at load: the
+            // undispatched run pointing at the session the chat now owns
+            // through another chat, or a dispatched run on the old session.
+            let path = state_root(&f).join("state.json");
+            let good = fs::read_to_string(&path).unwrap();
+            let mut moved: Value = serde_json::from_str(&good).unwrap();
+            moved["threads"]["chat-x"] = json!(created[0]);
+            fs::write(&path, moved.to_string()).unwrap();
+            assert!(sessions_with(&f, true).await.is_err(), "{restart}");
+            let mut sent: Value = serde_json::from_str(&good).unwrap();
+            sent["runs"][&first]["dispatch"] = json!("observed");
+            fs::write(&path, sent.to_string()).unwrap();
+            assert!(sessions_with(&f, true).await.is_err(), "{restart}");
+            fs::write(&path, &good).unwrap();
         }
+
+        // The old adapter is not confirmed gone: a new run ID in that chat
+        // does not start a second adapter.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let (first, next) = ("5".repeat(32), "6".repeat(32));
+        inject_save_fault(&state_root(&f), "write_ahead", SaveFault::BeforeReplace);
+        inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &first).await.is_err());
+        assert_eq!(
+            s.cancel("chat-t", &first).await.unwrap(),
+            cancel_response("unknown", "unconfirmed", "unchanged")
+        );
+        let adapters = adapters_started(&f);
+        assert!(builder_start(&s, &next).await.is_err());
+        assert_eq!(adapters_started(&f), adapters);
+        assert_eq!(prompts(&f), 0);
+        let _ = s.shutdown().await;
+
+        // The adapter is alive but stops reading stdin partway through the
+        // first prompt frame. The write is bounded, Stop returns in bounded
+        // time, cleanup is reported only because the process group is gone,
+        // and effects stay unknown.
+        let f = fixture("stdin-stall");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "7".repeat(32);
+        let big = vec![b'a'; 1024 * 1024];
+        let digest = format!("{:x}", sha2::Sha256::digest(&big));
+        let part: crate::prompt_parts::PromptPart = serde_json::from_value(json!({
+            "type":"text","name":"big.txt","mime_type":"text/plain",
+            "data_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &big),
+            "sha256":digest,"attachment_id":"a1","source_sha256":digest,"page_number":null
+        }))
+        .unwrap();
+        builder_start_with(&s, &rid, vec![part])
+            .await
+            .expect("admitted");
+        for _ in 0..100 {
+            if f.adapter_dir.join("stall.log").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            f.adapter_dir.join("stall.log").exists(),
+            "partial frame read"
+        );
+        let began = std::time::Instant::now();
+        let stopped = s.cancel("chat-t", &rid).await.unwrap();
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(12),
+            "{:?}",
+            began.elapsed()
+        );
+        // The write failure ends the run while it still holds the Stop lock;
+        // Stop then reports the run's own recorded process cleanup.
+        assert_eq!(
+            stopped,
+            cancel_response("already_terminal", "confirmed", "unknown")
+        );
+        assert_eq!(s.poll(&rid, "chat-t").await.unwrap()["state"], "unknown");
+        assert_eq!(
+            s.runtime(&rid, "chat-t").await.unwrap()["dispatch"]["status"],
+            "unknown"
+        );
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        assert_eq!(prompts(&f), 0);
+        let _ = s.shutdown().await;
 
         // Stop wins before the first prompt frame: nothing is sent, and the
         // run's own adapter process is confirmed gone.
