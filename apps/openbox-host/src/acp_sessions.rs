@@ -687,10 +687,44 @@ fn unix_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
-fn intent_digest(text: &str, model: Option<&str>, tool: Option<&str>, skill: &Value) -> String {
+/// Digest of the complete start binding that run-identity replay compares:
+/// text, model, tool, Skill, tool binding (with its scope), reasoning effort
+/// and attachments. Chat is compared separately.
+#[allow(clippy::too_many_arguments)]
+fn intent_digest(
+    text: &str,
+    model: Option<&str>,
+    tool: Option<&str>,
+    skill: &Value,
+    tool_binding: &Value,
+    reasoning_effort: Option<&str>,
+    attachments: &Value,
+) -> String {
     use sha2::{Digest, Sha256};
-    let encoded = serde_json::to_vec(&json!([text, model, tool, skill])).unwrap_or_default();
+    let encoded = serde_json::to_vec(&json!([
+        text,
+        model,
+        tool,
+        skill,
+        tool_binding,
+        reasoning_effort,
+        attachments
+    ]))
+    .unwrap_or_default();
     format!("{:x}", Sha256::digest(encoded))
+}
+/// A gate refusal is the original outcome of its run ID: the same request
+/// gets the same refusal, any other request is a conflict, and repaired
+/// assets never turn the ID into a new dispatch.
+fn refusal_outcome(s: &State, rid: &str, chat: &str, intent: &str) -> Option<String> {
+    let r = s.runtime_refusals.get(rid)?;
+    Some(
+        if string(r, "chat_id") == chat && string(r, "intent_sha256") == intent {
+            string(r, "code").to_owned()
+        } else {
+            "run identity conflict".to_owned()
+        },
+    )
 }
 /// Dispatch status proven by the prompt request's own outcome: only a
 /// correlated successful response confirms the adapter received it.
@@ -724,7 +758,7 @@ fn host_executable_sha256() -> Result<String, String> {
     let bytes = fs::read(exe).map_err(fail)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
-fn runtime_answer(s: &State, rid: &str, chat: &str, host: &Value, capabilities: &Value) -> Value {
+fn runtime_answer(s: &State, rid: &str, chat: &str) -> Value {
     let mut out =
         json!({"schema":"openbox.offline.runtime.v1","chat_id":chat,"run_id":rid,"record":"found"});
     if let Some(run) = s.runs.get(rid).filter(|r| string(r, "chat_id") == chat) {
@@ -737,8 +771,19 @@ fn runtime_answer(s: &State, rid: &str, chat: &str, host: &Value, capabilities: 
             _ => json!({"status":"unknown"}),
         };
         let runtime = &run["runtime"];
-        out["identity"] = if runtime.is_object() {
-            json!({"status":"verified","verified_at_unix_ms":runtime["verified_at_unix_ms"],"host":host,"engine":runtime["engine"],"components":runtime["components"],"protocol":runtime["protocol"],"agent":runtime["agent"],"effective":run.get("effective_config").cloned().unwrap_or(Value::Null),"capabilities":capabilities})
+        let complete = [
+            "verified_at_unix_ms",
+            "host",
+            "engine",
+            "components",
+            "protocol",
+            "agent",
+            "capabilities",
+        ]
+        .iter()
+        .all(|k| runtime.get(*k).is_some_and(|v| !v.is_null()));
+        out["identity"] = if complete {
+            json!({"status":"verified","verified_at_unix_ms":runtime["verified_at_unix_ms"],"host":runtime["host"],"engine":runtime["engine"],"components":runtime["components"],"protocol":runtime["protocol"],"agent":runtime["agent"],"effective":run.get("effective_config").cloned().unwrap_or(Value::Null),"capabilities":runtime["capabilities"]})
         } else {
             json!({"status":"unconfirmed","reason":"OPENBOX_RUNTIME_UNCONFIRMED"})
         };
@@ -767,17 +812,6 @@ fn admit_start(
     tool: Option<&str>,
     skill: &Value,
 ) -> Result<Option<Value>, String> {
-    if let Some(r) = s.runtime_refusals.get(rid) {
-        // A gate refusal is the original outcome of this run ID: the same
-        // request gets the same refusal, a different one is a conflict, and
-        // fixing the assets never turns this ID into a new dispatch.
-        if string(r, "chat_id") == chat
-            && string(r, "intent_sha256") == intent_digest(text, model, tool, skill)
-        {
-            return Err(string(r, "code").to_owned());
-        }
-        return Err("run identity conflict".into());
-    }
     if let Some(r) = s.runs.get(rid) {
         if !same_intent(r, chat, text, model)
             || r.get("tool_id").and_then(Value::as_str) != tool
@@ -1685,8 +1719,20 @@ impl AcpSessions {
             .map(SkillSnapshot::metadata)
             .unwrap_or(Value::Null);
         let skill_projection = skill.as_ref().map(SkillSnapshot::projection);
+        let intent = intent_digest(
+            text,
+            model_id,
+            tool_id,
+            &skill_metadata,
+            &serde_json::to_value(&tool_binding).map_err(fail)?,
+            reasoning_effort,
+            &attachment_metadata,
+        );
         {
             let s = self.state.lock().await;
+            if let Some(outcome) = refusal_outcome(&s, rid, chat, &intent) {
+                return Err(outcome);
+            }
             if let Some(existing) = s.runs.get(rid)
                 && (existing.get("tool_binding").cloned().unwrap_or(Value::Null)
                     != serde_json::to_value(&tool_binding).map_err(fail)?
@@ -1808,7 +1854,6 @@ impl AcpSessions {
                 Ok(spawned) => spawned,
                 Err(error) => {
                     if let Some((code, roles)) = crate::offline_acp_process::gate_refusal(&error) {
-                        let intent = intent_digest(text, model_id, tool_id, &skill_metadata);
                         self.record_runtime_refusal(chat, rid, &intent, code, roles)
                             .await?;
                         return Err(code.into());
@@ -2190,7 +2235,7 @@ impl AcpSessions {
             let cold_recovery = cold.as_ref().map_or(Value::Null, |(generation, _)| {
                 json!({"from_generation":generation["generation"],"from_run":generation["run_id"],"identity_digest":generation["identity_digest"]})
             });
-            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null,"runtime":process.runtime.clone(),"dispatch":"none"}));
+            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null,"runtime":self.runtime_snapshot(&process.runtime),"dispatch":"none"}));
             self.save(&s)?;
         }
         if let Some(lab) = &lab
@@ -2510,11 +2555,22 @@ impl AcpSessions {
         if chat.is_empty() || chat.len() > 128 || !valid_id(rid) {
             return Err("invalid input".into());
         }
-        let host = json!({"sha256":self.host_sha256,"contract":"openbox.offline.capabilities.v1"});
-        // The same values the instance capability answers report.
-        let capabilities = json!({"pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":if self.cold_resume_supported() { 1 } else { 0 },"question":self.supports_questions()});
         let s = self.state.lock().await;
-        Ok(runtime_answer(&s, rid, chat, &host, &capabilities))
+        Ok(runtime_answer(&s, rid, chat))
+    }
+    /// Identity persisted with a run at admission: the spawned process's
+    /// verified runtime plus this Host's digest and instance capabilities, so
+    /// a later Host answers with the original snapshot, never its own.
+    fn runtime_snapshot(&self, runtime: &Value) -> Value {
+        if !runtime.is_object() {
+            return Value::Null;
+        }
+        let mut snapshot = runtime.clone();
+        snapshot["host"] =
+            json!({"sha256":self.host_sha256,"contract":"openbox.offline.capabilities.v1"});
+        // The same values the instance capability answers report.
+        snapshot["capabilities"] = json!({"pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":if self.cold_resume_supported() { 1 } else { 0 },"question":self.supports_questions()});
+        snapshot
     }
     pub async fn poll(&self, rid: &str, chat: &str) -> Result<Value, String> {
         let mut out = self.poll_inner(rid, chat).await?;
@@ -3923,105 +3979,168 @@ mod cold_recovery_tests {
     #[test]
     fn runtime_answer_separates_identity_from_dispatch() {
         let mut s = state();
-        let host = json!({"sha256":"h","contract":"openbox.offline.capabilities.v1"});
-        let caps = json!({"pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":0,"question":true});
         let rid = "a".repeat(32);
-        let runtime = json!({"engine":"codex","components":[],"protocol":{"acp":1},"agent":{"name":"n","version":"v"},"verified_at_unix_ms":1});
+        let host = json!({"sha256":"h-at-admission","contract":"openbox.offline.capabilities.v1"});
+        let caps = json!({"pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":0,"question":true});
+        let runtime = json!({"engine":"codex","components":[],"protocol":{"acp":1},"agent":{"name":"n","version":"v"},"verified_at_unix_ms":1,"host":host,"capabilities":caps});
         for (dispatch, expect) in [
             ("none", "none"),
             ("unknown", "unknown"),
             ("observed", "observed"),
         ] {
-            s.runs.insert(
-                rid.clone(),
-                json!({"chat_id":"c","runtime":runtime,"dispatch":dispatch,"effective_config":{"mode":"read-only"}}),
-            );
-            let v = runtime_answer(&s, &rid, "c", &host, &caps);
+            s.runs.insert(rid.clone(), json!({"chat_id":"c","runtime":runtime,"dispatch":dispatch,"effective_config":{"mode":"read-only"}}));
+            let v = runtime_answer(&s, &rid, "c");
             assert_eq!(v["record"], "found");
             assert_eq!(v["identity"]["status"], "verified");
             assert_eq!(v["dispatch"]["status"], expect);
+            // The snapshot persisted at admission, not the answering Host's.
             assert_eq!(v["identity"]["host"], host);
-            assert_eq!(v["identity"]["effective"]["mode"], "read-only");
             assert_eq!(v["identity"]["capabilities"], caps);
+            assert_eq!(v["identity"]["effective"]["mode"], "read-only");
         }
-        // A record from before the field existed proves neither identity nor dispatch.
+        // Older records without the full admission snapshot cannot be confirmed.
+        let mut partial = runtime.clone();
+        partial.as_object_mut().unwrap().remove("host");
+        s.runs.insert(
+            rid.clone(),
+            json!({"chat_id":"c","runtime":partial,"dispatch":"observed"}),
+        );
+        assert_eq!(
+            runtime_answer(&s, &rid, "c")["identity"]["status"],
+            "unconfirmed"
+        );
         s.runs.insert(rid.clone(), json!({"chat_id":"c"}));
-        let v = runtime_answer(&s, &rid, "c", &host, &caps);
+        let v = runtime_answer(&s, &rid, "c");
         assert_eq!(v["identity"]["status"], "unconfirmed");
         assert_eq!(v["dispatch"]["status"], "unknown");
         // A foreign chat never sees the record.
-        assert_eq!(
-            runtime_answer(&s, &rid, "other", &host, &caps)["record"],
-            "not_found"
+        assert_eq!(runtime_answer(&s, &rid, "other")["record"], "not_found");
+        assert!(runtime_answer(&s, &rid, "other").get("identity").is_none());
+    }
+    #[test]
+    fn gate_refusal_keeps_its_run_id_and_full_binding() {
+        let mut s = state();
+        let rid = "b".repeat(32);
+        let binding = json!({"schema":"openbox.tools.binding.v2","scope_digest":"s1"});
+        let attachments = json!([{"sha256":"x"}]);
+        let base = || {
+            (
+                json!(null),
+                binding.clone(),
+                Some("high"),
+                attachments.clone(),
+            )
+        };
+        let digest =
+            |text: &str,
+             model: Option<&str>,
+             tool: Option<&str>,
+             skill: &Value,
+             tb: &Value,
+             effort: Option<&str>,
+             att: &Value| { intent_digest(text, model, tool, skill, tb, effort, att) };
+        let (skill, tb, effort, att) = base();
+        let original = digest(
+            "hi",
+            Some("m"),
+            Some("__generic__"),
+            &skill,
+            &tb,
+            effort,
+            &att,
         );
-        assert!(
-            runtime_answer(&s, &rid, "other", &host, &caps)
-                .get("identity")
-                .is_none()
-        );
-        // Gate refusal: refused identity, provably no dispatch.
-        let refused = "b".repeat(32);
-        let r = json!({"chat_id":"c","code":crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH,"engine":"claude","mismatched_roles":["adapter"],"checked_at_unix_ms":2,"intent_sha256":intent_digest("hi", None, None, &Value::Null)});
+        let r = json!({"chat_id":"c","intent_sha256":original,"code":crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH,"engine":"claude","mismatched_roles":["adapter"],"checked_at_unix_ms":2});
         assert!(valid_runtime_refusal(&r));
-        s.runtime_refusals.insert(refused.clone(), r);
-        let v = runtime_answer(&s, &refused, "c", &host, &caps);
+        s.runtime_refusals.insert(rid.clone(), r);
+        let v = runtime_answer(&s, &rid, "c");
         assert_eq!(v["identity"]["status"], "refused");
         assert_eq!(v["dispatch"]["status"], "none");
+        // Same request: the original refusal, even after the assets are fixed.
         assert_eq!(
-            runtime_answer(&s, &"c".repeat(32), "c", &host, &caps)["record"],
+            refusal_outcome(&s, &rid, "c", &original).as_deref(),
+            Some(crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH)
+        );
+        // Changing any bound field is a conflict.
+        let changed = [
+            digest(
+                "other",
+                Some("m"),
+                Some("__generic__"),
+                &skill,
+                &tb,
+                effort,
+                &att,
+            ),
+            digest(
+                "hi",
+                Some("m2"),
+                Some("__generic__"),
+                &skill,
+                &tb,
+                effort,
+                &att,
+            ),
+            digest("hi", Some("m"), None, &skill, &tb, effort, &att),
+            digest(
+                "hi",
+                Some("m"),
+                Some("__generic__"),
+                &json!({"name":"s"}),
+                &tb,
+                effort,
+                &att,
+            ),
+            digest(
+                "hi",
+                Some("m"),
+                Some("__generic__"),
+                &skill,
+                &json!({"schema":"openbox.tools.binding.v2","scope_digest":"s2"}),
+                effort,
+                &att,
+            ),
+            digest(
+                "hi",
+                Some("m"),
+                Some("__generic__"),
+                &skill,
+                &tb,
+                Some("low"),
+                &att,
+            ),
+            digest(
+                "hi",
+                Some("m"),
+                Some("__generic__"),
+                &skill,
+                &tb,
+                effort,
+                &json!([]),
+            ),
+        ];
+        for intent in changed {
+            assert_ne!(intent, original);
+            assert_eq!(
+                refusal_outcome(&s, &rid, "c", &intent).as_deref(),
+                Some("run identity conflict")
+            );
+        }
+        assert_eq!(
+            refusal_outcome(&s, &rid, "d", &original).as_deref(),
+            Some("run identity conflict")
+        );
+        assert!(refusal_outcome(&s, &"c".repeat(32), "c", &original).is_none());
+        assert!(s.runtime_refusals.contains_key(&rid));
+        assert_eq!(
+            runtime_answer(&s, &"c".repeat(32), "c")["record"],
             "not_found"
         );
-        let mut extra = s.runtime_refusals[&refused].clone();
+        let mut extra = s.runtime_refusals[&rid].clone();
         extra["sha256"] = json!("x");
         assert!(!valid_runtime_refusal(&extra));
-        let mut bad_role = s.runtime_refusals[&refused].clone();
+        let mut bad_role = s.runtime_refusals[&rid].clone();
         bad_role["mismatched_roles"] = json!(["../x"]);
         assert!(!valid_runtime_refusal(&bad_role));
-        // The refusal is the original outcome of this run ID.
-        s.threads.insert("c".into(), "session".into());
-        assert_eq!(
-            admit_start(
-                &s,
-                true,
-                false,
-                "c",
-                "hi",
-                &refused,
-                None,
-                None,
-                &Value::Null
-            ),
-            Err(crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH.to_owned())
-        );
-        assert_eq!(
-            admit_start(
-                &s,
-                true,
-                false,
-                "c",
-                "other",
-                &refused,
-                None,
-                None,
-                &Value::Null
-            ),
-            Err("run identity conflict".to_owned())
-        );
-        assert_eq!(
-            admit_start(
-                &s,
-                true,
-                false,
-                "d",
-                "hi",
-                &refused,
-                None,
-                None,
-                &Value::Null
-            ),
-            Err("run identity conflict".to_owned())
-        );
-        assert!(s.runtime_refusals.contains_key(&refused));
     }
     #[test]
     fn dispatch_is_observed_only_on_the_correlated_response() {
