@@ -3144,6 +3144,22 @@ impl AcpSessions {
         // state lock is held so no fence can record the run in between.
         let (decision, owned) = {
             let state = self.state.lock().await;
+            // A run ID the journal binds to another chat (an adapter
+            // ownership or a recorded refusal, with no run record) is refused
+            // before the start registry is touched, so a foreign Stop cannot
+            // claim it.
+            let foreign = !state.runs.contains_key(rid)
+                && (state
+                    .unconfirmed_exits
+                    .iter()
+                    .any(|(c, owner)| string(owner, "run_id") == rid && c != chat)
+                    || state
+                        .runtime_refusals
+                        .get(rid)
+                        .is_some_and(|r| string(r, "chat_id") != chat));
+            if foreign {
+                return Err("run identity conflict".into());
+            }
             let owned = !state.runs.contains_key(rid)
                 && state
                     .unconfirmed_exits
@@ -5244,6 +5260,31 @@ mod dispatch_gate_fixture_tests {
             cold_resume: false,
         }
     }
+    /// Checks an H4 answer against the committed v1 sample of the same name
+    /// (release/h4-samples, read by the strict consumer test); only the
+    /// refusal timestamp may differ. With OPENBOX_H4_SAMPLES_DIR set, also
+    /// writes the answer there to refresh the samples.
+    fn dump_h4(name: &str, answer: &Value) {
+        let committed = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("release/h4-samples")
+            .join(format!("{name}.json"));
+        let mut expected: Value =
+            serde_json::from_str(&fs::read_to_string(committed).unwrap()).unwrap();
+        let mut actual = answer.clone();
+        for v in [&mut expected, &mut actual] {
+            if let Some(identity) = v.get_mut("identity").and_then(Value::as_object_mut) {
+                identity.remove("checked_at_unix_ms");
+            }
+        }
+        assert_eq!(actual, expected, "H4 sample {name} drifted");
+        if let Some(dir) = std::env::var_os("OPENBOX_H4_SAMPLES_DIR") {
+            fs::write(
+                Path::new(&dir).join(format!("{name}.json")),
+                serde_json::to_string_pretty(answer).unwrap() + "\n",
+            )
+            .unwrap();
+        }
+    }
     async fn builder_start(s: &Arc<AcpSessions>, rid: &str) -> Result<Value, String> {
         builder_start_with(s, rid, vec![]).await
     }
@@ -6087,6 +6128,41 @@ mod dispatch_gate_fixture_tests {
             s.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
             json!(rid)
         );
+        // H4: the refusal record answers found/refused, and the unconfirmed
+        // adapter exit is reported next to it.
+        let answer = s.runtime(&rid, "chat-t").await.unwrap();
+        assert_eq!(answer["record"], "found");
+        assert_eq!(answer["identity"]["status"], "refused");
+        assert_eq!(answer["process"], json!({"cleanup":"unconfirmed"}));
+        dump_h4("refused-cleanup-unconfirmed", &answer);
+        let plain = s.runtime(&"3d".repeat(16), "chat-t").await.unwrap();
+        assert_eq!(plain["record"], "not_found");
+        assert!(plain.get("process").is_none());
+        dump_h4("not-found", &plain);
+        let _ = s.shutdown().await;
+        drop(s);
+
+        // A start that fails on a journal write after spawning (no run and
+        // no refusal record) with its adapter exit unconfirmed: H4 answers
+        // not_found with process.cleanup unconfirmed. It does not say the
+        // adapter started or that a prompt was sent (none was).
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "3c".repeat(16);
+        inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+        inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
+        inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &rid).await.is_err());
+        let _ = s.shutdown().await;
+        drop(s);
+        let s = sessions_with(&f, true).await.expect("reopen");
+        let answer = s.runtime(&rid, "chat-t").await.unwrap();
+        assert_eq!(answer["record"], "not_found");
+        assert!(answer.get("identity").is_none() && answer.get("dispatch").is_none());
+        assert_eq!(answer["process"], json!({"cleanup":"unconfirmed"}));
+        assert_eq!(prompts(&f), 0);
+        dump_h4("not-found-cleanup-unconfirmed", &answer);
         let adapters = adapters_started(&f);
         assert_eq!(
             builder_start(&s, &"3f".repeat(16))
@@ -6256,6 +6332,21 @@ mod dispatch_gate_fixture_tests {
                 )
                 .unwrap();
                 let other = sessions_with(&g, true).await.expect("restart on journal");
+                assert_eq!(
+                    other.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+                    json!(b)
+                );
+                let answer = other.runtime(&b, "chat-t").await.unwrap();
+                assert_eq!(answer["identity"]["status"], "refused");
+                assert_eq!(answer["process"], json!({"cleanup":"unconfirmed"}));
+                // Another chat can neither read nor claim B's ownership; the
+                // original chat still reads unknown/unconfirmed.
+                assert!(other.runtime(&b, "chat-x").await.unwrap()["process"].is_null());
+                assert!(other.cancel("chat-x", &b).await.is_err());
+                assert_eq!(
+                    other.cancel("chat-t", &b).await.unwrap(),
+                    cancel_response("unknown", "unconfirmed", "unchanged")
+                );
                 assert_eq!(
                     other.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
                     json!(b)
