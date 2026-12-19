@@ -158,7 +158,21 @@ fn directory(path: &Path) -> Result<(), String> {
 }
 /// `verify`, but any failure (missing file, link, unreadable, wrong digest) is
 /// the stable identity-mismatch refusal naming only the role, never the bytes.
+#[cfg(test)]
+pub(crate) static TEST_PINS: std::sync::Mutex<Option<HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
 async fn verify_pinned(path: &Path, digest: &str, role: &str) -> Result<(), String> {
+    // Test target only: a local ACP stub is bound to an explicit test digest
+    // and still goes through the same asset check. Release builds never
+    // compile this and always use the pinned constants.
+    #[cfg(test)]
+    let test_digest = TEST_PINS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|pins| pins.get(role).cloned());
+    #[cfg(test)]
+    let digest = test_digest.as_deref().unwrap_or(digest);
     verify(path, digest)
         .await
         .map_err(|_| format!("{RUNTIME_IDENTITY_MISMATCH}:{role}"))

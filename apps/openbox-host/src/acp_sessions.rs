@@ -4543,3 +4543,184 @@ mod start_registry_tests {
         assert!(matches!(r.register("y", "a", false), Registered::Fresh(_)));
     }
 }
+
+/// Pre-dispatch gate driven through the production `AcpSessions::new` and
+/// `start()` with a local ACP stub bound to explicit test digests (test target
+/// only). Prompts are counted by the stub itself. These are fixture results,
+/// recorded separately from integration evidence on the pinned assets.
+#[cfg(test)]
+mod dispatch_gate_fixture_tests {
+    use super::*;
+    use crate::offline_acp_process::{
+        PROTOCOL_UNSUPPORTED, ProcessConfig, RUNTIME_IDENTITY_MISMATCH, TEST_PINS,
+    };
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        assets: PathBuf,
+        adapter_dir: PathBuf,
+    }
+    fn digest(path: &Path) -> String {
+        format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+    }
+    fn fixture(mode: &str) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("profile");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let assets = base.join("assets");
+        let adapter_dir = assets.join("claude-v0.113.0");
+        fs::create_dir_all(&adapter_dir).unwrap();
+        let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_acp_adapter.py");
+        let adapter = adapter_dir.join("claude-agent-acp");
+        fs::copy(stub, &adapter).unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = adapter_dir.join("claude");
+        fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(adapter_dir.join("fake-mode"), mode).unwrap();
+        Fixture {
+            _dir: dir,
+            root,
+            assets,
+            adapter_dir,
+        }
+    }
+    fn pin(f: &Fixture, tamper_adapter: bool) {
+        let mut pins = HashMap::new();
+        let adapter = digest(&f.adapter_dir.join("claude-agent-acp"));
+        pins.insert(
+            "adapter".to_owned(),
+            if tamper_adapter {
+                "0".repeat(64)
+            } else {
+                adapter
+            },
+        );
+        pins.insert("cli".to_owned(), digest(&f.adapter_dir.join("claude")));
+        *TEST_PINS.lock().unwrap() = Some(pins);
+    }
+    fn config(f: &Fixture) -> SessionConfig {
+        SessionConfig {
+            process: ProcessConfig {
+                engine: "claude".into(),
+                assets: f.assets.clone(),
+                node: None,
+                private_root: f.root.clone(),
+                model_port: 0,
+                official: true,
+                official_chat: true,
+                pupu_chat: false,
+                owned_broker: false,
+            },
+            state_dir: f.root.join("chat-state"),
+            engine: "claude".into(),
+            mcp: PathBuf::new(),
+            vfkit: PathBuf::new(),
+            iso: PathBuf::new(),
+            official_chat: true,
+            pupu_chat: false,
+            chat_capabilities: false,
+            cold_resume: false,
+        }
+    }
+    fn prompts(f: &Fixture) -> usize {
+        fs::read_to_string(f.adapter_dir.join("prompts.log"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+    async fn sessions(f: &Fixture) -> Result<Arc<AcpSessions>, String> {
+        fs::create_dir_all(f.root.join("chat-state")).unwrap();
+        fs::set_permissions(f.root.join("chat-state"), fs::Permissions::from_mode(0o700)).unwrap();
+        AcpSessions::new(config(f)).await
+    }
+    async fn start(s: &Arc<AcpSessions>, rid: &str) -> Result<Value, String> {
+        s.start("chat-1", "hello", rid, None, None, None, None, None, vec![])
+            .await
+    }
+
+    // One test: the digest override is process-global.
+    #[tokio::test]
+    async fn gate_refuses_before_any_native_prompt() {
+        // O1 (fixture): adapter bytes differ from the pin.
+        let f = fixture("ok");
+        pin(&f, true);
+        let error = sessions(&f).await.err().expect("refused");
+        assert_eq!(error, format!("{RUNTIME_IDENTITY_MISMATCH}:adapter"));
+        assert_eq!(prompts(&f), 0);
+
+        // O3 (fixture): unsupported ACP protocol at initialize.
+        let f = fixture("protocol-v2");
+        pin(&f, false);
+        let error = sessions(&f).await.err().expect("refused");
+        assert!(error.starts_with(PROTOCOL_UNSUPPORTED), "{error}");
+        assert_eq!(prompts(&f), 0);
+
+        // O4 (fixture): the effective mode cannot be established.
+        let f = fixture("mode-refused");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let rid = "4".repeat(32);
+        assert_eq!(
+            start(&s, &rid).await,
+            Err("OPENBOX_MODE_UNAVAILABLE".into())
+        );
+        assert_eq!(
+            start(&s, &rid).await,
+            Err("OPENBOX_MODE_UNAVAILABLE".into())
+        );
+        assert_eq!(prompts(&f), 0);
+        assert_eq!(
+            s.runtime(&rid, "chat-1").await.unwrap()["record"],
+            "not_found"
+        );
+        let _ = s.shutdown().await;
+
+        // Positive control and dispatch evidence.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let rid = "5".repeat(32);
+        start(&s, &rid).await.expect("started");
+        let mut answer = Value::Null;
+        for _ in 0..100 {
+            answer = s.runtime(&rid, "chat-1").await.unwrap();
+            if answer["dispatch"]["status"] == "observed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(answer["identity"]["status"], "verified", "{answer}");
+        assert_eq!(answer["dispatch"]["status"], "observed", "{answer}");
+        assert_eq!(
+            answer["identity"]["host"]["contract"],
+            "openbox.offline.capabilities.v1"
+        );
+        assert_eq!(prompts(&f), 1);
+        let _ = s.shutdown().await;
+
+        // Written to the adapter but never answered: dispatch stays unknown.
+        let f = fixture("prompt-no-answer");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let rid = "6".repeat(32);
+        start(&s, &rid).await.expect("started");
+        for _ in 0..100 {
+            if prompts(&f) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(prompts(&f), 1);
+        let answer = s.runtime(&rid, "chat-1").await.unwrap();
+        assert_eq!(answer["identity"]["status"], "verified");
+        assert_eq!(answer["dispatch"]["status"], "unknown", "{answer}");
+        let _ = s.shutdown().await;
+        *TEST_PINS.lock().unwrap() = None;
+    }
+}
