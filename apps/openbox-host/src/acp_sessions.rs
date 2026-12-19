@@ -1824,6 +1824,8 @@ impl AcpSessions {
         let mut cancel_wait = cancelled_rx;
         let existed = self.generic_processes.lock().await.contains_key(chat);
         let had_thread = self.state.lock().await.threads.contains_key(chat);
+        #[cfg(test)]
+        test_pause("after_slot_snapshot", rid).await;
         // Stop before the dispatch fence drops the start at its current await
         // (process spawn, session/load or a config RPC). A dropped owned
         // process kills its process group; it is verified below.
@@ -1848,7 +1850,10 @@ impl AcpSessions {
             .get(chat)
             .is_some_and(|(run, _, _)| run == rid);
         let mut cleanup = Ok(());
-        if result.is_err() && !existed {
+        // Clean up by the run's own process ownership at failure time, not
+        // by the slot snapshot taken before admission: another run's process
+        // may have exited in between and this run may own the slot now.
+        if result.is_err() && (had_slot || !existed) {
             if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
                 lab.finish().await;
             }
@@ -2145,9 +2150,23 @@ impl AcpSessions {
                 // write does not land, nothing is spawned.
                 s.unconfirmed_exits
                     .insert(chat.to_owned(), json!({"run_id":rid,"pgid":null}));
-                if let Err(Commit::NotWritten(error)) = self.commit(&s, "spawn_claim") {
-                    s.unconfirmed_exits.remove(chat);
-                    return Err(error);
+                match self.commit(&s, "spawn_claim") {
+                    Ok(()) => {}
+                    Err(Commit::NotWritten(error)) => {
+                        s.unconfirmed_exits.remove(chat);
+                        return Err(error);
+                    }
+                    Err(Commit::Uncertain(error)) => {
+                        // The claim may or may not survive a restart: spawn
+                        // nothing, and take the claim back only if that
+                        // write is confirmed; otherwise keep it.
+                        s.unconfirmed_exits.remove(chat);
+                        if self.commit(&s, "spawn_unclaim").is_err() {
+                            s.unconfirmed_exits
+                                .insert(chat.to_owned(), json!({"run_id":rid,"pgid":null}));
+                        }
+                        return Err(error);
+                    }
                 }
             }
             let mut process_config = self.process_config.clone();
@@ -2803,6 +2822,8 @@ impl AcpSessions {
                 rid: &rid,
                 lock: &run_lock,
             };
+            #[cfg(test)]
+            test_pause("task_before_cleanup", &rid).await;
             let _stop_guard = match stop_guard {
                 Some(guard) => guard,
                 None => run_lock.clone().lock_owned().await,
@@ -6021,10 +6042,24 @@ mod dispatch_gate_fixture_tests {
         pin(&f, false);
         let s = sessions_with(&f, true).await.expect("gate passes");
         let adapters = adapters_started(&f);
-        inject_save_fault(&state_root(&f), "spawn_claim", SaveFault::BeforeReplace);
-        assert!(builder_start(&s, &"4e".repeat(16)).await.is_err());
-        assert_eq!(adapters_started(&f), adapters);
-        assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+        // Not written, or replaced without a confirmed sync: either way no
+        // adapter starts, and the claim is taken back on a confirmed write.
+        for fault in [SaveFault::BeforeReplace, SaveFault::AfterReplace] {
+            inject_save_fault(&state_root(&f), "spawn_claim", fault);
+            assert!(builder_start(&s, &"4e".repeat(16)).await.is_err());
+            assert_eq!(adapters_started(&f), adapters, "{fault:?}");
+            assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+            let journal: Value = serde_json::from_str(
+                &fs::read_to_string(state_root(&f).join("state.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                journal["unconfirmed_exits"]
+                    .as_object()
+                    .is_none_or(|o| o.is_empty()),
+                "{fault:?} {journal}"
+            );
+        }
         // A normal Builder run releases its ownership once its exit is confirmed.
         let rid = "4f".repeat(16);
         builder_start(&s, &rid).await.expect("started");
@@ -6037,6 +6072,68 @@ mod dispatch_gate_fixture_tests {
         }
         assert!(s.state.lock().await.unconfirmed_exits.is_empty());
         let _ = s.shutdown().await;
+
+        // Run A still holds the chat's slot when run B takes its snapshot; A
+        // exits before B is admitted, so B spawns and owns the slot. B then
+        // fails in configuration: it is cleaned up by its own ownership and
+        // releases its claim only on a confirmed exit.
+        for unconfirmed in [false, true] {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let (a, b, c) = ("5a".repeat(16), "5b".repeat(16), "5c".repeat(16));
+            let (a_reached, a_resume) = pause_at("task_before_cleanup", &a);
+            builder_start(&s, &a).await.expect("run A");
+            a_reached.await.unwrap();
+            assert!(s.generic_processes.lock().await.contains_key("chat-t"));
+            let (b_reached, b_resume) = pause_at("after_slot_snapshot", &b);
+            let run_b = {
+                let s = s.clone();
+                let b = b.clone();
+                tokio::spawn(async move { builder_start(&s, &b).await })
+            };
+            b_reached.await.unwrap();
+            a_resume.send(()).unwrap();
+            for _ in 0..100 {
+                if !s.generic_processes.lock().await.contains_key("chat-t")
+                    && s.state.lock().await.runs[&a]["state"] == "completed"
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            fs::write(f.adapter_dir.join("fake-mode"), "mode-refused").unwrap();
+            if unconfirmed {
+                inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+            }
+            b_resume.send(()).unwrap();
+            assert!(run_b.await.unwrap().is_err());
+            assert!(!s.generic_processes.lock().await.contains_key("chat-t"));
+            let owner = s
+                .state
+                .lock()
+                .await
+                .unconfirmed_exits
+                .get("chat-t")
+                .cloned();
+            if !unconfirmed {
+                assert!(owner.is_none(), "{owner:?}");
+                let _ = s.shutdown().await;
+                continue;
+            }
+            assert_eq!(owner.unwrap()["run_id"], json!(b));
+            let _ = s.shutdown().await;
+            drop(s);
+            fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+            let s = sessions_with(&f, true).await.expect("restart");
+            let adapters = adapters_started(&f);
+            assert_eq!(
+                builder_start(&s, &c).await.expect_err("still owned by B"),
+                RESTART_REQUIRED
+            );
+            assert_eq!(adapters_started(&f), adapters);
+            let _ = s.shutdown().await;
+        }
 
         // Correlated receipt arrives and its save fails. Not written: stays
         // unknown here and after a restart. Replaced but not synced: observed
