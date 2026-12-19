@@ -752,6 +752,46 @@ enum SaveFault {
 #[cfg(test)]
 static SAVE_FAULTS: std::sync::Mutex<Vec<(PathBuf, String, SaveFault)>> =
     std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+type Pause = (
+    String,
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+#[cfg(test)]
+static TEST_PAUSES: std::sync::Mutex<Vec<Pause>> = std::sync::Mutex::new(Vec::new());
+/// Test target only: stop at `point` for run `rid` until the test resumes.
+#[cfg(test)]
+fn pause_at(
+    point: &str,
+    rid: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    TEST_PAUSES
+        .lock()
+        .unwrap()
+        .push((point.to_owned(), rid.to_owned(), reached_tx, resume_rx));
+    (reached_rx, resume_tx)
+}
+#[cfg(test)]
+async fn test_pause(point: &str, rid: &str) {
+    let pause = {
+        let mut pauses = TEST_PAUSES.lock().unwrap();
+        pauses
+            .iter()
+            .position(|(p, r, _, _)| p == point && r == rid)
+            .map(|i| pauses.remove(i))
+    };
+    if let Some((_, _, reached, resume)) = pause {
+        let _ = reached.send(());
+        let _ = resume.await;
+    }
+}
 /// Test target only: fail the next save with this label under this root.
 #[cfg(test)]
 fn inject_save_fault(root: &std::path::Path, label: &str, fault: SaveFault) {
@@ -1353,8 +1393,11 @@ impl AcpSessions {
             for (id, run) in &mut state.runs {
                 let chat = string(run, "chat_id");
                 let sid = string(run, "thread_id");
+                // A run that was never dispatched may keep the session it was
+                // admitted on after its chat moved to a fresh one.
+                let undispatched = string(run, "dispatch") == "none" && valid_session(sid);
                 if !valid_id(id)
-                    || state.threads.get(chat).map(String::as_str) != Some(sid)
+                    || (state.threads.get(chat).map(String::as_str) != Some(sid) && !undispatched)
                     || !matches!(
                         string(run, "state"),
                         "starting" | "running" | "approval" | "completed" | "failed" | "unknown"
@@ -1885,6 +1928,29 @@ impl AcpSessions {
                 return Ok(replay);
             }
         }
+        if tool_binding.is_some() {
+            // A Builder chat whose every run is confirmed never dispatched
+            // (dispatch `none`, settled) has an empty native session: nothing
+            // to resume, so a new run ID starts a fresh session instead of a
+            // rebind or a cold recovery. The earlier runs keep their own
+            // session ID, so their records still answer by run ID.
+            let mut s = self.state.lock().await;
+            let empty = s.threads.contains_key(chat)
+                && s.runs
+                    .values()
+                    .filter(|r| string(r, "chat_id") == chat)
+                    .all(|r| string(r, "dispatch") == "none" && string(r, "state") == "failed");
+            if empty {
+                s.threads.remove(chat);
+                s.generations.remove(chat);
+                s.thread_tools.remove(chat);
+                s.thread_models.remove(chat);
+                s.resumed.remove(chat);
+                s.options.remove(chat);
+                drop(s);
+                self.generic_sessions.lock().await.remove(chat);
+            }
+        }
         let rebind = tool_binding.is_some() && self.state.lock().await.threads.contains_key(chat);
         // A rebind whose chat is not owned by this Host instance is a cold
         // recovery: the native session was created by an earlier Host process.
@@ -2382,12 +2448,15 @@ impl AcpSessions {
             .entry(rid.to_owned())
             .or_default()
             .clone();
-        let stop_guard = run_lock.lock().await;
+        // Declared before the guard so the guard is released first.
         let stop_cleanup = CancelLockCleanup {
             locks: &self.cancel_locks,
             rid,
             lock: &run_lock,
         };
+        #[cfg(test)]
+        test_pause("before_write_ahead", rid).await;
+        let stop_guard = run_lock.clone().lock_owned().await;
         {
             let mut s = self.state.lock().await;
             let run = s.runs.get_mut(rid).expect("run saved");
@@ -2452,13 +2521,15 @@ impl AcpSessions {
                 }
                 let _ = self.save(&s);
                 drop(s);
-                drop(stop_cleanup);
                 drop(stop_guard);
+                drop(stop_cleanup);
                 return Err(error.message().to_owned());
             }
         }
+        // The guard stays held until the first prompt frame is written, so a
+        // Stop either wins before the write-ahead (and nothing is sent) or
+        // runs after the frame was handed to the adapter (effects unknown).
         drop(stop_cleanup);
-        drop(stop_guard);
         let has_images = attachment_prompt.iter().any(|part| part["type"] == "image");
         let mut prompt = vec![json!({"type":"text","text":text})];
         prompt.extend(attachment_prompt);
@@ -2517,9 +2588,27 @@ impl AcpSessions {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             });
-            let result = process
-                .request_prompt(json!({"sessionId":sid,"prompt":prompt}), waiting)
-                .await;
+            let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+            let prompt_request = process.request_prompt(
+                json!({"sessionId":sid,"prompt":prompt}),
+                waiting,
+                Some(written_tx),
+            );
+            tokio::pin!(prompt_request);
+            let mut stop_guard = Some(stop_guard);
+            let result = tokio::select! {
+                result = &mut prompt_request => result,
+                _ = written_rx => {
+                    stop_guard.take();
+                    prompt_request.await
+                }
+            };
+            drop(stop_guard);
+            drop(CancelLockCleanup {
+                locks: &me.cancel_locks,
+                rid: &rid,
+                lock: &run_lock,
+            });
             // Only the adapter's response to this exact request (correlated
             // by JSON-RPC id) confirms receipt. A local pipe write, a timeout
             // or a closed connection leaves dispatch `unknown`.
@@ -2885,7 +2974,11 @@ impl AcpSessions {
             run["approval"] = Value::Null;
             state.pending.remove(rid);
             state.questions.remove(rid);
-            self.save(&state)?;
+            // Even if this save fails, the Stop goes on: native cancel and
+            // process cleanup still run for this run ID, and the result below
+            // reports only what was actually confirmed. A retried Stop then
+            // returns that same result instead of `already_terminal`.
+            let _ = self.commit(&state, "stop");
             sid
         };
         let slot = {
@@ -2925,7 +3018,7 @@ impl AcpSessions {
         if let Some(run) = state.runs.get_mut(rid) {
             run["cancel_result"] = result.clone();
         }
-        self.save(&state)?;
+        let _ = self.commit(&state, "stop_result");
         Ok(result)
     }
     async fn poll_inner(&self, rid: &str, chat: &str) -> Result<Value, String> {
@@ -4839,6 +4932,25 @@ mod dispatch_gate_fixture_tests {
             cold_resume: false,
         }
     }
+    async fn builder_start(s: &Arc<AcpSessions>, rid: &str) -> Result<Value, String> {
+        let binding: crate::generic_broker::ToolBinding = serde_json::from_value(json!({
+            "schema":"openbox.tools.binding.v1","binding_id":format!("builder-{}", &rid[..8]),"revision":"r1",
+            "tools":[{"name":"read_file","description":"Read a file","inputSchema":{"type":"object"},"toolkit_id":"builder"}]
+        }))
+        .unwrap();
+        s.start(
+            "chat-t",
+            "hello",
+            rid,
+            None,
+            None,
+            None,
+            Some(binding),
+            None,
+            vec![],
+        )
+        .await
+    }
     fn state_root(f: &Fixture) -> PathBuf {
         f.root.join("chat-state")
     }
@@ -5201,6 +5313,95 @@ mod dispatch_gate_fixture_tests {
         assert_eq!(prompts(&f), 0);
         let _ = s.shutdown().await;
 
+        // Builder chat whose first run was confirmed undispatched (write-ahead
+        // not written): the run ID stays queryable and only replays, and a
+        // new run ID in the same chat runs once, before and after a restart.
+        for restart in [false, true] {
+            let f = fixture("ok");
+            pin(&f, false);
+            let mut s = sessions_with(&f, true).await.expect("gate passes");
+            let (first, next) = ("1".repeat(32), "2".repeat(32));
+            inject_save_fault(&state_root(&f), "write_ahead", SaveFault::BeforeReplace);
+            assert!(builder_start(&s, &first).await.is_err());
+            if restart {
+                let _ = s.shutdown().await;
+                drop(s);
+                s = sessions_with(&f, true).await.expect("restart");
+            }
+            let answer = s.runtime(&first, "chat-t").await.unwrap();
+            assert_eq!(answer["record"], "found", "{restart} {answer}");
+            assert_eq!(answer["dispatch"]["status"], "none");
+            let _ = builder_start(&s, &first).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(prompts(&f), 0, "{restart}");
+            builder_start(&s, &next)
+                .await
+                .expect("new run in the same chat");
+            for _ in 0..100 {
+                if prompts(&f) == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(prompts(&f), 1, "{restart}");
+            let _ = s.shutdown().await;
+            drop(s);
+            // Both records still load and answer by their own run ID.
+            let s = sessions_with(&f, true).await.expect("reload");
+            assert_eq!(
+                s.runtime(&first, "chat-t").await.unwrap()["dispatch"]["status"],
+                "none"
+            );
+            assert_eq!(s.runtime(&next, "chat-t").await.unwrap()["record"], "found");
+            let _ = s.shutdown().await;
+        }
+
+        // Stop wins before the first prompt frame: nothing is sent, and the
+        // run's own adapter process is confirmed gone.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "3".repeat(32);
+        let (reached, resume) = pause_at("before_write_ahead", &rid);
+        let starter = {
+            let s = s.clone();
+            let rid = rid.clone();
+            tokio::spawn(async move { builder_start(&s, &rid).await })
+        };
+        reached.await.unwrap();
+        let stopped = s.cancel("chat-t", &rid).await.unwrap();
+        assert_eq!(stopped["cleanup"], "confirmed", "{stopped}");
+        resume.send(()).unwrap();
+        let _ = starter.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(prompts(&f), 0);
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        let _ = s.shutdown().await;
+
+        // Stop's own save fails: cancel and cleanup still run for the run ID,
+        // the prompt was written so effects stay unknown, and a retried Stop
+        // returns the same result instead of already_terminal.
+        let f = fixture("prompt-no-answer");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "4".repeat(32);
+        builder_start(&s, &rid).await.expect("started");
+        for _ in 0..100 {
+            if prompts(&f) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(prompts(&f), 1);
+        inject_save_fault(&state_root(&f), "stop", SaveFault::BeforeReplace);
+        let stopped = s.cancel("chat-t", &rid).await.unwrap();
+        assert_eq!(
+            stopped,
+            cancel_response("cancelled", "confirmed", "unknown")
+        );
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        let _ = s.shutdown().await;
+
         // Correlated receipt arrives and its save fails. Not written: stays
         // unknown here and after a restart. Replaced but not synced: observed
         // here and after a restart, also when the next save (the run's
@@ -5379,6 +5580,7 @@ mod dispatch_gate_fixture_tests {
         let _ = s.shutdown().await;
         // Every injected save fault was reached by its entry point.
         assert!(SAVE_FAULTS.lock().unwrap().is_empty());
+        assert!(TEST_PAUSES.lock().unwrap().is_empty());
         *TEST_PINS.lock().unwrap() = None;
     }
 }

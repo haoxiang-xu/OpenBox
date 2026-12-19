@@ -613,18 +613,24 @@ impl Process {
             json!({"sessionId":session_id,"configId":config_id,"value":value}),
             true,
             None,
+            None,
         )
         .await
     }
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.request_inner(method, params, false, None).await
+        self.request_inner(method, params, false, None, None).await
     }
+    /// Sends `session/prompt`. `written` fires once the frame has been handed
+    /// to the adapter's stdin (or the write failed). It only marks the end of
+    /// the window in which a Stop can still prevent the write; it is never
+    /// evidence that the adapter received the prompt.
     pub async fn request_prompt(
         &self,
         params: Value,
         waiting: Arc<AtomicBool>,
+        written: Option<oneshot::Sender<()>>,
     ) -> Result<Value, String> {
-        self.request_inner("session/prompt", params, false, Some(waiting))
+        self.request_inner("session/prompt", params, false, Some(waiting), written)
             .await
     }
     pub async fn cancel_session(&self, session_id: &str) -> Result<(), String> {
@@ -639,6 +645,7 @@ impl Process {
         params: Value,
         metadata_model: bool,
         waiting: Option<Arc<AtomicBool>>,
+        written: Option<oneshot::Sender<()>>,
     ) -> Result<Value, String> {
         if self.official
             && !self.official_chat
@@ -653,10 +660,13 @@ impl Process {
         }
         let (tx, mut rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
-        if let Err(e) = self
+        let sent = self
             .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await
-        {
+            .await;
+        if let Some(written) = written {
+            let _ = written.send(());
+        }
+        if let Err(e) = sent {
             self.pending.lock().await.remove(&id);
             return Err(e);
         }
