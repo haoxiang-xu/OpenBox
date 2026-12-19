@@ -12,5 +12,6 @@ interactive_wait_acp_offline.py
 pupu_chat_acp_offline.py
 question_acp_offline.py
 question_tool_acp_offline.py
+runtime_identity_acp_offline.py
 skill_bundle_acp_offline.py
 skill_script_acp_offline.py
