@@ -944,6 +944,19 @@ fn runtime_answer(s: &State, rid: &str, chat: &str) -> Value {
     }
     out
 }
+/// The journal binds this run ID, with no run record, to another chat: an
+/// adapter ownership or a recorded refusal. Start and Stop refuse it before
+/// touching the start registry.
+fn journal_binds_elsewhere(s: &State, rid: &str, chat: &str) -> bool {
+    !s.runs.contains_key(rid)
+        && (s
+            .unconfirmed_exits
+            .iter()
+            .any(|(c, owner)| string(owner, "run_id") == rid && c != chat)
+            || s.runtime_refusals
+                .get(rid)
+                .is_some_and(|r| string(r, "chat_id") != chat))
+}
 /// This run ID started an adapter for the chat whose exit is not confirmed.
 fn owns_unconfirmed_exit(s: &State, rid: &str, chat: &str) -> bool {
     s.unconfirmed_exits
@@ -1493,6 +1506,24 @@ impl AcpSessions {
             }) {
                 return Err(fail("invalid unconfirmed exit"));
             }
+            // One owner per run ID, and never a run ID the journal binds to
+            // another chat through a run or a refusal.
+            let mut owners = HashSet::new();
+            for (chat, owner) in &state.unconfirmed_exits {
+                let id = string(owner, "run_id");
+                if !owners.insert(id.to_owned())
+                    || state
+                        .runs
+                        .get(id)
+                        .is_some_and(|r| string(r, "chat_id") != chat)
+                    || state
+                        .runtime_refusals
+                        .get(id)
+                        .is_some_and(|r| string(r, "chat_id") != chat)
+                {
+                    return Err(fail("conflicting unconfirmed exit"));
+                }
+            }
             // An owner whose process group is confirmed gone (ESRCH) is
             // released; any other stays and keeps the chat from spawning.
             state.unconfirmed_exits.retain(|_, owner| {
@@ -1713,6 +1744,9 @@ impl AcpSessions {
             }
             let registration = {
                 let state = self.state.lock().await;
+                if journal_binds_elsewhere(&state, rid, chat) {
+                    return Err("run identity conflict".into());
+                }
                 self.starts
                     .register(rid, chat, state.runs.contains_key(rid))
             };
@@ -3148,16 +3182,7 @@ impl AcpSessions {
             // ownership or a recorded refusal, with no run record) is refused
             // before the start registry is touched, so a foreign Stop cannot
             // claim it.
-            let foreign = !state.runs.contains_key(rid)
-                && (state
-                    .unconfirmed_exits
-                    .iter()
-                    .any(|(c, owner)| string(owner, "run_id") == rid && c != chat)
-                    || state
-                        .runtime_refusals
-                        .get(rid)
-                        .is_some_and(|r| string(r, "chat_id") != chat));
-            if foreign {
+            if journal_binds_elsewhere(&state, rid, chat) {
                 return Err("run identity conflict".into());
             }
             let owned = !state.runs.contains_key(rid)
@@ -6163,6 +6188,30 @@ mod dispatch_gate_fixture_tests {
         assert_eq!(answer["process"], json!({"cleanup":"unconfirmed"}));
         assert_eq!(prompts(&f), 0);
         dump_h4("not-found-cleanup-unconfirmed", &answer);
+        // Only the adapter ownership binds this run ID (no run, no refusal):
+        // another chat can neither start nor stop it, and the original chat
+        // still reads and stops it as unconfirmed.
+        let adapters = adapters_started(&f);
+        assert_eq!(
+            builder_start_in(&s, "chat-x", &rid, vec![])
+                .await
+                .expect_err("another chat cannot take the run ID"),
+            "run identity conflict"
+        );
+        assert!(s.cancel("chat-x", &rid).await.is_err());
+        assert_eq!(adapters_started(&f), adapters);
+        assert_eq!(
+            s.runtime(&rid, "chat-t").await.unwrap()["process"]["cleanup"],
+            "unconfirmed"
+        );
+        assert_eq!(
+            s.cancel("chat-t", &rid).await.unwrap(),
+            cancel_response("unknown", "unconfirmed", "unchanged")
+        );
+        assert_eq!(
+            s.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+            json!(rid)
+        );
         let adapters = adapters_started(&f);
         assert_eq!(
             builder_start(&s, &"3f".repeat(16))
@@ -6342,6 +6391,10 @@ mod dispatch_gate_fixture_tests {
                 // Another chat can neither read nor claim B's ownership; the
                 // original chat still reads unknown/unconfirmed.
                 assert!(other.runtime(&b, "chat-x").await.unwrap()["process"].is_null());
+                let refused = builder_start_in(&other, "chat-x", &b, vec![])
+                    .await
+                    .expect_err("another chat cannot start B's run ID");
+                assert_eq!(refused, "run identity conflict");
                 assert!(other.cancel("chat-x", &b).await.is_err());
                 assert_eq!(
                     other.cancel("chat-t", &b).await.unwrap(),
@@ -6351,6 +6404,10 @@ mod dispatch_gate_fixture_tests {
                     other.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
                     json!(b)
                 );
+                assert_eq!(
+                    other.runtime(&b, "chat-t").await.unwrap()["process"]["cleanup"],
+                    "unconfirmed"
+                );
                 let adapters = adapters_started(&g);
                 assert_eq!(
                     builder_start(&other, &c)
@@ -6359,6 +6416,25 @@ mod dispatch_gate_fixture_tests {
                     RESTART_REQUIRED
                 );
                 assert_eq!(adapters_started(&g), adapters);
+                let _ = other.shutdown().await;
+                drop(other);
+                // A journal whose ownership conflicts is refused at load: the
+                // same run ID owned in two chats, or bound to another chat
+                // by a refusal record.
+                let path = state_root(&g).join("state.json");
+                let good = fs::read_to_string(&path).unwrap();
+                let mut twice: Value = serde_json::from_str(&good).unwrap();
+                twice["unconfirmed_exits"]["chat-x"] = twice["unconfirmed_exits"]["chat-t"].clone();
+                fs::write(&path, twice.to_string()).unwrap();
+                assert!(sessions_with(&g, true).await.is_err());
+                let mut moved: Value = serde_json::from_str(&good).unwrap();
+                moved["runtime_refusals"][&b]["chat_id"] = json!("chat-x");
+                fs::write(&path, moved.to_string()).unwrap();
+                assert!(sessions_with(&g, true).await.is_err());
+                fs::write(&path, &good).unwrap();
+                let other = sessions_with(&g, true)
+                    .await
+                    .expect("consistent journal loads");
                 let _ = other.shutdown().await;
             }
             finish.send(()).unwrap();

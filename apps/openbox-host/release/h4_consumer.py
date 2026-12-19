@@ -6,10 +6,10 @@ missing field. It returns what a caller may conclude, and nothing more:
 - `record`: "found" or "not_found";
 - `identity`: "verified", "refused", "unconfirmed" or None;
 - `dispatch`: "observed", "none", "unknown" or None;
-- `adapter_cleanup_unconfirmed`: the original run ID started an adapter for
-  this chat whose exit is not confirmed yet. It says nothing about whether
-  the adapter really started work or whether a prompt was sent: only
-  `dispatch` speaks about the prompt.
+- `adapter_cleanup_unconfirmed`: the original run ID still holds this
+  chat's adapter ownership and the exit is not confirmed. The ownership is
+  written before the spawn, so this does not prove an adapter was started,
+  and it says nothing about the prompt: only `dispatch` does.
 """
 import re
 
