@@ -556,6 +556,11 @@ impl Drop for CancelLockCleanup<'_> {
     }
 }
 /// Wait until a process group no longer exists (ESRCH), for at most 5 s.
+/// One immediate check that a process group no longer exists.
+fn process_group_absent(pgid: u32) -> bool {
+    let result = unsafe { libc::kill(-(pgid as i32), 0) };
+    result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
 async fn process_group_gone(pgid: u32) -> bool {
     for _ in 0..100 {
         let alive = unsafe { libc::kill(-(pgid as i32), 0) } == 0
@@ -596,10 +601,10 @@ struct State {
     /// Starts refused by the pre-dispatch gate before a run record existed
     /// (plan H3). Read by the runtime identity answer; never dispatched.
     runtime_refusals: HashMap<String, Value>,
-    /// Chats whose Builder adapter failed before any run record existed and
-    /// whose exit was never confirmed: chat -> the run ID that owned it. No
-    /// further adapter is spawned for such a chat.
-    unconfirmed_exits: HashMap<String, String>,
+    /// Builder adapter ownership, written before the adapter is spawned and
+    /// removed only once its exit is confirmed: chat -> {"run_id", "pgid"}.
+    /// While a chat has an entry, no further adapter is spawned for it.
+    unconfirmed_exits: HashMap<String, Value>,
     next_seq: u64,
 }
 fn fail(s: impl ToString) -> String {
@@ -1462,13 +1467,21 @@ impl AcpSessions {
             state.unconfirmed_exits =
                 serde_json::from_value(v.get("unconfirmed_exits").cloned().unwrap_or(json!({})))
                     .map_err(fail)?;
-            if state
-                .unconfirmed_exits
-                .iter()
-                .any(|(chat, id)| chat.is_empty() || chat.len() > 128 || !valid_id(id))
-            {
+            if state.unconfirmed_exits.iter().any(|(chat, owner)| {
+                chat.is_empty()
+                    || chat.len() > 128
+                    || !valid_id(string(owner, "run_id"))
+                    || !(owner["pgid"].is_null() || owner["pgid"].as_u64().is_some_and(|p| p > 1))
+            }) {
                 return Err(fail("invalid unconfirmed exit"));
             }
+            // An owner whose process group is confirmed gone (ESRCH) is
+            // released; any other stays and keeps the chat from spawning.
+            state.unconfirmed_exits.retain(|_, owner| {
+                !owner["pgid"]
+                    .as_u64()
+                    .is_some_and(|pgid| process_group_absent(pgid as u32))
+            });
             // A Stop that was still cleaning up when the Host went away never
             // confirmed the exit.
             for run in state.runs.values_mut() {
@@ -1549,7 +1562,11 @@ impl AcpSessions {
         let (_, process, task) = slot?;
         task.abort();
         let _ = task.await;
-        Some(process.shutdown().await.is_ok())
+        let gone = process.shutdown().await.is_ok();
+        if gone {
+            self.release_exit(chat, rid).await;
+        }
+        Some(gone)
     }
     async fn cleanup_generic_process(&self, chat: &str, rid: &str) -> Result<(), String> {
         #[cfg(test)]
@@ -1572,8 +1589,22 @@ impl AcpSessions {
                 .shutdown()
                 .await
                 .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED".to_owned())?;
+            self.release_exit(chat, rid).await;
         }
         Ok(())
+    }
+    /// Releases the chat's adapter ownership held by this run ID, once its
+    /// process exit is confirmed. If the release cannot be saved, the
+    /// journal keeps the ownership and a restart stays conservative.
+    async fn release_exit(&self, chat: &str, rid: &str) {
+        let mut s = self.state.lock().await;
+        if s.unconfirmed_exits
+            .get(chat)
+            .is_some_and(|owner| string(owner, "run_id") == rid)
+        {
+            s.unconfirmed_exits.remove(chat);
+            let _ = self.save(&s);
+        }
     }
     fn save(&self, s: &State) -> Result<(), String> {
         self.commit(s, "state").map_err(|e| e.message().to_owned())
@@ -1846,12 +1877,10 @@ impl AcpSessions {
         } else {
             cancel_response("cancelled", "not_applicable", "unchanged")
         };
-        // A failed start whose own adapter exit was not confirmed keeps the
-        // chat's cleanup owned by this run ID, even with no run record.
-        if result.is_err() && outcome["cleanup"] == "unconfirmed" {
-            let mut s = self.state.lock().await;
-            s.unconfirmed_exits.insert(chat.to_owned(), rid.to_owned());
-            let _ = self.save(&s);
+        // A failed start keeps the ownership written before its spawn unless
+        // its own adapter is confirmed gone (or was never started).
+        if result.is_err() && outcome["cleanup"] != "unconfirmed" {
+            self.release_exit(chat, rid).await;
         }
         let result = match cleanup {
             Err(error) if result.is_err() => Err(error),
@@ -2102,7 +2131,7 @@ impl AcpSessions {
                 if self.generic_processes.lock().await.contains_key(chat) {
                     return Err("chat busy".into());
                 }
-                let s = self.state.lock().await;
+                let mut s = self.state.lock().await;
                 if s.unconfirmed_exits.contains_key(chat)
                     || s.runs.values().any(|r| {
                         string(r, "chat_id") == chat
@@ -2111,6 +2140,14 @@ impl AcpSessions {
                     })
                 {
                     return Err(RESTART_REQUIRED.into());
+                }
+                // Ownership is durable before the adapter exists: if this
+                // write does not land, nothing is spawned.
+                s.unconfirmed_exits
+                    .insert(chat.to_owned(), json!({"run_id":rid,"pgid":null}));
+                if let Err(Commit::NotWritten(error)) = self.commit(&s, "spawn_claim") {
+                    s.unconfirmed_exits.remove(chat);
+                    return Err(error);
                 }
             }
             let mut process_config = self.process_config.clone();
@@ -2139,6 +2176,15 @@ impl AcpSessions {
             {
                 let _ = child.shutdown().await;
                 return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
+            }
+            // Record the process group with the ownership; a restart can
+            // then release it only after confirming that group is gone.
+            {
+                let mut s = self.state.lock().await;
+                if let Some(owner) = s.unconfirmed_exits.get_mut(chat) {
+                    owner["pgid"] = json!(child.pid);
+                    let _ = self.save(&s);
+                }
             }
             let child = Arc::new(child);
             let handler = child.clone();
@@ -3161,6 +3207,7 @@ impl AcpSessions {
             task.abort();
             let _ = task.await;
             if process.shutdown().await.is_ok() {
+                self.release_exit(chat, rid).await;
                 "confirmed"
             } else {
                 "unconfirmed"
@@ -5906,8 +5953,8 @@ mod dispatch_gate_fixture_tests {
         assert!(builder_start(&s, &rounds[1]).await.is_err());
         assert!(!s.state.lock().await.runs.contains_key(&rounds[1]));
         assert_eq!(
-            s.state.lock().await.unconfirmed_exits.get("chat-t"),
-            Some(&rounds[1])
+            s.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+            json!(rounds[1])
         );
         fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
         let adapters = adapters_started(&f);
@@ -5930,6 +5977,65 @@ mod dispatch_gate_fixture_tests {
         );
         // Only the restarted Host's own startup adapter was added.
         assert_eq!(adapters_started(&f), adapters);
+        let _ = s.shutdown().await;
+
+        // First start on an empty chat: no run record, the adapter is refused
+        // in configuration, its exit is not confirmed, and the saves after the
+        // spawn claim fail. The ownership written before the spawn is what a
+        // reopened journal reads, and the next run ID starts no adapter.
+        let f = fixture("mode-refused");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "3e".repeat(16);
+        inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+        inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &rid).await.is_err());
+        assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
+        let _ = s.shutdown().await;
+        drop(s);
+        let journal: Value =
+            serde_json::from_str(&fs::read_to_string(state_root(&f).join("state.json")).unwrap())
+                .unwrap();
+        assert!(journal["runs"].as_object().unwrap().is_empty(), "{journal}");
+        assert!(journal["threads"].get("chat-t").is_none(), "{journal}");
+        assert_eq!(journal["unconfirmed_exits"]["chat-t"]["run_id"], json!(rid));
+        fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+        let s = sessions_with(&f, true).await.expect("reopen");
+        assert_eq!(
+            s.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+            json!(rid)
+        );
+        let adapters = adapters_started(&f);
+        assert_eq!(
+            builder_start(&s, &"3f".repeat(16))
+                .await
+                .expect_err("no second adapter"),
+            RESTART_REQUIRED
+        );
+        assert_eq!(adapters_started(&f), adapters);
+        let _ = s.shutdown().await;
+
+        // The claim itself cannot be written: nothing is spawned, and nothing
+        // of it is left for the next Host start to read.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let adapters = adapters_started(&f);
+        inject_save_fault(&state_root(&f), "spawn_claim", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &"4e".repeat(16)).await.is_err());
+        assert_eq!(adapters_started(&f), adapters);
+        assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+        // A normal Builder run releases its ownership once its exit is confirmed.
+        let rid = "4f".repeat(16);
+        builder_start(&s, &rid).await.expect("started");
+        wait_state(&s, "chat-t", &rid, "completed").await;
+        for _ in 0..100 {
+            if s.state.lock().await.unconfirmed_exits.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(s.state.lock().await.unconfirmed_exits.is_empty());
         let _ = s.shutdown().await;
 
         // Correlated receipt arrives and its save fails. Not written: stays
