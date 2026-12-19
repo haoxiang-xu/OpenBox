@@ -731,6 +731,63 @@ fn refusal_outcome(s: &State, rid: &str, chat: &str, intent: &str) -> Option<Str
 fn dispatch_after_prompt(result: &Result<Value, String>) -> Option<&'static str> {
     result.as_ref().ok().map(|_| "observed")
 }
+#[derive(Debug)]
+enum Commit {
+    NotWritten(String),
+    Uncertain(String),
+}
+impl Commit {
+    fn message(&self) -> &str {
+        match self {
+            Commit::NotWritten(m) | Commit::Uncertain(m) => m,
+        }
+    }
+}
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SaveFault {
+    BeforeReplace,
+    AfterReplace,
+}
+#[cfg(test)]
+static SAVE_FAULTS: std::sync::Mutex<Vec<(PathBuf, String, SaveFault)>> =
+    std::sync::Mutex::new(Vec::new());
+/// Test target only: fail the next save with this label under this root.
+#[cfg(test)]
+fn inject_save_fault(root: &std::path::Path, label: &str, fault: SaveFault) {
+    SAVE_FAULTS
+        .lock()
+        .unwrap()
+        .push((root.to_path_buf(), label.to_owned(), fault));
+}
+#[cfg(test)]
+fn take_save_fault(root: &std::path::Path, label: &str) -> Option<SaveFault> {
+    let mut faults = SAVE_FAULTS.lock().unwrap();
+    let i = faults
+        .iter()
+        .position(|(r, l, _)| r == root && l == label)?;
+    Some(faults.remove(i).2)
+}
+/// Checks the last configuration read-back before dispatch: the fixed mode
+/// (where it is read back at all), and the model and effort that were set.
+fn final_config_refusal(
+    mode_read_back: bool,
+    mode: &str,
+    effective: &Value,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Option<&'static str> {
+    if mode_read_back && effective["mode"] != mode {
+        return Some(MODE_UNAVAILABLE);
+    }
+    if model.is_some_and(|m| effective["model"] != m) {
+        return Some("OPENBOX_MODEL_UNAVAILABLE");
+    }
+    if effort.is_some_and(|e| effective["reasoning_effort"] != e) {
+        return Some("OPENBOX_EFFORT_UNAVAILABLE");
+    }
+    None
+}
 /// Pre-dispatch refusal: the effective mode could not be established.
 const MODE_UNAVAILABLE: &str = "OPENBOX_MODE_UNAVAILABLE";
 fn valid_runtime_refusal(r: &Value) -> bool {
@@ -1387,6 +1444,31 @@ impl AcpSessions {
         Ok(())
     }
     fn save(&self, s: &State) -> Result<(), String> {
+        self.commit(s, "state").map_err(|e| e.message().to_owned())
+    }
+    /// Saves the journal and says how far the save got: `NotWritten` means
+    /// state.json still holds the previous journal; `Uncertain` means the new
+    /// journal replaced it but the directory sync failed, so a restart may
+    /// read either one.
+    fn commit(&self, s: &State, label: &str) -> Result<(), Commit> {
+        #[cfg(test)]
+        let fault = take_save_fault(&self.root, label);
+        #[cfg(not(test))]
+        let _ = label;
+        #[cfg(test)]
+        if fault == Some(SaveFault::BeforeReplace) {
+            return Err(Commit::NotWritten("injected save failure".into()));
+        }
+        self.write_journal(s).map_err(Commit::NotWritten)?;
+        #[cfg(test)]
+        if fault == Some(SaveFault::AfterReplace) {
+            return Err(Commit::Uncertain("injected sync failure".into()));
+        }
+        File::open(&self.root)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| Commit::Uncertain(e.to_string()))
+    }
+    fn write_journal(&self, s: &State) -> Result<(), String> {
         let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs,"generations":s.generations,"runtime_refusals":s.runtime_refusals,"next_seq":s.next_seq});
         let mut tmp = tempfile::Builder::new()
             .prefix(".state-")
@@ -1398,9 +1480,6 @@ impl AcpSessions {
         serde_json::to_writer(&mut tmp, &data).map_err(fail)?;
         tmp.as_file().sync_all().map_err(fail)?;
         tmp.persist(self.root.join("state.json")).map_err(fail)?;
-        File::open(&self.root)
-            .and_then(|f| f.sync_all())
-            .map_err(fail)?;
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -2168,12 +2247,29 @@ impl AcpSessions {
                     .await
                     .options
                     .insert(chat.to_owned(), value.clone());
-                if self.pupu_chat {
-                    session_options = value;
-                }
+                session_options = value;
                 effective_reasoning_effort = Some(effort.to_owned());
             }
             let effective = effective_config(&session_options);
+            // Each configuration reply replaces the previous read-back, so the
+            // last one decides: it must still show the fixed mode and every
+            // value that was set before anything is dispatched.
+            if let Some(code) = final_config_refusal(
+                self.pupu_chat || self.official_chat || self.engine == "codex",
+                generic_permission_mode(&self.engine),
+                &effective,
+                selected_model,
+                effective_reasoning_effort.as_deref(),
+            ) {
+                return Err(if self.official_chat || code != MODE_UNAVAILABLE {
+                    code.into()
+                } else {
+                    format!(
+                        "{} mode not accepted",
+                        generic_permission_mode(&self.engine)
+                    )
+                });
+            }
             if let Some(expected) = &cold_config
                 && effective != *expected
             {
@@ -2286,12 +2382,29 @@ impl AcpSessions {
             // Write-ahead: from here a restart cannot prove the prompt was not
             // sent, so the persisted dispatch is `unknown` until observed.
             run["dispatch"] = json!("unknown");
-            if let Err(error) = self.save(&s) {
-                // Not durable, so not sent: the prompt never goes out.
+            if let Err(error) = self.commit(&s, "write_ahead") {
+                // Not durable, so the prompt never goes out, and the run is
+                // settled instead of left running with no work behind it.
                 if let Some(run) = s.runs.get_mut(rid) {
-                    run["dispatch"] = json!("none");
+                    run["state"] = json!(if matches!(error, Commit::NotWritten(_)) {
+                        "failed"
+                    } else {
+                        "unknown"
+                    });
+                    run["error"] = json!("state journal unavailable");
+                    if matches!(error, Commit::NotWritten(_)) {
+                        // state.json still says `none`, which is the truth.
+                        run["dispatch"] = json!("none");
+                    }
+                    // Replaced but not proven durable: a restart may read
+                    // `unknown`, so it stays `unknown` and the run ID only
+                    // replays; it is reconciled by ID, never redispatched.
                 }
-                return Err(error);
+                drop(s);
+                if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
+                    lab.finish().await;
+                }
+                return Err(error.message().to_owned());
             }
         }
         let has_images = attachment_prompt.iter().any(|part| part["type"] == "image");
@@ -2556,13 +2669,17 @@ impl AcpSessions {
             rid.to_owned(),
             json!({"chat_id":chat,"intent_sha256":intent,"code":code,"engine":self.engine,"mismatched_roles":roles,"checked_at_unix_ms":unix_ms()}),
         );
-        // Published only once durable: a refusal a restart could not read
-        // back is never reported by this process either.
-        if let Err(error) = self.save(&s) {
-            s.runtime_refusals.remove(rid);
-            return Err(error);
+        match self.commit(&s, "refusal") {
+            Ok(()) => Ok(()),
+            // Not written: nothing durable, so nothing is published.
+            Err(Commit::NotWritten(error)) => {
+                s.runtime_refusals.remove(rid);
+                Err(error)
+            }
+            // Written but not proven durable: a restart may read it, so this
+            // run ID keeps the refusal here too and is never dispatched.
+            Err(Commit::Uncertain(error)) => Err(error),
         }
-        Ok(())
     }
     async fn set_dispatch(&self, rid: &str, status: &str) {
         let mut s = self.state.lock().await;
@@ -2571,9 +2688,10 @@ impl AcpSessions {
         {
             run["dispatch"] = json!(status);
             run["dispatch_observed_at_unix_ms"] = json!(unix_ms());
-            // Published only once durable; otherwise it stays `unknown`, the
-            // same answer a restart would give.
-            if self.save(&s).is_err()
+            // Published only once durable. If the save did not complete
+            // (whether or not the file was replaced) a restart may read either
+            // value, and `unknown` is the answer that is true of both.
+            if self.commit(&s, "dispatch").is_err()
                 && let Some(run) = s.runs.get_mut(rid)
             {
                 run["dispatch"] = json!("unknown");
@@ -4669,6 +4787,9 @@ mod dispatch_gate_fixture_tests {
             cold_resume: false,
         }
     }
+    fn state_root(f: &Fixture) -> PathBuf {
+        f.root.join("chat-state")
+    }
     fn prompts(f: &Fixture) -> usize {
         fs::read_to_string(f.adapter_dir.join("prompts.log"))
             .map(|s| s.lines().count())
@@ -4802,21 +4923,88 @@ mod dispatch_gate_fixture_tests {
         assert_eq!(answer["dispatch"]["status"], "none");
         let _ = s.shutdown().await;
 
-        // A refusal that cannot be made durable is not published: H4 stays
-        // not_found in this process and after a restart on the same state.
+        // O4 (fixture): the mode read back right after it was set is fine,
+        // but the later model change degrades or drops it. The last
+        // read-back decides: refused on the original run ID, zero prompts.
+        for (mode, rid) in [
+            ("model-degrades-mode", "c".repeat(32)),
+            ("model-drops-mode", "d".repeat(32)),
+        ] {
+            let f = fixture(mode);
+            pin(&f, false);
+            let s = sessions(&f).await.expect("gate passes");
+            let begin = || {
+                s.start(
+                    "chat-1",
+                    "hello",
+                    &rid,
+                    Some("m2"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    vec![],
+                )
+            };
+            assert_eq!(begin().await, Err(MODE_UNAVAILABLE.into()), "{mode}");
+            assert_eq!(begin().await, Err(MODE_UNAVAILABLE.into()), "{mode}");
+            assert_eq!(prompts(&f), 0, "{mode}");
+            let answer = s.runtime(&rid, "chat-1").await.unwrap();
+            assert_eq!(answer["identity"]["status"], "refused", "{mode} {answer}");
+            assert_eq!(answer["dispatch"]["status"], "none", "{mode}");
+            let _ = s.shutdown().await;
+        }
+
+        // Official path, positive: the last read-back (mode, model, effort)
+        // is what H4 reports.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let rid = "e".repeat(32);
+        s.start(
+            "chat-1",
+            "hello",
+            &rid,
+            Some("m2"),
+            None,
+            None,
+            None,
+            Some("low"),
+            vec![],
+        )
+        .await
+        .expect("started");
+        let answer = s.runtime(&rid, "chat-1").await.unwrap();
+        assert_eq!(
+            answer["identity"]["effective"],
+            json!({"mode":"default","model":"m2","reasoning_effort":"low"}),
+            "{answer}"
+        );
+        let _ = s.shutdown().await;
+
+        // Durability, injected at each entry point before and after
+        // state.json is replaced.
+        // Refusal, not written: unpublished here and after a restart.
         let f = fixture("mode-refused");
         pin(&f, false);
         let s = sessions(&f).await.expect("gate passes");
-        let rid = "a".repeat(32);
-        let state_dir = f.root.join("chat-state");
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        let error = start(&s, &rid).await.expect_err("save fails");
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_ne!(error, MODE_UNAVAILABLE);
+        let rid = "1".repeat(32);
+        inject_save_fault(&state_root(&f), "refusal", SaveFault::BeforeReplace);
+        assert_ne!(start(&s, &rid).await, Err(MODE_UNAVAILABLE.into()));
         assert_eq!(
             s.runtime(&rid, "chat-1").await.unwrap()["record"],
             "not_found"
         );
+        // Refusal, replaced but not proven durable: kept here, read back
+        // after a restart, and the run ID keeps refusing.
+        let rid2 = "2".repeat(32);
+        inject_save_fault(&state_root(&f), "refusal", SaveFault::AfterReplace);
+        assert_ne!(start(&s, &rid2).await, Err(MODE_UNAVAILABLE.into()));
+        assert_eq!(
+            s.runtime(&rid2, "chat-1").await.unwrap()["identity"]["status"],
+            "refused"
+        );
+        assert_eq!(start(&s, &rid2).await, Err(MODE_UNAVAILABLE.into()));
         assert_eq!(prompts(&f), 0);
         let _ = s.shutdown().await;
         drop(s);
@@ -4825,7 +5013,84 @@ mod dispatch_gate_fixture_tests {
             s.runtime(&rid, "chat-1").await.unwrap()["record"],
             "not_found"
         );
+        assert_eq!(
+            s.runtime(&rid2, "chat-1").await.unwrap()["identity"]["status"],
+            "refused"
+        );
+        assert_eq!(start(&s, &rid2).await, Err(MODE_UNAVAILABLE.into()));
         let _ = s.shutdown().await;
+
+        // Write-ahead before the prompt: no prompt either way, and the run is
+        // settled (failed / none when not written; unknown when replaced but
+        // not proven durable). A retry by run ID never dispatches.
+        for (fault, rid, state, dispatch) in [
+            (SaveFault::BeforeReplace, "3".repeat(32), "failed", "none"),
+            (
+                SaveFault::AfterReplace,
+                "4".repeat(32),
+                "unknown",
+                "unknown",
+            ),
+        ] {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions(&f).await.expect("gate passes");
+            inject_save_fault(&state_root(&f), "write_ahead", fault);
+            assert!(start(&s, &rid).await.is_err(), "{fault:?}");
+            let polled = s.poll(&rid, "chat-1").await.unwrap();
+            assert_eq!(polled["state"], state, "{fault:?} {polled}");
+            assert_eq!(
+                s.runtime(&rid, "chat-1").await.unwrap()["dispatch"]["status"],
+                dispatch,
+                "{fault:?}"
+            );
+            let _ = start(&s, &rid).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(prompts(&f), 0, "{fault:?}");
+            let _ = s.shutdown().await;
+            drop(s);
+            let s = sessions(&f).await.expect("restart");
+            let after = s.runtime(&rid, "chat-1").await.unwrap();
+            assert_ne!(after["dispatch"]["status"], "observed", "{fault:?} {after}");
+            let _ = start(&s, &rid).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(prompts(&f), 0, "{fault:?}");
+            let _ = s.shutdown().await;
+        }
+
+        // Correlated receipt arrives but its save fails, before or after the
+        // replace: H4 stays unknown here and after a restart.
+        for (fault, rid) in [
+            (SaveFault::BeforeReplace, "5".repeat(32)),
+            (SaveFault::AfterReplace, "6".repeat(32)),
+        ] {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions(&f).await.expect("gate passes");
+            inject_save_fault(&state_root(&f), "dispatch", fault);
+            start(&s, &rid).await.expect("started");
+            for _ in 0..100 {
+                if s.poll(&rid, "chat-1").await.unwrap()["state"] == "completed" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(prompts(&f), 1);
+            assert_eq!(
+                s.runtime(&rid, "chat-1").await.unwrap()["dispatch"]["status"],
+                "unknown",
+                "{fault:?}"
+            );
+            let _ = s.shutdown().await;
+            drop(s);
+            let s = sessions(&f).await.expect("restart");
+            assert_eq!(
+                s.runtime(&rid, "chat-1").await.unwrap()["dispatch"]["status"],
+                "unknown",
+                "{fault:?}"
+            );
+            let _ = s.shutdown().await;
+        }
 
         // Positive control and dispatch evidence.
         let f = fixture("ok");
@@ -4871,22 +5136,6 @@ mod dispatch_gate_fixture_tests {
         let answer = s.runtime(&rid, "chat-1").await.unwrap();
         assert_eq!(answer["identity"]["status"], "verified");
         assert_eq!(answer["dispatch"]["status"], "unknown", "{answer}");
-        // An observation that cannot be made durable is not published.
-        let state_dir = f.root.join("chat-state");
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        s.set_dispatch(&rid, "observed").await;
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(
-            s.runtime(&rid, "chat-1").await.unwrap()["dispatch"]["status"],
-            "unknown"
-        );
-        let _ = s.shutdown().await;
-        drop(s);
-        let s = sessions(&f).await.expect("restart");
-        assert_eq!(
-            s.runtime(&rid, "chat-1").await.unwrap()["dispatch"]["status"],
-            "unknown"
-        );
         let _ = s.shutdown().await;
 
         // O5 (fixture, positive): a canonical Claude question reaches the
@@ -4968,6 +5217,8 @@ mod dispatch_gate_fixture_tests {
         );
         assert_eq!(prompts(&f), 1);
         let _ = s.shutdown().await;
+        // Every injected save fault was reached by its entry point.
+        assert!(SAVE_FAULTS.lock().unwrap().is_empty());
         *TEST_PINS.lock().unwrap() = None;
     }
 }

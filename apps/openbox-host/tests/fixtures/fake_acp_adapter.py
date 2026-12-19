@@ -24,9 +24,21 @@ def send(message):
     sys.stdout.flush()
 
 
-def mode_option(current):
-    return {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": current,
-            "options": [{"value": v, "name": v} for v in ("default", "acceptEdits", "bypassPermissions")]}
+def select(ident, category, current, values):
+    return {"id": ident, "name": ident, "category": category, "type": "select", "currentValue": current,
+            "options": [{"value": v, "name": v} for v in values]}
+
+
+CONFIG = {"mode": "default", "model": "m1", "effort": "high"}
+
+
+def config_options(drop_mode=False):
+    options = [select("model", "model", CONFIG["model"], ("m1", "m2")),
+               select("effort", "thought_level", CONFIG["effort"], ("high", "low"))]
+    if not drop_mode:
+        options.insert(0, select("mode", "mode", CONFIG["mode"],
+                                 ("default", "acceptEdits", "bypassPermissions")))
+    return {"configOptions": options}
 
 
 def log(name, value):
@@ -79,15 +91,22 @@ for line in sys.stdin:
     elif method == "session/new":
         result = {"sessionId": "0f0f0f0f-0000-4000-8000-000000000001",
                   "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]},
-                  "configOptions": [mode_option("default")]}
-    elif method == "session/set_config_option" and message["params"].get("configId") == "mode":
-        if MODE == "mode-refused":
+                  **config_options()}
+    elif method == "session/set_config_option":
+        key, value = message["params"].get("configId"), message["params"].get("value")
+        if key == "mode" and MODE == "mode-refused":
             send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "mode not accepted"}})
             continue
-        # mode-wrong: success, but a weaker mode applied; mode-missing:
-        # success with no mode option in the read-back.
-        value = {"mode-wrong": "bypassPermissions"}.get(MODE, message["params"].get("value"))
-        result = {"configOptions": [] if MODE == "mode-missing" else [mode_option(value)]}
+        CONFIG[key] = value
+        # mode-wrong: success, but a weaker mode applied. mode-missing: no
+        # mode in the read-back. model-*: the mode read back right after it
+        # was set is fine, but a later model change degrades or drops it.
+        if key == "mode" and MODE == "mode-wrong":
+            CONFIG["mode"] = "bypassPermissions"
+        if key == "model" and MODE == "model-degrades-mode":
+            CONFIG["mode"] = "bypassPermissions"
+        result = config_options(drop_mode=MODE == "mode-missing"
+                                or (key != "mode" and MODE == "model-drops-mode"))
     elif method == "session/prompt":
         log("prompts.log", message.get("params", {}).get("sessionId"))
         if MODE == "prompt-no-answer":
