@@ -591,6 +591,9 @@ struct State {
     /// generic run completes with confirmed process cleanup; read by cold
     /// recovery instead of searching unordered run records.
     generations: HashMap<String, Value>,
+    /// Starts refused by the pre-dispatch gate before a run record existed
+    /// (plan H3). Read by the runtime identity answer; never dispatched.
+    runtime_refusals: HashMap<String, Value>,
     next_seq: u64,
 }
 fn fail(s: impl ToString) -> String {
@@ -675,6 +678,63 @@ fn validate_start(
         return Err("invalid input".into());
     }
     Ok(())
+}
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+fn valid_runtime_refusal(r: &Value) -> bool {
+    r.as_object().is_some_and(|m| {
+        let mut keys: Vec<_> = m.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys == [
+            "chat_id",
+            "checked_at_unix_ms",
+            "code",
+            "engine",
+            "mismatched_roles",
+        ]
+    }) && matches!(
+        string(r, "code"),
+        crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH
+            | crate::offline_acp_process::PROTOCOL_UNSUPPORTED
+    ) && r["mismatched_roles"].as_array().is_some_and(|a| {
+        a.iter()
+            .all(|x| matches!(x.as_str(), Some("adapter" | "cli" | "runtime" | "helper")))
+    })
+}
+fn runtime_answer(s: &State, rid: &str, chat: &str) -> Value {
+    let mut out =
+        json!({"schema":"openbox.offline.runtime.v1","chat_id":chat,"run_id":rid,"record":"found"});
+    if let Some(run) = s.runs.get(rid).filter(|r| string(r, "chat_id") == chat) {
+        out["dispatch"] = match string(run, "dispatch") {
+            "none" => json!({"status":"none"}),
+            "observed" => {
+                json!({"status":"observed","observed_at_unix_ms":run["dispatch_observed_at_unix_ms"]})
+            }
+            // `unknown`, or a record written before this field existed.
+            _ => json!({"status":"unknown"}),
+        };
+        let runtime = &run["runtime"];
+        out["identity"] = if runtime.is_object() {
+            json!({"status":"verified","verified_at_unix_ms":runtime["verified_at_unix_ms"],"engine":runtime["engine"],"components":runtime["components"],"protocol":runtime["protocol"],"agent":runtime["agent"]})
+        } else {
+            json!({"status":"unconfirmed","reason":"OPENBOX_RUNTIME_UNCONFIRMED"})
+        };
+        return out;
+    }
+    if let Some(r) = s
+        .runtime_refusals
+        .get(rid)
+        .filter(|r| string(r, "chat_id") == chat)
+    {
+        out["identity"] = json!({"status":"refused","code":r["code"],"checked_at_unix_ms":r["checked_at_unix_ms"],"engine":r["engine"],"mismatched_roles":r["mismatched_roles"]});
+        out["dispatch"] = json!({"status":"none"});
+        return out;
+    }
+    json!({"schema":"openbox.offline.runtime.v1","chat_id":chat,"run_id":rid,"record":"not_found"})
 }
 #[allow(clippy::too_many_arguments)]
 fn admit_start(
@@ -1120,6 +1180,7 @@ impl AcpSessions {
             question_deliveries: HashMap::new(),
             options: HashMap::new(),
             generations: HashMap::new(),
+            runtime_refusals: HashMap::new(),
             next_seq: 0,
         };
         if statefile.exists() {
@@ -1187,6 +1248,14 @@ impl AcpSessions {
             state.generations =
                 serde_json::from_value(v.get("generations").cloned().unwrap_or(json!({})))
                     .map_err(fail)?;
+            state.runtime_refusals =
+                serde_json::from_value(v.get("runtime_refusals").cloned().unwrap_or(json!({})))
+                    .map_err(fail)?;
+            if state.runtime_refusals.iter().any(|(id, r)| {
+                !valid_id(id) || !valid_runtime_refusal(r) || state.runs.contains_key(id)
+            }) {
+                return Err(fail("invalid runtime refusal"));
+            }
             validate_recovery_state(&state)?;
         }
         let process_config = config.process.clone();
@@ -1249,7 +1318,7 @@ impl AcpSessions {
         Ok(())
     }
     fn save(&self, s: &State) -> Result<(), String> {
-        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs,"generations":s.generations,"next_seq":s.next_seq});
+        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs,"generations":s.generations,"runtime_refusals":s.runtime_refusals,"next_seq":s.next_seq});
         let mut tmp = tempfile::Builder::new()
             .prefix(".state-")
             .tempfile_in(&self.root)
@@ -1704,9 +1773,16 @@ impl AcpSessions {
                 .starts
                 .group(rid)
                 .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
-            let (child, rx) = Process::spawn_observed(process_config, Some(&group))
-                .await
-                .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED")?;
+            let (child, rx) = match Process::spawn_observed(process_config, Some(&group)).await {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    if let Some((code, roles)) = crate::offline_acp_process::gate_refusal(&error) {
+                        self.record_runtime_refusal(chat, rid, code, roles).await?;
+                        return Err(code.into());
+                    }
+                    return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
+                }
+            };
             if rebind
                 && !child
                     .capabilities
@@ -2081,7 +2157,8 @@ impl AcpSessions {
             let cold_recovery = cold.as_ref().map_or(Value::Null, |(generation, _)| {
                 json!({"from_generation":generation["generation"],"from_run":generation["run_id"],"identity_digest":generation["identity_digest"]})
             });
-            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
+            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null,"runtime":process.runtime.clone(),"dispatch":"none"}));
+            s.runtime_refusals.remove(rid);
             self.save(&s)?;
         }
         if let Some(lab) = &lab
@@ -2103,7 +2180,8 @@ impl AcpSessions {
             let run = s.runs.get_mut(rid).expect("run saved");
             if string(run, "state") == "starting" {
                 run["state"] = json!("running");
-            } else if string(run, "state") != "running" {
+            }
+            if string(run, "state") != "running" {
                 // Stopped after the fence and before the prompt: the run is
                 // already settled (Unknown, per SEQ-033); never dispatch.
                 drop(s);
@@ -2114,6 +2192,9 @@ impl AcpSessions {
                     json!({"run_id":rid,"thread_id":sid,"effective_reasoning_effort":effective_reasoning_effort}),
                 );
             }
+            // Write-ahead: from here a restart cannot prove the prompt was not
+            // sent, so the persisted dispatch is `unknown` until observed.
+            run["dispatch"] = json!("unknown");
             self.save(&s)?;
         }
         let has_images = attachment_prompt.iter().any(|part| part["type"] == "image");
@@ -2174,9 +2255,24 @@ impl AcpSessions {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             });
+            let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+            let observer = {
+                let me = me.clone();
+                let rid = rid.clone();
+                tokio::spawn(async move {
+                    if sent_rx.await.is_ok() {
+                        me.mark_dispatch_observed(&rid).await;
+                    }
+                })
+            };
             let result = process
-                .request_prompt(json!({"sessionId":sid,"prompt":prompt}), waiting)
+                .request_prompt(
+                    json!({"sessionId":sid,"prompt":prompt}),
+                    waiting,
+                    Some(sent_tx),
+                )
                 .await;
+            let _ = observer.await;
             watcher.abort();
             let generic_result = if let Some(generic) = &generic_lab {
                 generic.finish().await;
@@ -2355,6 +2451,43 @@ impl AcpSessions {
         .await
         .map_err(str::to_owned)?;
         Ok(json!({"status":"authenticated"}))
+    }
+    async fn record_runtime_refusal(
+        &self,
+        chat: &str,
+        rid: &str,
+        code: &str,
+        roles: Vec<String>,
+    ) -> Result<(), String> {
+        let mut s = self.state.lock().await;
+        if s.runs.contains_key(rid) {
+            return Ok(());
+        }
+        s.runtime_refusals.insert(
+            rid.to_owned(),
+            json!({"chat_id":chat,"code":code,"engine":self.engine,"mismatched_roles":roles,"checked_at_unix_ms":unix_ms()}),
+        );
+        self.save(&s)
+    }
+    async fn mark_dispatch_observed(&self, rid: &str) {
+        let mut s = self.state.lock().await;
+        if let Some(run) = s.runs.get_mut(rid)
+            && string(run, "dispatch") == "unknown"
+        {
+            run["dispatch"] = json!("observed");
+            run["dispatch_observed_at_unix_ms"] = json!(unix_ms());
+            let _ = self.save(&s);
+        }
+    }
+    /// Read-only runtime identity answer (plan H4, `openbox.offline.runtime.v1`).
+    /// Never starts a process, sends a prompt or changes run state. IDs use the
+    /// same v1 validation as start, poll and cancel.
+    pub async fn runtime(&self, rid: &str, chat: &str) -> Result<Value, String> {
+        if chat.is_empty() || chat.len() > 128 || !valid_id(rid) {
+            return Err("invalid input".into());
+        }
+        let s = self.state.lock().await;
+        Ok(runtime_answer(&s, rid, chat))
     }
     pub async fn poll(&self, rid: &str, chat: &str) -> Result<Value, String> {
         let mut out = self.poll_inner(rid, chat).await?;
@@ -3373,6 +3506,7 @@ mod tests {
             question_deliveries: HashMap::new(),
             options: HashMap::new(),
             generations: HashMap::new(),
+            runtime_refusals: HashMap::new(),
             next_seq: 0,
         };
         s.threads.insert("chat".into(), "session".into());
@@ -3661,6 +3795,7 @@ mod cold_recovery_tests {
             question_deliveries: HashMap::new(),
             options: HashMap::new(),
             generations: HashMap::new(),
+            runtime_refusals: HashMap::new(),
             next_seq: 0,
         }
     }
@@ -3758,6 +3893,67 @@ mod cold_recovery_tests {
         assert!(cold_generation(&s, "chat").is_err());
     }
 
+    #[test]
+    fn runtime_answer_separates_identity_from_dispatch() {
+        let mut s = state();
+        let rid = "a".repeat(32);
+        let runtime = json!({"engine":"codex","components":[],"protocol":{"acp":1},"agent":{"name":"n","version":"v"},"verified_at_unix_ms":1});
+        for (dispatch, expect) in [
+            ("none", "none"),
+            ("unknown", "unknown"),
+            ("observed", "observed"),
+        ] {
+            s.runs.insert(
+                rid.clone(),
+                json!({"chat_id":"c","runtime":runtime,"dispatch":dispatch}),
+            );
+            let v = runtime_answer(&s, &rid, "c");
+            assert_eq!(v["record"], "found");
+            assert_eq!(v["identity"]["status"], "verified");
+            assert_eq!(v["dispatch"]["status"], expect);
+        }
+        // A record from before the field existed proves neither identity nor dispatch.
+        s.runs.insert(rid.clone(), json!({"chat_id":"c"}));
+        let v = runtime_answer(&s, &rid, "c");
+        assert_eq!(v["identity"]["status"], "unconfirmed");
+        assert_eq!(v["dispatch"]["status"], "unknown");
+        // A foreign chat never sees the record.
+        assert_eq!(runtime_answer(&s, &rid, "other")["record"], "not_found");
+        assert!(runtime_answer(&s, &rid, "other").get("identity").is_none());
+        // Gate refusal: refused identity, provably no dispatch.
+        let refused = "b".repeat(32);
+        let r = json!({"chat_id":"c","code":crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH,"engine":"claude","mismatched_roles":["adapter"],"checked_at_unix_ms":2});
+        assert!(valid_runtime_refusal(&r));
+        s.runtime_refusals.insert(refused.clone(), r);
+        let v = runtime_answer(&s, &refused, "c");
+        assert_eq!(v["identity"]["status"], "refused");
+        assert_eq!(v["dispatch"]["status"], "none");
+        assert_eq!(
+            runtime_answer(&s, &"c".repeat(32), "c")["record"],
+            "not_found"
+        );
+        let mut extra = s.runtime_refusals[&refused].clone();
+        extra["sha256"] = json!("x");
+        assert!(!valid_runtime_refusal(&extra));
+        let mut bad_role = s.runtime_refusals[&refused].clone();
+        bad_role["mismatched_roles"] = json!(["../x"]);
+        assert!(!valid_runtime_refusal(&bad_role));
+    }
+    #[test]
+    fn gate_refusal_codes_are_stable() {
+        use crate::offline_acp_process::{
+            PROTOCOL_UNSUPPORTED, RUNTIME_IDENTITY_MISMATCH, gate_refusal,
+        };
+        assert_eq!(
+            gate_refusal("OPENBOX_RUNTIME_IDENTITY_MISMATCH:cli"),
+            Some((RUNTIME_IDENTITY_MISMATCH, vec!["cli".to_owned()]))
+        );
+        assert_eq!(
+            gate_refusal("OPENBOX_PROTOCOL_UNSUPPORTED: unexpected"),
+            Some((PROTOCOL_UNSUPPORTED, vec![]))
+        );
+        assert_eq!(gate_refusal("ACP connection closed"), None);
+    }
     #[test]
     fn persisted_generation_records_are_closed_and_consistent() {
         let mut s = state();

@@ -50,6 +50,10 @@ pub enum Inbound {
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 pub struct Process {
     pub capabilities: Value,
+    /// Identity verified before this process could receive any prompt:
+    /// pinned digests of every asset (checked before spawn) and the ACP
+    /// handshake (checked at initialize). Never a self-reported version alone.
+    pub runtime: Value,
     official: bool,
     official_chat: bool,
     pub pid: u32,
@@ -61,6 +65,23 @@ pub struct Process {
     stopped: AtomicBool,
 }
 
+/// Stable refusal codes for the pre-dispatch gate (plan H3, §5.2).
+pub const RUNTIME_IDENTITY_MISMATCH: &str = "OPENBOX_RUNTIME_IDENTITY_MISMATCH";
+pub const PROTOCOL_UNSUPPORTED: &str = "OPENBOX_PROTOCOL_UNSUPPORTED";
+/// The refusal code carried by a spawn error, if it is one of the gate codes.
+pub fn gate_refusal(error: &str) -> Option<(&'static str, Vec<String>)> {
+    if let Some(rest) = error.strip_prefix(RUNTIME_IDENTITY_MISMATCH) {
+        let roles = rest
+            .strip_prefix(':')
+            .map(|r| vec![r.to_owned()])
+            .unwrap_or_default();
+        return Some((RUNTIME_IDENTITY_MISMATCH, roles));
+    }
+    if error.starts_with(PROTOCOL_UNSUPPORTED) {
+        return Some((PROTOCOL_UNSUPPORTED, vec![]));
+    }
+    None
+}
 const CODEX_NODE_SHA256: &str = "ee6fb0e015284d83a91e8ec5213f43a157f8a392b58555301682892ba928c04a";
 const CODEX_ADAPTER_SHA256: &str =
     "df41d2b8fc9d1247c035adcaf73d639c610b579ed84dbe5e6e98f51cc2940827";
@@ -84,6 +105,25 @@ pub fn pinned_closure(engine: &str) -> Option<Value> {
         _ => None,
     }
 }
+/// Every pinned asset of an engine, as reported by the runtime identity read.
+/// `launch` says how the asset is used: spawned by the Host itself, handed to
+/// the adapter as the only permitted CLI path, or only allowed by the exec
+/// sandbox (its launch is not observed by the Host).
+fn pinned_components(engine: &str) -> Value {
+    match engine {
+        "codex" => json!([
+            {"role":"runtime","name":"node","version":"24.18.0","sha256":CODEX_NODE_SHA256,"launch":"host_spawned"},
+            {"role":"adapter","name":"@agentclientprotocol/codex-acp","version":"2.12.1","sha256":CODEX_ADAPTER_SHA256,"launch":"host_spawned"},
+            {"role":"cli","name":"codex","version":"0.172.0","sha256":CODEX_CLI_SHA256,"launch":"pinned_path_for_adapter"},
+            {"role":"helper","name":"codex-code-mode-host","version":"0.172.0","sha256":CODEX_CODE_MODE_HOST_SHA256,"launch":"sandbox_allowed_not_observed"}
+        ]),
+        "claude" => json!([
+            {"role":"adapter","name":"@agentclientprotocol/claude-agent-acp","version":"0.113.0","sha256":CLAUDE_ADAPTER_SHA256,"launch":"host_spawned"},
+            {"role":"cli","name":"claude","version":null,"sha256":CLAUDE_CLI_SHA256,"launch":"pinned_path_for_adapter"}
+        ]),
+        _ => Value::Null,
+    }
+}
 fn private_dir(path: &Path) -> Result<(), String> {
     let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.permissions().mode() & 0o077 != 0 {
@@ -102,6 +142,13 @@ fn directory(path: &Path) -> Result<(), String> {
         Err(e) => return Err(e.to_string()),
     }
     private_dir(path)
+}
+/// `verify`, but any failure (missing file, link, unreadable, wrong digest) is
+/// the stable identity-mismatch refusal naming only the role, never the bytes.
+async fn verify_pinned(path: &Path, digest: &str, role: &str) -> Result<(), String> {
+    verify(path, digest)
+        .await
+        .map_err(|_| format!("{RUNTIME_IDENTITY_MISMATCH}:{role}"))
 }
 async fn verify(path: &Path, digest: &str) -> Result<(), String> {
     if !std::fs::symlink_metadata(path)
@@ -199,7 +246,8 @@ impl Process {
                 return Err("network guard failed".into());
             }
         }
-        let assets = std::fs::canonicalize(&config.assets).map_err(|e| e.to_string())?;
+        let assets = std::fs::canonicalize(&config.assets)
+            .map_err(|_| format!("{RUNTIME_IDENTITY_MISMATCH}:adapter"))?;
         let home = config.private_root.join(if config.engine == "claude" {
             "claude-home"
         } else {
@@ -212,12 +260,13 @@ impl Process {
                 if !node.is_absolute() {
                     return Err("Node path must be absolute".into());
                 }
-                let node = std::fs::canonicalize(node).map_err(|e| e.to_string())?;
+                let node = std::fs::canonicalize(node)
+                    .map_err(|_| format!("{RUNTIME_IDENTITY_MISMATCH}:runtime"))?;
                 let a = assets.join("codex-acp-v2.12.1/dist/index.js");
                 let c = assets.join("codex-v0.172.0/codex-aarch64-apple-darwin");
-                verify(&node, CODEX_NODE_SHA256).await?;
-                verify(&a, CODEX_ADAPTER_SHA256).await?;
-                verify(&c, CODEX_CLI_SHA256).await?;
+                verify_pinned(&node, CODEX_NODE_SHA256, "runtime").await?;
+                verify_pinned(&a, CODEX_ADAPTER_SHA256, "adapter").await?;
+                verify_pinned(&c, CODEX_CLI_SHA256, "cli").await?;
                 (node, vec![a], c)
             }
             "claude" => {
@@ -226,15 +275,15 @@ impl Process {
                 }
                 let a = assets.join("claude-v0.113.0/claude-agent-acp");
                 let c = assets.join("claude-v0.113.0/claude");
-                verify(&a, CLAUDE_ADAPTER_SHA256).await?;
-                verify(&c, CLAUDE_CLI_SHA256).await?;
+                verify_pinned(&a, CLAUDE_ADAPTER_SHA256, "adapter").await?;
+                verify_pinned(&c, CLAUDE_CLI_SHA256, "cli").await?;
                 (a, vec![], c)
             }
             _ => return Err("unknown engine".into()),
         };
         let code_mode_host = if config.engine == "codex" {
             let host = assets.join("codex-v0.172.0/codex-code-mode-host");
-            verify(&host, CODEX_CODE_MODE_HOST_SHA256).await?;
+            verify_pinned(&host, CODEX_CODE_MODE_HOST_SHA256, "helper").await?;
             Some(host)
         } else {
             None
@@ -450,8 +499,10 @@ impl Process {
             }
             let _ = tx.send(Inbound::Closed(reason)).await;
         });
+        let engine = config.engine.clone();
         let mut process = Self {
             capabilities: Value::Null,
+            runtime: Value::Null,
             official: config.official,
             official_chat: config.official_chat,
             pid,
@@ -488,13 +539,23 @@ impl Process {
                         }
                     && v["agentCapabilities"].is_object() =>
             {
+                process.runtime = json!({
+                    "engine": engine,
+                    "components": pinned_components(&engine),
+                    "protocol": {"acp": 1},
+                    "agent": {"name": v["agentInfo"]["name"], "version": v["agentInfo"]["version"]},
+                    "verified_at_unix_ms": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                });
                 process.capabilities = v;
                 Ok((process, rx))
             }
             Ok(v) => {
                 let _ = process.shutdown().await;
                 Err(format!(
-                    "unexpected ACP initialize identity/capabilities: {v}"
+                    "{PROTOCOL_UNSUPPORTED}: unexpected ACP initialize identity/capabilities: {v}"
                 ))
             }
             Err(e) => {
@@ -540,18 +601,23 @@ impl Process {
             json!({"sessionId":session_id,"configId":config_id,"value":value}),
             true,
             None,
+            None,
         )
         .await
     }
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.request_inner(method, params, false, None).await
+        self.request_inner(method, params, false, None, None).await
     }
+    /// Sends `session/prompt`. `sent` fires once the whole request has been
+    /// written and flushed to the adapter's stdin: the dispatch the Host
+    /// itself observed. It never fires if the write failed or never started.
     pub async fn request_prompt(
         &self,
         params: Value,
         waiting: Arc<AtomicBool>,
+        sent: Option<oneshot::Sender<()>>,
     ) -> Result<Value, String> {
-        self.request_inner("session/prompt", params, false, Some(waiting))
+        self.request_inner("session/prompt", params, false, Some(waiting), sent)
             .await
     }
     pub async fn cancel_session(&self, session_id: &str) -> Result<(), String> {
@@ -566,6 +632,7 @@ impl Process {
         params: Value,
         metadata_model: bool,
         waiting: Option<Arc<AtomicBool>>,
+        sent: Option<oneshot::Sender<()>>,
     ) -> Result<Value, String> {
         if self.official
             && !self.official_chat
@@ -586,6 +653,9 @@ impl Process {
         {
             self.pending.lock().await.remove(&id);
             return Err(e);
+        }
+        if let Some(sent) = sent {
+            let _ = sent.send(());
         }
         let mut active = Duration::ZERO;
         loop {
