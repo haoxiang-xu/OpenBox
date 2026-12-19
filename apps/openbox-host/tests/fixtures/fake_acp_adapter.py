@@ -102,11 +102,18 @@ while True:
     elif method == "session/new":
         # Each session/new gets its own ID, logged so tests can tell sessions apart.
         new_session = str(uuid.uuid4())
+        if MODE == "reuse-first-session" and os.path.exists(os.path.join(HERE, "sessions.log")):
+            # Deliberately reports an earlier session ID again.
+            new_session = json.loads(open(os.path.join(HERE, "sessions.log")).readline())
         log("sessions.log", new_session)
         result = {"sessionId": new_session,
                   "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]},
                   **config_options()}
     elif method == "session/load":
+        # Replay the stored history, as a real adapter does on load.
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": message["params"].get("sessionId"),
+            "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "hello"}}}})
         result = {"modes": {"currentModeId": CONFIG["mode"], "availableModes": [{"id": "default", "name": "Default"}]},
                   **config_options()}
     elif method == "session/set_config_option":

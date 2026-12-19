@@ -808,6 +808,12 @@ fn take_save_fault(root: &std::path::Path, label: &str) -> Option<SaveFault> {
         .position(|(r, l, _)| r == root && l == label)?;
     Some(faults.remove(i).2)
 }
+/// The run's own adapter process was not confirmed gone.
+fn cleanup_unconfirmed(r: &Value) -> bool {
+    string(r, "process_cleanup") == "unconfirmed"
+        || r["cancel_result"]["cleanup"] == "unconfirmed"
+        || string(r, "error") == "process cleanup unconfirmed"
+}
 /// A run that is settled and confirmed never dispatched, whose own adapter
 /// process (if it had one) was confirmed gone.
 fn settled_undispatched(r: &Value) -> bool {
@@ -1493,6 +1499,8 @@ impl AcpSessions {
     async fn take_generic_process(&self, chat: &str, rid: &str) -> Option<bool> {
         #[cfg(test)]
         if take_save_fault(&self.root, "cleanup").is_some() {
+            // The slot is emptied but the exit is never confirmed.
+            self.generic_processes.lock().await.remove(chat);
             return Some(false);
         }
         let slot = {
@@ -1511,6 +1519,7 @@ impl AcpSessions {
     async fn cleanup_generic_process(&self, chat: &str, rid: &str) -> Result<(), String> {
         #[cfg(test)]
         if take_save_fault(&self.root, "cleanup").is_some() {
+            self.generic_processes.lock().await.remove(chat);
             return Err("injected cleanup failure".into());
         }
         let slot = {
@@ -2042,6 +2051,24 @@ impl AcpSessions {
             .or(pinned_model.as_deref());
         let effort_target = reasoning_effort.or(cold_effort.as_deref());
         let process = if tool_binding.is_some() {
+            // Every Builder spawn (fresh, warm continuation or cold recovery)
+            // passes here: no second adapter while an earlier one of this chat
+            // is live or its exit was never confirmed.
+            {
+                // A previous run that is still winding down holds the slot:
+                // the chat is busy, retry later.
+                if self.generic_processes.lock().await.contains_key(chat) {
+                    return Err("chat busy".into());
+                }
+                let s = self.state.lock().await;
+                if s.runs.values().any(|r| {
+                    string(r, "chat_id") == chat
+                        && string(r, "tool_id") == "__generic__"
+                        && cleanup_unconfirmed(r)
+                }) {
+                    return Err(RESTART_REQUIRED.into());
+                }
+            }
             let mut process_config = self.process_config.clone();
             process_config.owned_broker = true;
             let group = self
@@ -2206,7 +2233,11 @@ impl AcpSessions {
                 return Err(fail("invalid session id"));
             }
             let mut s = self.state.lock().await;
-            if s.threads.values().any(|v| v == &sid) {
+            // Checked against every session the journal still names, current
+            // or kept by an earlier run, so a saved journal always loads.
+            if s.threads.values().any(|v| v == &sid)
+                || s.runs.values().any(|r| string(r, "thread_id") == sid)
+            {
                 return Err(fail("session identity collision"));
             }
             s.threads.insert(chat.to_owned(), sid.clone());
@@ -2990,29 +3021,12 @@ impl AcpSessions {
             .clone();
         // The lock is held across the write-ahead and the first prompt frame,
         // whose write is itself bounded. Stop still has its own deadline: past
-        // it, the run's own adapter process is cleaned up directly (which also
-        // ends any write in progress) and effects stay unknown.
+        // it, Stop goes on without the lock through the same steps below, so
+        // the run's tools and approvals are fenced first, exactly one caller
+        // takes the run's process out of its slot to clean it up, and the
+        // result is recorded for a retried Stop to read back.
         let wait = super::offline_acp_process::WRITE_DEADLINE + std::time::Duration::from_secs(5);
-        let _cancel = match tokio::time::timeout(wait, run_lock.lock()).await {
-            Ok(guard) => guard,
-            Err(_) => {
-                let generic = {
-                    let state = self.state.lock().await;
-                    state
-                        .runs
-                        .get(rid)
-                        .is_some_and(|r| string(r, "tool_id") == "__generic__")
-                };
-                if !generic {
-                    return Ok(response("unknown", "not_applicable", "unknown"));
-                }
-                let cleanup = match self.take_generic_process(chat, rid).await {
-                    Some(true) => "confirmed",
-                    _ => "unconfirmed",
-                };
-                return Ok(response("unknown", cleanup, "unknown"));
-            }
-        };
+        let _cancel = tokio::time::timeout(wait, run_lock.lock()).await.ok();
         // Drop this run's Stop lock from the map once no other Stop holds it.
         // Locals drop in reverse order, so `_cleanup` runs just before the
         // `_cancel` guard is released. That is safe: this Stop has no work left
@@ -5045,13 +5059,32 @@ mod dispatch_gate_fixture_tests {
         rid: &str,
         parts: Vec<crate::prompt_parts::PromptPart>,
     ) -> Result<Value, String> {
+        builder_start_in(s, "chat-t", rid, parts).await
+    }
+    async fn wait_state(s: &Arc<AcpSessions>, chat: &str, rid: &str, want: &str) -> Value {
+        let mut polled = Value::Null;
+        for _ in 0..100 {
+            polled = s.poll(rid, chat).await.unwrap();
+            if polled["state"] == want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        polled
+    }
+    async fn builder_start_in(
+        s: &Arc<AcpSessions>,
+        chat: &str,
+        rid: &str,
+        parts: Vec<crate::prompt_parts::PromptPart>,
+    ) -> Result<Value, String> {
         let binding: crate::generic_broker::ToolBinding = serde_json::from_value(json!({
             "schema":"openbox.tools.binding.v1","binding_id":format!("builder-{}", &rid[..8]),"revision":"r1",
             "tools":[{"name":"read_file","description":"Read a file","inputSchema":{"type":"object"},"toolkit_id":"builder"}]
         }))
         .unwrap();
         s.start(
-            "chat-t",
+            chat,
             "hello",
             rid,
             None,
@@ -5611,6 +5644,135 @@ mod dispatch_gate_fixture_tests {
             cancel_response("cancelled", "confirmed", "unknown")
         );
         assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        let _ = s.shutdown().await;
+
+        // A history session is never handed to another chat: the adapter
+        // returns chat-t's kept session ID for a new chat-u session, and it
+        // is refused before anything is saved, so the journal still loads.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let (first, next, other) = ("8".repeat(32), "9".repeat(32), "a".repeat(32));
+        inject_save_fault(&state_root(&f), "write_ahead", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &first).await.is_err());
+        builder_start(&s, &next)
+            .await
+            .expect("fresh session for chat-t");
+        wait_state(&s, "chat-t", &next, "completed").await;
+        let created = sessions_created(&f);
+        assert_eq!(created.len(), 2);
+        fs::write(f.adapter_dir.join("fake-mode"), "reuse-first-session").unwrap();
+        let error = builder_start_in(&s, "chat-u", &other, vec![])
+            .await
+            .expect_err("history session refused");
+        assert!(error.contains("collision"), "{error}");
+        assert_eq!(sessions_created(&f)[2], created[0]);
+        let _ = s.shutdown().await;
+        drop(s);
+        fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+        let s = sessions_with(&f, true).await.expect("journal still loads");
+        assert_eq!(
+            builder_start(&s, &first).await.unwrap()["thread_id"],
+            created[0]
+        );
+        let _ = s.shutdown().await;
+
+        // Warm continuation: round one completes, round two's own process
+        // exit is never confirmed, round three (a warm rebind) starts no
+        // second adapter. (A run that ends `unknown` keeps the chat busy at
+        // admission already.)
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rounds = ["b".repeat(32), "c".repeat(32), "d".repeat(32)];
+        builder_start(&s, &rounds[0]).await.expect("round one");
+        assert_eq!(
+            wait_state(&s, "chat-t", &rounds[0], "completed").await["state"],
+            "completed"
+        );
+        for _ in 0..100 {
+            if !s.generic_processes.lock().await.contains_key("chat-t") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Round two fails its write-ahead and its own process exit is not
+        // confirmed: settled as failed (so the chat is not busy), but its
+        // cleanup stays unconfirmed.
+        inject_save_fault(&state_root(&f), "write_ahead", SaveFault::BeforeReplace);
+        inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &rounds[1]).await.is_err());
+        assert_eq!(
+            s.cancel("chat-t", &rounds[1]).await.unwrap(),
+            cancel_response("unknown", "unconfirmed", "unchanged")
+        );
+        let adapters = adapters_started(&f);
+        // The Host's own startup adapter, then one per Builder round.
+        assert_eq!(adapters, 3);
+        let error = builder_start(&s, &rounds[2])
+            .await
+            .expect_err("round three refused");
+        assert_eq!(error, RESTART_REQUIRED);
+        assert_eq!(adapters_started(&f), adapters);
+        assert_eq!(prompts(&f), 1);
+        let _ = s.shutdown().await;
+
+        // Stop cannot get the run's lock in time: it still fences the run's
+        // question and approval, cleans up through the same single path and
+        // records the result, so every retried Stop reads the same answer.
+        let f = fixture("question");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "e".repeat(32);
+        builder_start(&s, &rid).await.expect("started");
+        let polled = wait_state(&s, "chat-t", &rid, "question").await;
+        assert_eq!(polled["state"], "question", "{polled}");
+        let (qid, revision) = (
+            string(&polled["question"], "id").to_owned(),
+            string(&polled["question"], "revision").to_owned(),
+        );
+        let lock = s
+            .cancel_locks
+            .lock()
+            .unwrap()
+            .entry(rid.clone())
+            .or_default()
+            .clone();
+        let held = lock.lock_owned().await;
+        let began = std::time::Instant::now();
+        let stopped = s.cancel("chat-t", &rid).await.unwrap();
+        let waited = began.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_secs(6)
+                && waited < std::time::Duration::from_secs(14),
+            "{waited:?}"
+        );
+        assert_eq!(
+            stopped,
+            cancel_response("cancelled", "confirmed", "unknown")
+        );
+        let after = s.poll(&rid, "chat-t").await.unwrap();
+        assert_eq!(after["state"], "unknown", "{after}");
+        assert!(
+            after["question"].is_null() && after["approval"].is_null(),
+            "{after}"
+        );
+        assert!(
+            s.question_respond(
+                "chat-t",
+                &rid,
+                &qid,
+                &revision,
+                "accept",
+                json!({"choice":"beta"})
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        drop(held);
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        assert!(!f.adapter_dir.join("elicitation.log").exists());
         let _ = s.shutdown().await;
 
         // Correlated receipt arrives and its save fails. Not written: stays

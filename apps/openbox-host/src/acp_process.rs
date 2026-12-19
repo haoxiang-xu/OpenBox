@@ -597,21 +597,25 @@ impl Process {
             return Err("ACP frame too large".into());
         }
         bytes.push(b'\n');
-        if self.broken.load(Ordering::Acquire) {
-            return Err("ACP connection unusable".into());
-        }
         let write = async {
             let mut stdin = self.stdin.lock().await;
+            // Checked under the writer lock, so a write queued behind a
+            // timed-out one never reuses the connection. The flag is set for
+            // the duration of the write and cleared only once the whole frame
+            // is flushed: a write cancelled by its deadline or failing midway
+            // leaves it set.
+            if self.broken.swap(true, Ordering::AcqRel) {
+                return Err("ACP connection unusable".to_owned());
+            }
             stdin.write_all(&bytes).await.map_err(|e| e.to_string())?;
-            stdin.flush().await.map_err(|e| e.to_string())
+            stdin.flush().await.map_err(|e| e.to_string())?;
+            self.broken.store(false, Ordering::Release);
+            Ok(())
         };
         match timeout(WRITE_DEADLINE, write).await {
             Ok(result) => result,
-            Err(_) => {
-                // Possibly a partial frame in the pipe: retire the connection.
-                self.broken.store(true, Ordering::Release);
-                Err("ACP write timed out; outcome unknown".into())
-            }
+            // Possibly a partial frame in the pipe: the connection stays retired.
+            Err(_) => Err("ACP write timed out; outcome unknown".into()),
         }
     }
     pub async fn request_metadata_model(
