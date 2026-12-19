@@ -536,6 +536,9 @@ impl StartRegistry {
     }
 }
 const CANCELLED_BEFORE_DISPATCH: &str = "OPENBOX_CANCELLED_BEFORE_DISPATCH";
+/// The run's process was taken by another cleanup path and its exit is not
+/// confirmed yet.
+const CLEANUP_ELSEWHERE: &str = "OPENBOX_PROCESS_CLEANUP_UNCONFIRMED";
 /// Removes a per-run Stop lock from the map when the last Stop using it ends.
 struct CancelLockCleanup<'a> {
     locks: &'a std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -928,9 +931,24 @@ fn runtime_answer(s: &State, rid: &str, chat: &str) -> Value {
     {
         out["identity"] = json!({"status":"refused","code":r["code"],"checked_at_unix_ms":r["checked_at_unix_ms"],"engine":r["engine"],"mismatched_roles":r["mismatched_roles"]});
         out["dispatch"] = json!({"status":"none"});
+        if owns_unconfirmed_exit(s, rid, chat) {
+            out["process"] = json!({"cleanup":"unconfirmed"});
+        }
         return out;
     }
-    json!({"schema":"openbox.offline.runtime.v1","chat_id":chat,"run_id":rid,"record":"not_found"})
+    let mut out = json!({"schema":"openbox.offline.runtime.v1","chat_id":chat,"run_id":rid,"record":"not_found"});
+    // No run record, but this run ID started an adapter whose exit is not
+    // confirmed: it is still being cleaned up, unlike a run never started.
+    if owns_unconfirmed_exit(s, rid, chat) {
+        out["process"] = json!({"cleanup":"unconfirmed"});
+    }
+    out
+}
+/// This run ID started an adapter for the chat whose exit is not confirmed.
+fn owns_unconfirmed_exit(s: &State, rid: &str, chat: &str) -> bool {
+    s.unconfirmed_exits
+        .get(chat)
+        .is_some_and(|owner| string(owner, "run_id") == rid)
 }
 #[allow(clippy::too_many_arguments)]
 fn admit_start(
@@ -1568,6 +1586,10 @@ impl AcpSessions {
         }
         Some(gone)
     }
+    /// Cleans up this run's own adapter process. `Ok` only when this call
+    /// confirmed the exit, or the run's ownership was already released by
+    /// whoever did. If another path holds the process (taken from the slot,
+    /// still exiting), the exit is not confirmed here.
     async fn cleanup_generic_process(&self, chat: &str, rid: &str) -> Result<(), String> {
         #[cfg(test)]
         if take_save_fault(&self.root, "cleanup").is_some() {
@@ -1582,16 +1604,32 @@ impl AcpSessions {
                 None
             }
         };
-        if let Some((_, process, task)) = slot {
-            task.abort();
-            let _ = task.await;
-            process
-                .shutdown()
-                .await
-                .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED".to_owned())?;
-            self.release_exit(chat, rid).await;
-        }
+        let Some((_, process, task)) = slot else {
+            return if self.owns_exit(chat, rid).await {
+                Err(CLEANUP_ELSEWHERE.into())
+            } else {
+                Ok(())
+            };
+        };
+        #[cfg(test)]
+        test_pause("cleanup_slot_taken", rid).await;
+        task.abort();
+        let _ = task.await;
+        process
+            .shutdown()
+            .await
+            .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED".to_owned())?;
+        self.release_exit(chat, rid).await;
         Ok(())
+    }
+    /// Whether this run ID still holds the chat's adapter ownership.
+    async fn owns_exit(&self, chat: &str, rid: &str) -> bool {
+        self.state
+            .lock()
+            .await
+            .unconfirmed_exits
+            .get(chat)
+            .is_some_and(|owner| string(owner, "run_id") == rid)
     }
     /// Releases the chat's adapter ownership held by this run ID, once its
     /// process exit is confirmed. If the release cannot be saved, the
@@ -1849,6 +1887,8 @@ impl AcpSessions {
             .await
             .get(chat)
             .is_some_and(|(run, _, _)| run == rid);
+        #[cfg(test)]
+        test_pause("after_had_slot", rid).await;
         let mut cleanup = Ok(());
         // Clean up by the run's own process ownership at failure time, not
         // by the slot snapshot taken before admission: another run's process
@@ -1857,7 +1897,9 @@ impl AcpSessions {
             if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
                 lab.finish().await;
             }
-            cleanup = self.cleanup_generic_process(chat, rid).await;
+            if had_slot {
+                cleanup = self.cleanup_generic_process(chat, rid).await;
+            }
         }
         // The Stop result this start would report if a Stop took it; used
         // only if the registry says so when the start settles.
@@ -3100,9 +3142,25 @@ impl AcpSessions {
         let response = cancel_response;
         // One synchronous decision against the start registry, taken while the
         // state lock is held so no fence can record the run in between.
-        let decision = {
+        let (decision, owned) = {
             let state = self.state.lock().await;
-            self.starts.stop(rid, chat, state.runs.contains_key(rid))
+            let owned = !state.runs.contains_key(rid)
+                && state
+                    .unconfirmed_exits
+                    .get(chat)
+                    .is_some_and(|owner| string(owner, "run_id") == rid);
+            (
+                self.starts.stop(rid, chat, state.runs.contains_key(rid)),
+                owned,
+            )
+        };
+        // A start that failed before its run record, with its adapter exit
+        // still unconfirmed, is not a run that never started.
+        let decision = match decision {
+            StopDecision::Result(result) if owned && result["cleanup"] != "unconfirmed" => {
+                StopDecision::Result(response("unknown", "unconfirmed", "unchanged"))
+            }
+            other => other,
         };
         match decision {
             StopDecision::Result(result) => return Ok(result),
@@ -3986,7 +4044,10 @@ impl AcpSessions {
             .map(|(chat, (rid, _, _))| (chat.clone(), rid.clone()))
             .collect();
         for (chat, rid) in keys {
-            self.cleanup_generic_process(&chat, &rid).await?;
+            match self.cleanup_generic_process(&chat, &rid).await {
+                Err(error) if error != CLEANUP_ELSEWHERE => return Err(error),
+                _ => {}
+            }
         }
         let process = self.process.read().await.clone();
         process.shutdown().await
@@ -6133,6 +6194,97 @@ mod dispatch_gate_fixture_tests {
             );
             assert_eq!(adapters_started(&f), adapters);
             let _ = s.shutdown().await;
+        }
+
+        // B fails in configuration and sees its own slot; before its cleanup
+        // runs, Host shutdown takes that slot and is still waiting for the
+        // process to exit. B must not report confirmed or release its
+        // ownership; the shutdown path releases it once it confirms.
+        for reopen_while_exiting in [true, false] {
+            let f = fixture("mode-refused");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let (b, c) = ("6b".repeat(16), "6c".repeat(16));
+            let (b_reached, b_resume) = pause_at("after_had_slot", &b);
+            let (taken, finish) = pause_at("cleanup_slot_taken", &b);
+            let run_b = {
+                let s = s.clone();
+                let b = b.clone();
+                tokio::spawn(async move { builder_start(&s, &b).await })
+            };
+            b_reached.await.unwrap();
+            let closing = {
+                let s = s.clone();
+                tokio::spawn(async move { s.shutdown().await })
+            };
+            taken.await.unwrap();
+            b_resume.send(()).unwrap();
+            assert!(run_b.await.unwrap().is_err());
+            assert!(!s.state.lock().await.runs.contains_key(&b));
+            assert_eq!(
+                s.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+                json!(b)
+            );
+            // Asked by its own run ID, B is still being cleaned up, unlike a
+            // run that never started.
+            assert_eq!(
+                s.runtime(&b, "chat-t").await.unwrap()["process"]["cleanup"],
+                "unconfirmed"
+            );
+            assert_eq!(
+                s.cancel("chat-t", &b).await.unwrap()["cleanup"],
+                "unconfirmed"
+            );
+            assert_eq!(
+                s.cancel("chat-t", &"6d".repeat(16)).await.unwrap()["cleanup"],
+                "not_applicable"
+            );
+            fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+            if reopen_while_exiting {
+                // A Host restarted on this journal now (the profile is still
+                // locked by this one, so its journal is read in a copy) still
+                // finds B's ownership, B's process group being alive, and
+                // starts no adapter.
+                let g = fixture("ok");
+                pin(&g, false);
+                let other = sessions_with(&g, true).await.expect("second host");
+                let _ = other.shutdown().await;
+                drop(other);
+                fs::copy(
+                    state_root(&f).join("state.json"),
+                    state_root(&g).join("state.json"),
+                )
+                .unwrap();
+                let other = sessions_with(&g, true).await.expect("restart on journal");
+                assert_eq!(
+                    other.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+                    json!(b)
+                );
+                let adapters = adapters_started(&g);
+                assert_eq!(
+                    builder_start(&other, &c)
+                        .await
+                        .expect_err("still owned by B"),
+                    RESTART_REQUIRED
+                );
+                assert_eq!(adapters_started(&g), adapters);
+                let _ = other.shutdown().await;
+            }
+            finish.send(()).unwrap();
+            closing.await.unwrap().expect("shutdown confirms the exit");
+            assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+            drop(s);
+            if !reopen_while_exiting {
+                // Once the exit was confirmed, a restarted Host may start one.
+                let s = sessions_with(&f, true).await.expect("restart");
+                assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+                let adapters = adapters_started(&f);
+                builder_start(&s, &c)
+                    .await
+                    .expect("new run after confirmed exit");
+                assert_eq!(adapters_started(&f), adapters + 1);
+                let _ = s.shutdown().await;
+            }
         }
 
         // Correlated receipt arrives and its save fails. Not written: stays
