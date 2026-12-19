@@ -85,12 +85,15 @@ for line in sys.stdin:
         log("init.log", message.get("params", {}).get("clientCapabilities"))
         version = 2 if MODE == "protocol-v2" else 1
         result = {"protocolVersion": version, "agentInfo": {"name": NAME, "version": "0.113.0"},
-                  "agentCapabilities": {"loadSession": False, "promptCapabilities": {}}}
+                  "agentCapabilities": {"loadSession": True, "promptCapabilities": {}}}
     elif method == "auth/status":
         result = {"state": "authenticated"}
     elif method == "session/new":
         result = {"sessionId": "0f0f0f0f-0000-4000-8000-000000000001",
                   "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]},
+                  **config_options()}
+    elif method == "session/load":
+        result = {"modes": {"currentModeId": CONFIG["mode"], "availableModes": [{"id": "default", "name": "Default"}]},
                   **config_options()}
     elif method == "session/set_config_option":
         key, value = message["params"].get("configId"), message["params"].get("value")
