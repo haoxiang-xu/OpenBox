@@ -596,6 +596,10 @@ struct State {
     /// Starts refused by the pre-dispatch gate before a run record existed
     /// (plan H3). Read by the runtime identity answer; never dispatched.
     runtime_refusals: HashMap<String, Value>,
+    /// Chats whose Builder adapter failed before any run record existed and
+    /// whose exit was never confirmed: chat -> the run ID that owned it. No
+    /// further adapter is spawned for such a chat.
+    unconfirmed_exits: HashMap<String, String>,
     next_seq: u64,
 }
 fn fail(s: impl ToString) -> String {
@@ -752,6 +756,15 @@ enum SaveFault {
 #[cfg(test)]
 static SAVE_FAULTS: std::sync::Mutex<Vec<(PathBuf, String, SaveFault)>> =
     std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+static TEST_ORPHANS: std::sync::Mutex<Vec<Arc<Process>>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+fn keep_orphan(slot: Option<GenericProcessSlot>) {
+    if let Some((_, process, task)) = slot {
+        task.abort();
+        TEST_ORPHANS.lock().unwrap().push(process);
+    }
+}
 #[cfg(test)]
 type Pause = (
     String,
@@ -1359,6 +1372,7 @@ impl AcpSessions {
             options: HashMap::new(),
             generations: HashMap::new(),
             runtime_refusals: HashMap::new(),
+            unconfirmed_exits: HashMap::new(),
             next_seq: 0,
         };
         if statefile.exists() {
@@ -1445,6 +1459,26 @@ impl AcpSessions {
             state.runtime_refusals =
                 serde_json::from_value(v.get("runtime_refusals").cloned().unwrap_or(json!({})))
                     .map_err(fail)?;
+            state.unconfirmed_exits =
+                serde_json::from_value(v.get("unconfirmed_exits").cloned().unwrap_or(json!({})))
+                    .map_err(fail)?;
+            if state
+                .unconfirmed_exits
+                .iter()
+                .any(|(chat, id)| chat.is_empty() || chat.len() > 128 || !valid_id(id))
+            {
+                return Err(fail("invalid unconfirmed exit"));
+            }
+            // A Stop that was still cleaning up when the Host went away never
+            // confirmed the exit.
+            for run in state.runs.values_mut() {
+                if run.get("cancel_pending").is_some() {
+                    run.as_object_mut().map(|o| o.remove("cancel_pending"));
+                    if run.get("cancel_result").is_none() {
+                        run["cancel_result"] = cancel_response("unknown", "unconfirmed", "unknown");
+                    }
+                }
+            }
             if state.runtime_refusals.iter().any(|(id, r)| {
                 !valid_id(id) || !valid_runtime_refusal(r) || state.runs.contains_key(id)
             }) {
@@ -1499,8 +1533,9 @@ impl AcpSessions {
     async fn take_generic_process(&self, chat: &str, rid: &str) -> Option<bool> {
         #[cfg(test)]
         if take_save_fault(&self.root, "cleanup").is_some() {
-            // The slot is emptied but the exit is never confirmed.
-            self.generic_processes.lock().await.remove(chat);
+            // The slot is emptied but the exit is never confirmed; the test
+            // keeps the process to shut it down itself.
+            keep_orphan(self.generic_processes.lock().await.remove(chat));
             return Some(false);
         }
         let slot = {
@@ -1519,7 +1554,7 @@ impl AcpSessions {
     async fn cleanup_generic_process(&self, chat: &str, rid: &str) -> Result<(), String> {
         #[cfg(test)]
         if take_save_fault(&self.root, "cleanup").is_some() {
-            self.generic_processes.lock().await.remove(chat);
+            keep_orphan(self.generic_processes.lock().await.remove(chat));
             return Err("injected cleanup failure".into());
         }
         let slot = {
@@ -1566,7 +1601,7 @@ impl AcpSessions {
             .map_err(|e| Commit::Uncertain(e.to_string()))
     }
     fn write_journal(&self, s: &State) -> Result<(), String> {
-        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs,"generations":s.generations,"runtime_refusals":s.runtime_refusals,"next_seq":s.next_seq});
+        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs,"generations":s.generations,"runtime_refusals":s.runtime_refusals,"unconfirmed_exits":s.unconfirmed_exits,"next_seq":s.next_seq});
         let mut tmp = tempfile::Builder::new()
             .prefix(".state-")
             .tempfile_in(&self.root)
@@ -1811,6 +1846,13 @@ impl AcpSessions {
         } else {
             cancel_response("cancelled", "not_applicable", "unchanged")
         };
+        // A failed start whose own adapter exit was not confirmed keeps the
+        // chat's cleanup owned by this run ID, even with no run record.
+        if result.is_err() && outcome["cleanup"] == "unconfirmed" {
+            let mut s = self.state.lock().await;
+            s.unconfirmed_exits.insert(chat.to_owned(), rid.to_owned());
+            let _ = self.save(&s);
+        }
         let result = match cleanup {
             Err(error) if result.is_err() => Err(error),
             _ => result,
@@ -2061,11 +2103,13 @@ impl AcpSessions {
                     return Err("chat busy".into());
                 }
                 let s = self.state.lock().await;
-                if s.runs.values().any(|r| {
-                    string(r, "chat_id") == chat
-                        && string(r, "tool_id") == "__generic__"
-                        && cleanup_unconfirmed(r)
-                }) {
+                if s.unconfirmed_exits.contains_key(chat)
+                    || s.runs.values().any(|r| {
+                        string(r, "chat_id") == chat
+                            && string(r, "tool_id") == "__generic__"
+                            && cleanup_unconfirmed(r)
+                    })
+                {
                     return Err(RESTART_REQUIRED.into());
                 }
             }
@@ -3051,6 +3095,12 @@ impl AcpSessions {
             if let Some(previous) = run.get("cancel_result") {
                 return Ok(previous.clone());
             }
+            if run.get("cancel_pending").is_some() {
+                // Another Stop owns this run's cleanup: wait for its result
+                // for a bounded time, or say it is not confirmed yet.
+                drop(state);
+                return Ok(self.await_cancel_result(rid).await);
+            }
             if string(run, "tool_id") != "__generic__" {
                 return Ok(response("unavailable", "not_applicable", "unchanged"));
             }
@@ -3081,6 +3131,10 @@ impl AcpSessions {
             run["approval"] = Value::Null;
             state.pending.remove(rid);
             state.questions.remove(rid);
+            // This Stop now owns the run's cleanup until it records a result.
+            if let Some(run) = state.runs.get_mut(rid) {
+                run["cancel_pending"] = json!(true);
+            }
             // Even if this save fails, the Stop goes on: native cancel and
             // process cleanup still run for this run ID, and the result below
             // reports only what was actually confirmed. A retried Stop then
@@ -3096,6 +3150,8 @@ impl AcpSessions {
                 None
             }
         };
+        #[cfg(test)]
+        test_pause("stop_cleanup_owned", rid).await;
         let cleanup = if let Some((_, process, task)) = slot {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
@@ -3124,9 +3180,27 @@ impl AcpSessions {
         let mut state = self.state.lock().await;
         if let Some(run) = state.runs.get_mut(rid) {
             run["cancel_result"] = result.clone();
+            run.as_object_mut().map(|o| o.remove("cancel_pending"));
         }
         let _ = self.commit(&state, "stop_result");
         Ok(result)
+    }
+    /// Waits for the Stop that owns this run's cleanup to record its result.
+    async fn await_cancel_result(&self, rid: &str) -> Value {
+        for _ in 0..300 {
+            if let Some(result) = self
+                .state
+                .lock()
+                .await
+                .runs
+                .get(rid)
+                .and_then(|r| r.get("cancel_result"))
+            {
+                return result.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        cancel_response("unknown", "unconfirmed", "unknown")
     }
     async fn poll_inner(&self, rid: &str, chat: &str) -> Result<Value, String> {
         let is_current = self
@@ -3997,6 +4071,7 @@ mod tests {
             options: HashMap::new(),
             generations: HashMap::new(),
             runtime_refusals: HashMap::new(),
+            unconfirmed_exits: HashMap::new(),
             next_seq: 0,
         };
         s.threads.insert("chat".into(), "session".into());
@@ -4286,6 +4361,7 @@ mod cold_recovery_tests {
             options: HashMap::new(),
             generations: HashMap::new(),
             runtime_refusals: HashMap::new(),
+            unconfirmed_exits: HashMap::new(),
             next_seq: 0,
         }
     }
@@ -5775,6 +5851,87 @@ mod dispatch_gate_fixture_tests {
         assert!(!f.adapter_dir.join("elicitation.log").exists());
         let _ = s.shutdown().await;
 
+        // Two Stops truly concurrent: the first owns the cleanup and is held
+        // before the process exits; the second, past its own lock deadline,
+        // waits for that same result instead of answering already_terminal.
+        let f = fixture("question");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "1a".repeat(16);
+        builder_start(&s, &rid).await.expect("started");
+        assert_eq!(
+            wait_state(&s, "chat-t", &rid, "question").await["state"],
+            "question"
+        );
+        let (reached, resume) = pause_at("stop_cleanup_owned", &rid);
+        let first = {
+            let s = s.clone();
+            let rid = rid.clone();
+            tokio::spawn(async move { s.cancel("chat-t", &rid).await })
+        };
+        reached.await.unwrap();
+        let second = {
+            let s = s.clone();
+            let rid = rid.clone();
+            tokio::spawn(async move { s.cancel("chat-t", &rid).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+        assert!(!second.is_finished(), "second Stop waits for the owner");
+        resume.send(()).unwrap();
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert_eq!(first, cancel_response("cancelled", "confirmed", "unknown"));
+        assert_eq!(second, first);
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), first);
+        let _ = s.shutdown().await;
+
+        // A second-round adapter fails in configuration before any run
+        // record exists and its exit is not confirmed: the chat keeps that
+        // cleanup owned, and the next run ID starts no adapter, also after a
+        // restart.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rounds = ["2b".repeat(16), "2c".repeat(16), "2d".repeat(16)];
+        builder_start(&s, &rounds[0]).await.expect("round one");
+        wait_state(&s, "chat-t", &rounds[0], "completed").await;
+        for _ in 0..100 {
+            if !s.generic_processes.lock().await.contains_key("chat-t") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        fs::write(f.adapter_dir.join("fake-mode"), "mode-refused").unwrap();
+        inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &rounds[1]).await.is_err());
+        assert!(!s.state.lock().await.runs.contains_key(&rounds[1]));
+        assert_eq!(
+            s.state.lock().await.unconfirmed_exits.get("chat-t"),
+            Some(&rounds[1])
+        );
+        fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+        let adapters = adapters_started(&f);
+        assert_eq!(
+            builder_start(&s, &rounds[2])
+                .await
+                .expect_err("no third adapter"),
+            RESTART_REQUIRED
+        );
+        assert_eq!(adapters_started(&f), adapters);
+        let _ = s.shutdown().await;
+        drop(s);
+        let s = sessions_with(&f, true).await.expect("restart");
+        let adapters = adapters_started(&f);
+        assert_eq!(
+            builder_start(&s, &rounds[2])
+                .await
+                .expect_err("still no adapter"),
+            RESTART_REQUIRED
+        );
+        // Only the restarted Host's own startup adapter was added.
+        assert_eq!(adapters_started(&f), adapters);
+        let _ = s.shutdown().await;
+
         // Correlated receipt arrives and its save fails. Not written: stays
         // unknown here and after a restart. Replaced but not synced: observed
         // here and after a restart, also when the next save (the run's
@@ -5954,6 +6111,13 @@ mod dispatch_gate_fixture_tests {
         // Every injected save fault was reached by its entry point.
         assert!(SAVE_FAULTS.lock().unwrap().is_empty());
         assert!(TEST_PAUSES.lock().unwrap().is_empty());
+        // Processes a cleanup fault took out of their slot: the test shuts
+        // each one down itself and confirms its process group is gone.
+        let orphans: Vec<_> = TEST_ORPHANS.lock().unwrap().drain(..).collect();
+        assert!(!orphans.is_empty());
+        for process in orphans {
+            process.shutdown().await.expect("orphan process group gone");
+        }
         *TEST_PINS.lock().unwrap() = None;
     }
 }
