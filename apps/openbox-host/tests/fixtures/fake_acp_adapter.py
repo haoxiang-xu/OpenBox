@@ -11,13 +11,22 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-MODE = open(os.path.join(HERE, "fake-mode")).read().strip()
+def mode():
+    return open(os.path.join(HERE, "fake-mode")).read().strip()
+
+
+MODE = mode()
 NAME = "@agentclientprotocol/claude-agent-acp"
 
 
 def send(message):
     sys.stdout.write(json.dumps(message) + "\n")
     sys.stdout.flush()
+
+
+def mode_option(current):
+    return {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": current,
+            "options": [{"value": v, "name": v} for v in ("default", "acceptEdits", "bypassPermissions")]}
 
 
 def log(name, value):
@@ -55,6 +64,7 @@ def ask_question(session):
 
 
 for line in sys.stdin:
+    MODE = mode()
     message = json.loads(line)
     method, ident = message.get("method"), message.get("id")
     if ident is None:
@@ -68,10 +78,16 @@ for line in sys.stdin:
         result = {"state": "authenticated"}
     elif method == "session/new":
         result = {"sessionId": "0f0f0f0f-0000-4000-8000-000000000001",
-                  "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]}}
-    elif method == "session/set_mode" and MODE == "mode-refused":
-        send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "mode not accepted"}})
-        continue
+                  "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]},
+                  "configOptions": [mode_option("default")]}
+    elif method == "session/set_config_option" and message["params"].get("configId") == "mode":
+        if MODE == "mode-refused":
+            send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "mode not accepted"}})
+            continue
+        # mode-wrong: success, but a weaker mode applied; mode-missing:
+        # success with no mode option in the read-back.
+        value = {"mode-wrong": "bypassPermissions"}.get(MODE, message["params"].get("value"))
+        result = {"configOptions": [] if MODE == "mode-missing" else [mode_option(value)]}
     elif method == "session/prompt":
         log("prompts.log", message.get("params", {}).get("sessionId"))
         if MODE == "prompt-no-answer":

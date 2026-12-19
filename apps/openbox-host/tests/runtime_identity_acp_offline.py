@@ -211,9 +211,10 @@ def o6_to_o8(engine, root, model):
         extra = host.call('/v1/offline/runtime', {**request, 'extra': 1})
         bad_schema = host.call('/v1/offline/runtime', {**request, 'schema': 'openbox.offline.runtime-request.v2'})
         assert bad_schema[0] == 400, bad_schema
-        assert extra[0] in (400, 422), extra
+        # axum 0.8 Json rejection: an unknown field fails deserialization, 422.
+        assert extra[0] == 422, extra
         results.append({'case': 'O8', 'unknown': 'not_found', 'foreign_chat': 'not_found',
-                        'bad_bearer': 401, 'extra_field': extra[0], 'bad_schema': 400})
+                        'bad_bearer': 401, 'extra_field': 422, 'bad_schema': 400})
 
         # O7: the Host dies right after the ACK; the record decides.
         chat, rid = 'o7-chat', '7' * 32

@@ -781,12 +781,13 @@ fn runtime_answer(s: &State, rid: &str, chat: &str) -> Value {
             "components",
             "protocol",
             "agent",
+            "effective",
             "capabilities",
         ]
         .iter()
         .all(|k| runtime.get(*k).is_some_and(|v| !v.is_null()));
         out["identity"] = if complete {
-            json!({"status":"verified","verified_at_unix_ms":runtime["verified_at_unix_ms"],"host":runtime["host"],"engine":runtime["engine"],"components":runtime["components"],"protocol":runtime["protocol"],"agent":runtime["agent"],"effective":run.get("effective_config").cloned().unwrap_or(Value::Null),"capabilities":runtime["capabilities"]})
+            json!({"status":"verified","verified_at_unix_ms":runtime["verified_at_unix_ms"],"host":runtime["host"],"engine":runtime["engine"],"components":runtime["components"],"protocol":runtime["protocol"],"agent":runtime["agent"],"effective":runtime["effective"],"capabilities":runtime["capabilities"]})
         } else {
             json!({"status":"unconfirmed","reason":"OPENBOX_RUNTIME_UNCONFIRMED"})
         };
@@ -2041,9 +2042,11 @@ impl AcpSessions {
         }
         let prepared: Result<(Option<String>, Value), String> = async {
             let mut effective_reasoning_effort: Option<String> = None;
-            let setup = if self.pupu_chat {
+            let setup = if self.pupu_chat || self.official_chat {
                 // Apply the fixed permission mode through configOptions so the
-                // adapter's resulting value is read back, for both engines.
+                // adapter's resulting value is read back, for both engines. A
+                // successful reply whose mode is wrong or missing is refused
+                // before any prompt, and the read-back is the run's snapshot.
                 let mode = generic_permission_mode(&self.engine);
                 process
                     .request(
@@ -2083,6 +2086,7 @@ impl AcpSessions {
                             .map(|x| string(x, "currentValue"))
                             .collect();
                         if selected == ["read-only"] {
+                            session_options = v;
                             Ok(())
                         } else {
                             Err("read-only mode not accepted".into())
@@ -2244,7 +2248,8 @@ impl AcpSessions {
             let cold_recovery = cold.as_ref().map_or(Value::Null, |(generation, _)| {
                 json!({"from_generation":generation["generation"],"from_run":generation["run_id"],"identity_digest":generation["identity_digest"]})
             });
-            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null,"runtime":self.runtime_snapshot(&process.runtime),"dispatch":"none"}));
+            let effective_snapshot = effective.clone();
+            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null,"runtime":self.runtime_snapshot(&process.runtime, &effective_snapshot),"dispatch":"none"}));
             self.save(&s)?;
         }
         if let Some(lab) = &lab
@@ -2281,7 +2286,13 @@ impl AcpSessions {
             // Write-ahead: from here a restart cannot prove the prompt was not
             // sent, so the persisted dispatch is `unknown` until observed.
             run["dispatch"] = json!("unknown");
-            self.save(&s)?;
+            if let Err(error) = self.save(&s) {
+                // Not durable, so not sent: the prompt never goes out.
+                if let Some(run) = s.runs.get_mut(rid) {
+                    run["dispatch"] = json!("none");
+                }
+                return Err(error);
+            }
         }
         let has_images = attachment_prompt.iter().any(|part| part["type"] == "image");
         let mut prompt = vec![json!({"type":"text","text":text})];
@@ -2545,7 +2556,13 @@ impl AcpSessions {
             rid.to_owned(),
             json!({"chat_id":chat,"intent_sha256":intent,"code":code,"engine":self.engine,"mismatched_roles":roles,"checked_at_unix_ms":unix_ms()}),
         );
-        self.save(&s)
+        // Published only once durable: a refusal a restart could not read
+        // back is never reported by this process either.
+        if let Err(error) = self.save(&s) {
+            s.runtime_refusals.remove(rid);
+            return Err(error);
+        }
+        Ok(())
     }
     async fn set_dispatch(&self, rid: &str, status: &str) {
         let mut s = self.state.lock().await;
@@ -2554,7 +2571,16 @@ impl AcpSessions {
         {
             run["dispatch"] = json!(status);
             run["dispatch_observed_at_unix_ms"] = json!(unix_ms());
-            let _ = self.save(&s);
+            // Published only once durable; otherwise it stays `unknown`, the
+            // same answer a restart would give.
+            if self.save(&s).is_err()
+                && let Some(run) = s.runs.get_mut(rid)
+            {
+                run["dispatch"] = json!("unknown");
+                if let Some(m) = run.as_object_mut() {
+                    m.remove("dispatch_observed_at_unix_ms");
+                }
+            }
         }
     }
     /// Read-only runtime identity answer (plan H4, `openbox.offline.runtime.v1`).
@@ -2570,11 +2596,13 @@ impl AcpSessions {
     /// Identity persisted with a run at admission: the spawned process's
     /// verified runtime plus this Host's digest and instance capabilities, so
     /// a later Host answers with the original snapshot, never its own.
-    fn runtime_snapshot(&self, runtime: &Value) -> Value {
+    fn runtime_snapshot(&self, runtime: &Value, effective: &Value) -> Value {
         if !runtime.is_object() {
             return Value::Null;
         }
         let mut snapshot = runtime.clone();
+        // The configuration the adapter reported back for this run.
+        snapshot["effective"] = effective.clone();
         snapshot["host"] =
             json!({"sha256":self.host_sha256,"contract":"openbox.offline.capabilities.v1"});
         // The same values the instance capability answers report.
@@ -3991,13 +4019,16 @@ mod cold_recovery_tests {
         let rid = "a".repeat(32);
         let host = json!({"sha256":"h-at-admission","contract":"openbox.offline.capabilities.v1"});
         let caps = json!({"pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":0,"question":true});
-        let runtime = json!({"engine":"codex","components":[],"protocol":{"acp":1},"agent":{"name":"n","version":"v"},"verified_at_unix_ms":1,"host":host,"capabilities":caps});
+        let runtime = json!({"engine":"codex","components":[],"protocol":{"acp":1},"agent":{"name":"n","version":"v"},"verified_at_unix_ms":1,"host":host,"capabilities":caps,"effective":{"mode":"read-only"}});
         for (dispatch, expect) in [
             ("none", "none"),
             ("unknown", "unknown"),
             ("observed", "observed"),
         ] {
-            s.runs.insert(rid.clone(), json!({"chat_id":"c","runtime":runtime,"dispatch":dispatch,"effective_config":{"mode":"read-only"}}));
+            s.runs.insert(
+                rid.clone(),
+                json!({"chat_id":"c","runtime":runtime,"dispatch":dispatch}),
+            );
             let v = runtime_answer(&s, &rid, "c");
             assert_eq!(v["record"], "found");
             assert_eq!(v["identity"]["status"], "verified");
@@ -4614,7 +4645,7 @@ mod dispatch_gate_fixture_tests {
         pins.insert("cli".to_owned(), digest(&f.adapter_dir.join("claude")));
         *TEST_PINS.lock().unwrap() = Some(pins);
     }
-    fn config(f: &Fixture) -> SessionConfig {
+    fn config(f: &Fixture, chat_capabilities: bool) -> SessionConfig {
         SessionConfig {
             process: ProcessConfig {
                 engine: "claude".into(),
@@ -4634,7 +4665,7 @@ mod dispatch_gate_fixture_tests {
             iso: PathBuf::new(),
             official_chat: true,
             pupu_chat: false,
-            chat_capabilities: false,
+            chat_capabilities,
             cold_resume: false,
         }
     }
@@ -4644,9 +4675,12 @@ mod dispatch_gate_fixture_tests {
             .unwrap_or(0)
     }
     async fn sessions(f: &Fixture) -> Result<Arc<AcpSessions>, String> {
+        sessions_with(f, false).await
+    }
+    async fn sessions_with(f: &Fixture, caps: bool) -> Result<Arc<AcpSessions>, String> {
         fs::create_dir_all(f.root.join("chat-state")).unwrap();
         fs::set_permissions(f.root.join("chat-state"), fs::Permissions::from_mode(0o700)).unwrap();
-        AcpSessions::new(config(f)).await
+        AcpSessions::new(config(f, caps)).await
     }
     async fn start(s: &Arc<AcpSessions>, rid: &str) -> Result<Value, String> {
         s.start("chat-1", "hello", rid, None, None, None, None, None, vec![])
@@ -4709,6 +4743,90 @@ mod dispatch_gate_fixture_tests {
         );
         let _ = s.shutdown().await;
 
+        // O4 (fixture): the adapter accepts the request but reads back a
+        // wrong or missing mode. Same refusal, zero prompts.
+        for (mode, rid) in [
+            ("mode-wrong", "8".repeat(32)),
+            ("mode-missing", "9".repeat(32)),
+        ] {
+            let f = fixture(mode);
+            pin(&f, false);
+            let s = sessions(&f).await.expect("gate passes");
+            assert_eq!(
+                start(&s, &rid).await,
+                Err(MODE_UNAVAILABLE.into()),
+                "{mode}"
+            );
+            assert_eq!(prompts(&f), 0, "{mode}");
+            let answer = s.runtime(&rid, "chat-1").await.unwrap();
+            assert_eq!(answer["identity"]["code"], MODE_UNAVAILABLE, "{mode}");
+            assert_eq!(answer["dispatch"]["status"], "none", "{mode}");
+            let _ = s.shutdown().await;
+        }
+
+        // O1 (fixture) on an already started Host: a Builder tool run spawns
+        // its own adapter, whose bytes no longer match. The original run ID
+        // reads refused / none, a retry keeps the refusal, zero prompts.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let adapter = f.adapter_dir.join("claude-agent-acp");
+        let mut bytes = fs::read(&adapter).unwrap();
+        bytes.push(b'\n');
+        fs::write(&adapter, bytes).unwrap();
+        let binding: crate::generic_broker::ToolBinding = serde_json::from_value(json!({
+            "schema":"openbox.tools.binding.v1","binding_id":"builder","revision":"r1",
+            "tools":[{"name":"read_file","description":"Read a file","inputSchema":{"type":"object"},"toolkit_id":"builder"}]
+        }))
+        .unwrap();
+        let rid = "b".repeat(32);
+        let tool_start = || {
+            s.start(
+                "chat-t",
+                "hello",
+                &rid,
+                None,
+                None,
+                None,
+                Some(binding.clone()),
+                None,
+                vec![],
+            )
+        };
+        assert_eq!(tool_start().await, Err(RUNTIME_IDENTITY_MISMATCH.into()));
+        assert_eq!(tool_start().await, Err(RUNTIME_IDENTITY_MISMATCH.into()));
+        assert_eq!(prompts(&f), 0);
+        let answer = s.runtime(&rid, "chat-t").await.unwrap();
+        assert_eq!(answer["identity"]["status"], "refused", "{answer}");
+        assert_eq!(answer["identity"]["mismatched_roles"], json!(["adapter"]));
+        assert_eq!(answer["dispatch"]["status"], "none");
+        let _ = s.shutdown().await;
+
+        // A refusal that cannot be made durable is not published: H4 stays
+        // not_found in this process and after a restart on the same state.
+        let f = fixture("mode-refused");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let rid = "a".repeat(32);
+        let state_dir = f.root.join("chat-state");
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let error = start(&s, &rid).await.expect_err("save fails");
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_ne!(error, MODE_UNAVAILABLE);
+        assert_eq!(
+            s.runtime(&rid, "chat-1").await.unwrap()["record"],
+            "not_found"
+        );
+        assert_eq!(prompts(&f), 0);
+        let _ = s.shutdown().await;
+        drop(s);
+        let s = sessions(&f).await.expect("restart");
+        assert_eq!(
+            s.runtime(&rid, "chat-1").await.unwrap()["record"],
+            "not_found"
+        );
+        let _ = s.shutdown().await;
+
         // Positive control and dispatch evidence.
         let f = fixture("ok");
         pin(&f, false);
@@ -4729,6 +4847,11 @@ mod dispatch_gate_fixture_tests {
             answer["identity"]["host"]["contract"],
             "openbox.offline.capabilities.v1"
         );
+        // H4 reports the mode the adapter read back for this run.
+        assert_eq!(
+            answer["identity"]["effective"]["mode"], "default",
+            "{answer}"
+        );
         assert_eq!(prompts(&f), 1);
         let _ = s.shutdown().await;
 
@@ -4748,6 +4871,22 @@ mod dispatch_gate_fixture_tests {
         let answer = s.runtime(&rid, "chat-1").await.unwrap();
         assert_eq!(answer["identity"]["status"], "verified");
         assert_eq!(answer["dispatch"]["status"], "unknown", "{answer}");
+        // An observation that cannot be made durable is not published.
+        let state_dir = f.root.join("chat-state");
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        s.set_dispatch(&rid, "observed").await;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            s.runtime(&rid, "chat-1").await.unwrap()["dispatch"]["status"],
+            "unknown"
+        );
+        let _ = s.shutdown().await;
+        drop(s);
+        let s = sessions(&f).await.expect("restart");
+        assert_eq!(
+            s.runtime(&rid, "chat-1").await.unwrap()["dispatch"]["status"],
+            "unknown"
+        );
         let _ = s.shutdown().await;
 
         // O5 (fixture, positive): a canonical Claude question reaches the
