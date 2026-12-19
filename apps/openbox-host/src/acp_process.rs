@@ -124,6 +124,19 @@ fn pinned_components(engine: &str) -> Value {
         _ => Value::Null,
     }
 }
+/// The pre-dispatch handshake gate: the exact ACP protocol and the pinned
+/// adapter identity. Anything else is `OPENBOX_PROTOCOL_UNSUPPORTED`.
+fn initialize_accepted(engine: &str, v: &Value) -> bool {
+    let (name, version) = if engine == "codex" {
+        ("@agentclientprotocol/codex-acp", "2.12.1")
+    } else {
+        ("@agentclientprotocol/claude-agent-acp", "0.113.0")
+    };
+    v["protocolVersion"] == 1
+        && v["agentInfo"]["version"] == version
+        && v["agentInfo"]["name"] == name
+        && v["agentCapabilities"].is_object()
+}
 fn private_dir(path: &Path) -> Result<(), String> {
     let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.permissions().mode() & 0o077 != 0 {
@@ -523,22 +536,7 @@ impl Process {
         };
         let init = process.request("initialize", json!({"protocolVersion":1,"clientCapabilities":capabilities,"clientInfo":{"name":"openbox-offline","version":"0.1"}})).await;
         match init {
-            Ok(v)
-                if v["protocolVersion"] == 1
-                    && v["agentInfo"]["version"]
-                        == if config.engine == "codex" {
-                            "2.12.1"
-                        } else {
-                            "0.113.0"
-                        }
-                    && v["agentInfo"]["name"]
-                        == if config.engine == "codex" {
-                            "@agentclientprotocol/codex-acp"
-                        } else {
-                            "@agentclientprotocol/claude-agent-acp"
-                        }
-                    && v["agentCapabilities"].is_object() =>
-            {
+            Ok(v) if initialize_accepted(&config.engine, &v) => {
                 process.runtime = json!({
                     "engine": engine,
                     "components": pinned_components(&engine),
@@ -601,23 +599,18 @@ impl Process {
             json!({"sessionId":session_id,"configId":config_id,"value":value}),
             true,
             None,
-            None,
         )
         .await
     }
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.request_inner(method, params, false, None, None).await
+        self.request_inner(method, params, false, None).await
     }
-    /// Sends `session/prompt`. `sent` fires once the whole request has been
-    /// written and flushed to the adapter's stdin: the dispatch the Host
-    /// itself observed. It never fires if the write failed or never started.
     pub async fn request_prompt(
         &self,
         params: Value,
         waiting: Arc<AtomicBool>,
-        sent: Option<oneshot::Sender<()>>,
     ) -> Result<Value, String> {
-        self.request_inner("session/prompt", params, false, Some(waiting), sent)
+        self.request_inner("session/prompt", params, false, Some(waiting))
             .await
     }
     pub async fn cancel_session(&self, session_id: &str) -> Result<(), String> {
@@ -632,7 +625,6 @@ impl Process {
         params: Value,
         metadata_model: bool,
         waiting: Option<Arc<AtomicBool>>,
-        sent: Option<oneshot::Sender<()>>,
     ) -> Result<Value, String> {
         if self.official
             && !self.official_chat
@@ -653,9 +645,6 @@ impl Process {
         {
             self.pending.lock().await.remove(&id);
             return Err(e);
-        }
-        if let Some(sent) = sent {
-            let _ = sent.send(());
         }
         let mut active = Duration::ZERO;
         loop {
@@ -742,6 +731,25 @@ mod official_method_tests {
     }
 }
 
+#[cfg(test)]
+mod initialize_gate_tests {
+    use super::*;
+    #[test]
+    fn only_the_pinned_protocol_and_adapter_pass() {
+        let ok = json!({"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.113.0"},"agentCapabilities":{}});
+        assert!(initialize_accepted("claude", &ok));
+        let mut v2 = ok.clone();
+        v2["protocolVersion"] = json!(2);
+        assert!(!initialize_accepted("claude", &v2));
+        let mut other = ok.clone();
+        other["agentInfo"]["version"] = json!("0.114.0");
+        assert!(!initialize_accepted("claude", &other));
+        assert!(!initialize_accepted("codex", &ok));
+        let mut no_caps = ok;
+        no_caps["agentCapabilities"] = Value::Null;
+        assert!(!initialize_accepted("claude", &no_caps));
+    }
+}
 #[cfg(test)]
 mod broker_timeout_tests {
     use super::*;

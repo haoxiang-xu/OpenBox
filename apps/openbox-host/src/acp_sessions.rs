@@ -195,6 +195,8 @@ pub struct SessionConfig {
 }
 type GenericProcessSlot = (String, Arc<Process>, tokio::task::JoinHandle<()>);
 pub struct AcpSessions {
+    /// SHA-256 of this Host executable, read once at startup.
+    host_sha256: String,
     process: RwLock<Arc<Process>>,
     process_config: ProcessConfig,
     generic_processes: Mutex<HashMap<String, GenericProcessSlot>>,
@@ -685,6 +687,16 @@ fn unix_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+fn intent_digest(text: &str, model: Option<&str>, tool: Option<&str>, skill: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let encoded = serde_json::to_vec(&json!([text, model, tool, skill])).unwrap_or_default();
+    format!("{:x}", Sha256::digest(encoded))
+}
+/// Dispatch status proven by the prompt request's own outcome: only a
+/// correlated successful response confirms the adapter received it.
+fn dispatch_after_prompt(result: &Result<Value, String>) -> Option<&'static str> {
+    result.as_ref().ok().map(|_| "observed")
+}
 fn valid_runtime_refusal(r: &Value) -> bool {
     r.as_object().is_some_and(|m| {
         let mut keys: Vec<_> = m.keys().map(String::as_str).collect();
@@ -694,6 +706,7 @@ fn valid_runtime_refusal(r: &Value) -> bool {
             "checked_at_unix_ms",
             "code",
             "engine",
+            "intent_sha256",
             "mismatched_roles",
         ]
     }) && matches!(
@@ -705,7 +718,13 @@ fn valid_runtime_refusal(r: &Value) -> bool {
             .all(|x| matches!(x.as_str(), Some("adapter" | "cli" | "runtime" | "helper")))
     })
 }
-fn runtime_answer(s: &State, rid: &str, chat: &str) -> Value {
+fn host_executable_sha256() -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let exe = std::env::current_exe().map_err(fail)?;
+    let bytes = fs::read(exe).map_err(fail)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+fn runtime_answer(s: &State, rid: &str, chat: &str, host: &Value, capabilities: &Value) -> Value {
     let mut out =
         json!({"schema":"openbox.offline.runtime.v1","chat_id":chat,"run_id":rid,"record":"found"});
     if let Some(run) = s.runs.get(rid).filter(|r| string(r, "chat_id") == chat) {
@@ -719,7 +738,7 @@ fn runtime_answer(s: &State, rid: &str, chat: &str) -> Value {
         };
         let runtime = &run["runtime"];
         out["identity"] = if runtime.is_object() {
-            json!({"status":"verified","verified_at_unix_ms":runtime["verified_at_unix_ms"],"engine":runtime["engine"],"components":runtime["components"],"protocol":runtime["protocol"],"agent":runtime["agent"]})
+            json!({"status":"verified","verified_at_unix_ms":runtime["verified_at_unix_ms"],"host":host,"engine":runtime["engine"],"components":runtime["components"],"protocol":runtime["protocol"],"agent":runtime["agent"],"effective":run.get("effective_config").cloned().unwrap_or(Value::Null),"capabilities":capabilities})
         } else {
             json!({"status":"unconfirmed","reason":"OPENBOX_RUNTIME_UNCONFIRMED"})
         };
@@ -748,6 +767,17 @@ fn admit_start(
     tool: Option<&str>,
     skill: &Value,
 ) -> Result<Option<Value>, String> {
+    if let Some(r) = s.runtime_refusals.get(rid) {
+        // A gate refusal is the original outcome of this run ID: the same
+        // request gets the same refusal, a different one is a conflict, and
+        // fixing the assets never turns this ID into a new dispatch.
+        if string(r, "chat_id") == chat
+            && string(r, "intent_sha256") == intent_digest(text, model, tool, skill)
+        {
+            return Err(string(r, "code").to_owned());
+        }
+        return Err("run identity conflict".into());
+    }
     if let Some(r) = s.runs.get(rid) {
         if !same_intent(r, chat, text, model)
             || r.get("tool_id").and_then(Value::as_str) != tool
@@ -1267,6 +1297,7 @@ impl AcpSessions {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let this = Arc::new(Self {
+            host_sha256: host_executable_sha256()?,
             process: RwLock::new(process.clone()),
             process_config,
             generic_processes: Mutex::new(HashMap::new()),
@@ -1777,7 +1808,9 @@ impl AcpSessions {
                 Ok(spawned) => spawned,
                 Err(error) => {
                     if let Some((code, roles)) = crate::offline_acp_process::gate_refusal(&error) {
-                        self.record_runtime_refusal(chat, rid, code, roles).await?;
+                        let intent = intent_digest(text, model_id, tool_id, &skill_metadata);
+                        self.record_runtime_refusal(chat, rid, &intent, code, roles)
+                            .await?;
                         return Err(code.into());
                     }
                     return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
@@ -2158,7 +2191,6 @@ impl AcpSessions {
                 json!({"from_generation":generation["generation"],"from_run":generation["run_id"],"identity_digest":generation["identity_digest"]})
             });
             s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null,"runtime":process.runtime.clone(),"dispatch":"none"}));
-            s.runtime_refusals.remove(rid);
             self.save(&s)?;
         }
         if let Some(lab) = &lab
@@ -2255,24 +2287,15 @@ impl AcpSessions {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             });
-            let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
-            let observer = {
-                let me = me.clone();
-                let rid = rid.clone();
-                tokio::spawn(async move {
-                    if sent_rx.await.is_ok() {
-                        me.mark_dispatch_observed(&rid).await;
-                    }
-                })
-            };
             let result = process
-                .request_prompt(
-                    json!({"sessionId":sid,"prompt":prompt}),
-                    waiting,
-                    Some(sent_tx),
-                )
+                .request_prompt(json!({"sessionId":sid,"prompt":prompt}), waiting)
                 .await;
-            let _ = observer.await;
+            // Only the adapter's response to this exact request (correlated
+            // by JSON-RPC id) confirms receipt. A local pipe write, a timeout
+            // or a closed connection leaves dispatch `unknown`.
+            if let Some(status) = dispatch_after_prompt(&result) {
+                me.set_dispatch(&rid, status).await;
+            }
             watcher.abort();
             let generic_result = if let Some(generic) = &generic_lab {
                 generic.finish().await;
@@ -2456,25 +2479,26 @@ impl AcpSessions {
         &self,
         chat: &str,
         rid: &str,
+        intent: &str,
         code: &str,
         roles: Vec<String>,
     ) -> Result<(), String> {
         let mut s = self.state.lock().await;
-        if s.runs.contains_key(rid) {
+        if s.runs.contains_key(rid) || s.runtime_refusals.contains_key(rid) {
             return Ok(());
         }
         s.runtime_refusals.insert(
             rid.to_owned(),
-            json!({"chat_id":chat,"code":code,"engine":self.engine,"mismatched_roles":roles,"checked_at_unix_ms":unix_ms()}),
+            json!({"chat_id":chat,"intent_sha256":intent,"code":code,"engine":self.engine,"mismatched_roles":roles,"checked_at_unix_ms":unix_ms()}),
         );
         self.save(&s)
     }
-    async fn mark_dispatch_observed(&self, rid: &str) {
+    async fn set_dispatch(&self, rid: &str, status: &str) {
         let mut s = self.state.lock().await;
         if let Some(run) = s.runs.get_mut(rid)
             && string(run, "dispatch") == "unknown"
         {
-            run["dispatch"] = json!("observed");
+            run["dispatch"] = json!(status);
             run["dispatch_observed_at_unix_ms"] = json!(unix_ms());
             let _ = self.save(&s);
         }
@@ -2486,8 +2510,11 @@ impl AcpSessions {
         if chat.is_empty() || chat.len() > 128 || !valid_id(rid) {
             return Err("invalid input".into());
         }
+        let host = json!({"sha256":self.host_sha256,"contract":"openbox.offline.capabilities.v1"});
+        // The same values the instance capability answers report.
+        let capabilities = json!({"pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":if self.cold_resume_supported() { 1 } else { 0 },"question":self.supports_questions()});
         let s = self.state.lock().await;
-        Ok(runtime_answer(&s, rid, chat))
+        Ok(runtime_answer(&s, rid, chat, &host, &capabilities))
     }
     pub async fn poll(&self, rid: &str, chat: &str) -> Result<Value, String> {
         let mut out = self.poll_inner(rid, chat).await?;
@@ -3896,6 +3923,8 @@ mod cold_recovery_tests {
     #[test]
     fn runtime_answer_separates_identity_from_dispatch() {
         let mut s = state();
+        let host = json!({"sha256":"h","contract":"openbox.offline.capabilities.v1"});
+        let caps = json!({"pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":0,"question":true});
         let rid = "a".repeat(32);
         let runtime = json!({"engine":"codex","components":[],"protocol":{"acp":1},"agent":{"name":"n","version":"v"},"verified_at_unix_ms":1});
         for (dispatch, expect) in [
@@ -3905,31 +3934,41 @@ mod cold_recovery_tests {
         ] {
             s.runs.insert(
                 rid.clone(),
-                json!({"chat_id":"c","runtime":runtime,"dispatch":dispatch}),
+                json!({"chat_id":"c","runtime":runtime,"dispatch":dispatch,"effective_config":{"mode":"read-only"}}),
             );
-            let v = runtime_answer(&s, &rid, "c");
+            let v = runtime_answer(&s, &rid, "c", &host, &caps);
             assert_eq!(v["record"], "found");
             assert_eq!(v["identity"]["status"], "verified");
             assert_eq!(v["dispatch"]["status"], expect);
+            assert_eq!(v["identity"]["host"], host);
+            assert_eq!(v["identity"]["effective"]["mode"], "read-only");
+            assert_eq!(v["identity"]["capabilities"], caps);
         }
         // A record from before the field existed proves neither identity nor dispatch.
         s.runs.insert(rid.clone(), json!({"chat_id":"c"}));
-        let v = runtime_answer(&s, &rid, "c");
+        let v = runtime_answer(&s, &rid, "c", &host, &caps);
         assert_eq!(v["identity"]["status"], "unconfirmed");
         assert_eq!(v["dispatch"]["status"], "unknown");
         // A foreign chat never sees the record.
-        assert_eq!(runtime_answer(&s, &rid, "other")["record"], "not_found");
-        assert!(runtime_answer(&s, &rid, "other").get("identity").is_none());
+        assert_eq!(
+            runtime_answer(&s, &rid, "other", &host, &caps)["record"],
+            "not_found"
+        );
+        assert!(
+            runtime_answer(&s, &rid, "other", &host, &caps)
+                .get("identity")
+                .is_none()
+        );
         // Gate refusal: refused identity, provably no dispatch.
         let refused = "b".repeat(32);
-        let r = json!({"chat_id":"c","code":crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH,"engine":"claude","mismatched_roles":["adapter"],"checked_at_unix_ms":2});
+        let r = json!({"chat_id":"c","code":crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH,"engine":"claude","mismatched_roles":["adapter"],"checked_at_unix_ms":2,"intent_sha256":intent_digest("hi", None, None, &Value::Null)});
         assert!(valid_runtime_refusal(&r));
         s.runtime_refusals.insert(refused.clone(), r);
-        let v = runtime_answer(&s, &refused, "c");
+        let v = runtime_answer(&s, &refused, "c", &host, &caps);
         assert_eq!(v["identity"]["status"], "refused");
         assert_eq!(v["dispatch"]["status"], "none");
         assert_eq!(
-            runtime_answer(&s, &"c".repeat(32), "c")["record"],
+            runtime_answer(&s, &"c".repeat(32), "c", &host, &caps)["record"],
             "not_found"
         );
         let mut extra = s.runtime_refusals[&refused].clone();
@@ -3938,6 +3977,66 @@ mod cold_recovery_tests {
         let mut bad_role = s.runtime_refusals[&refused].clone();
         bad_role["mismatched_roles"] = json!(["../x"]);
         assert!(!valid_runtime_refusal(&bad_role));
+        // The refusal is the original outcome of this run ID.
+        s.threads.insert("c".into(), "session".into());
+        assert_eq!(
+            admit_start(
+                &s,
+                true,
+                false,
+                "c",
+                "hi",
+                &refused,
+                None,
+                None,
+                &Value::Null
+            ),
+            Err(crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH.to_owned())
+        );
+        assert_eq!(
+            admit_start(
+                &s,
+                true,
+                false,
+                "c",
+                "other",
+                &refused,
+                None,
+                None,
+                &Value::Null
+            ),
+            Err("run identity conflict".to_owned())
+        );
+        assert_eq!(
+            admit_start(
+                &s,
+                true,
+                false,
+                "d",
+                "hi",
+                &refused,
+                None,
+                None,
+                &Value::Null
+            ),
+            Err("run identity conflict".to_owned())
+        );
+        assert!(s.runtime_refusals.contains_key(&refused));
+    }
+    #[test]
+    fn dispatch_is_observed_only_on_the_correlated_response() {
+        assert_eq!(
+            dispatch_after_prompt(&Ok(json!({"stopReason":"end_turn"}))),
+            Some("observed")
+        );
+        // Written to the pipe but never answered, timed out, or disconnected.
+        for error in [
+            "ACP request timed out; outcome unknown",
+            "ACP connection closed",
+            "ACP error: {\"code\":-32603}",
+        ] {
+            assert_eq!(dispatch_after_prompt(&Err(error.to_owned())), None);
+        }
     }
     #[test]
     fn gate_refusal_codes_are_stable() {
