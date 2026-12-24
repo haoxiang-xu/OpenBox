@@ -5456,6 +5456,24 @@ mod dispatch_gate_fixture_tests {
             .map(|s| s.lines().count())
             .unwrap_or(0)
     }
+    /// Drops a shut-down Host only once nothing else holds it. Its state
+    /// lock is released when the last reference goes, and the event tasks
+    /// (official process events, per-run tasks) end on their own after
+    /// shutdown, so a reopen right after `drop` can race them on a slow
+    /// runner. This waits for those references to go and fails the test if
+    /// one is still held after 10 s.
+    async fn close(s: Arc<AcpSessions>) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while Arc::strong_count(&s) > 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Host still referenced {} times after shutdown",
+                Arc::strong_count(&s)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(s);
+    }
     async fn sessions(f: &Fixture) -> Result<Arc<AcpSessions>, String> {
         sessions_with(f, false).await
     }
@@ -5666,8 +5684,14 @@ mod dispatch_gate_fixture_tests {
         );
         assert_eq!(start(&s, &rid2).await, Err(MODE_UNAVAILABLE.into()));
         assert_eq!(prompts(&f), 0);
+        // Control: while this Host is alive, a second Host on the same
+        // state is refused by the real lock; `close` must not mask that.
+        assert_eq!(
+            sessions(&f).await.err().as_deref(),
+            Some("state already locked")
+        );
         let _ = s.shutdown().await;
-        drop(s);
+        close(s).await;
         let s = sessions(&f).await.expect("restart");
         assert_eq!(
             s.runtime(&rid, "chat-1").await.unwrap()["record"],
@@ -5713,7 +5737,7 @@ mod dispatch_gate_fixture_tests {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             assert_eq!(prompts(&f), 0, "{fault:?}");
             let _ = s.shutdown().await;
-            drop(s);
+            close(s).await;
             let s = sessions(&f).await.expect("restart");
             let polled = s.poll(&rid, "chat-1").await.unwrap();
             let after = s.runtime(&rid, "chat-1").await.unwrap();
@@ -5755,7 +5779,7 @@ mod dispatch_gate_fixture_tests {
             }
         }
         let _ = s.shutdown().await;
-        drop(s);
+        close(s).await;
         let path = state_root(&f).join("state.json");
         let mut journal: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         journal["runs"][&legacy]["state"] = json!("running");
@@ -5821,7 +5845,7 @@ mod dispatch_gate_fixture_tests {
             assert!(builder_start(&s, &first).await.is_err());
             if restart {
                 let _ = s.shutdown().await;
-                drop(s);
+                close(s).await;
                 s = sessions_with(&f, true).await.expect("restart");
             }
             let answer = s.runtime(&first, "chat-t").await.unwrap();
@@ -5845,7 +5869,7 @@ mod dispatch_gate_fixture_tests {
             assert_eq!(created.len(), 2, "{restart} {created:?}");
             assert_ne!(created[0], created[1]);
             let _ = s.shutdown().await;
-            drop(s);
+            close(s).await;
             // Both records still load, and each run ID returns to its own
             // session: replays only, no new prompt and no new session.
             let s = sessions_with(&f, true).await.expect("reload");
@@ -5864,7 +5888,7 @@ mod dispatch_gate_fixture_tests {
             );
             assert_eq!((prompts(&f), sessions_created(&f).len()), (1, 2));
             let _ = s.shutdown().await;
-            drop(s);
+            close(s).await;
             // A history that does not hold together is refused at load: the
             // undispatched run pointing at the session the chat now owns
             // through another chat, or a dispatched run on the old session.
@@ -6019,7 +6043,7 @@ mod dispatch_gate_fixture_tests {
         assert!(error.contains("collision"), "{error}");
         assert_eq!(sessions_created(&f)[2], created[0]);
         let _ = s.shutdown().await;
-        drop(s);
+        close(s).await;
         fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
         let s = sessions_with(&f, true).await.expect("journal still loads");
         assert_eq!(
@@ -6194,7 +6218,7 @@ mod dispatch_gate_fixture_tests {
         );
         assert_eq!(adapters_started(&f), adapters);
         let _ = s.shutdown().await;
-        drop(s);
+        close(s).await;
         let s = sessions_with(&f, true).await.expect("restart");
         let adapters = adapters_started(&f);
         assert_eq!(
@@ -6219,7 +6243,7 @@ mod dispatch_gate_fixture_tests {
         assert!(builder_start(&s, &rid).await.is_err());
         assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
         let _ = s.shutdown().await;
-        drop(s);
+        close(s).await;
         let journal: Value =
             serde_json::from_str(&fs::read_to_string(state_root(&f).join("state.json")).unwrap())
                 .unwrap();
@@ -6248,7 +6272,7 @@ mod dispatch_gate_fixture_tests {
         assert!(plain.get("process").is_none());
         dump_h4("not-found", &plain);
         let _ = s.shutdown().await;
-        drop(s);
+        close(s).await;
 
         // The process group write is refused, and so is the release that
         // follows the confirmed cleanup: the adapter is never exec'd and no
@@ -6273,7 +6297,7 @@ mod dispatch_gate_fixture_tests {
             assert_eq!(adapters_started(&f), adapters, "{fault:?}: no adapter ran");
             assert_eq!(prompts(&f), 0);
             let _ = s.shutdown().await;
-            drop(s);
+            close(s).await;
             let journal: Value = serde_json::from_str(
                 &fs::read_to_string(state_root(&f).join("state.json")).unwrap(),
             )
@@ -6384,7 +6408,7 @@ mod dispatch_gate_fixture_tests {
             );
             assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
             let _ = s.shutdown().await;
-            drop(s);
+            close(s).await;
             let s = sessions_with(&f, true).await.expect("reopen");
             let stop_pending = |s: Arc<AcpSessions>, chat: String, rid: String| {
                 tokio::spawn(async move { s.cancel(&chat, &rid).await })
@@ -6467,7 +6491,7 @@ mod dispatch_gate_fixture_tests {
             task.abort();
             let _ = task.await;
             let _ = s.shutdown().await;
-            drop(s);
+            close(s).await;
             let journal: Value = serde_json::from_str(
                 &fs::read_to_string(state_root(&f).join("state.json")).unwrap(),
             )
@@ -6510,7 +6534,7 @@ mod dispatch_gate_fixture_tests {
         assert!(builder_start(&s, &rid).await.is_err());
         assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
         let _ = s.shutdown().await;
-        drop(s);
+        close(s).await;
         let s = sessions_with(&f, true).await.expect("reopen");
         let answer = s.runtime(&rid, "chat-t").await.unwrap();
         assert_eq!(answer["record"], "not_found");
@@ -6710,7 +6734,7 @@ mod dispatch_gate_fixture_tests {
             }
             assert_eq!(owner.unwrap()["run_id"], json!(b));
             let _ = s.shutdown().await;
-            drop(s);
+            close(s).await;
             fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
             let s = sessions_with(&f, true).await.expect("restart");
             let adapters = adapters_started(&f);
@@ -6775,7 +6799,7 @@ mod dispatch_gate_fixture_tests {
                 pin(&g, false);
                 let other = sessions_with(&g, true).await.expect("second host");
                 let _ = other.shutdown().await;
-                drop(other);
+                close(other).await;
                 fs::copy(
                     state_root(&f).join("state.json"),
                     state_root(&g).join("state.json"),
@@ -6818,7 +6842,7 @@ mod dispatch_gate_fixture_tests {
                 );
                 assert_eq!(adapters_started(&g), adapters);
                 let _ = other.shutdown().await;
-                drop(other);
+                close(other).await;
                 // A journal whose ownership conflicts is refused at load: the
                 // same run ID owned in two chats, or bound to another chat
                 // by a refusal record.
@@ -6827,11 +6851,25 @@ mod dispatch_gate_fixture_tests {
                 let mut twice: Value = serde_json::from_str(&good).unwrap();
                 twice["unconfirmed_exits"]["chat-x"] = twice["unconfirmed_exits"]["chat-t"].clone();
                 fs::write(&path, twice.to_string()).unwrap();
-                assert!(sessions_with(&g, true).await.is_err());
+                let refused = sessions_with(&g, true)
+                    .await
+                    .err()
+                    .expect("refused at load");
+                assert_ne!(
+                    refused, "state already locked",
+                    "refused by the journal, not the lock"
+                );
                 let mut moved: Value = serde_json::from_str(&good).unwrap();
                 moved["runtime_refusals"][&b]["chat_id"] = json!("chat-x");
                 fs::write(&path, moved.to_string()).unwrap();
-                assert!(sessions_with(&g, true).await.is_err());
+                let refused = sessions_with(&g, true)
+                    .await
+                    .err()
+                    .expect("refused at load");
+                assert_ne!(
+                    refused, "state already locked",
+                    "refused by the journal, not the lock"
+                );
                 fs::write(&path, &good).unwrap();
                 let other = sessions_with(&g, true)
                     .await
@@ -6841,7 +6879,7 @@ mod dispatch_gate_fixture_tests {
             finish.send(()).unwrap();
             closing.await.unwrap().expect("shutdown confirms the exit");
             assert!(s.state.lock().await.unconfirmed_exits.is_empty());
-            drop(s);
+            close(s).await;
             if !reopen_while_exiting {
                 // Once the exit was confirmed, a restarted Host may start one.
                 let s = sessions_with(&f, true).await.expect("restart");
@@ -6891,7 +6929,7 @@ mod dispatch_gate_fixture_tests {
                 "{fault:?}"
             );
             let _ = s.shutdown().await;
-            drop(s);
+            close(s).await;
             let s = sessions(&f).await.expect("restart");
             let after = s.runtime(&rid, "chat-1").await.unwrap();
             assert_eq!(
