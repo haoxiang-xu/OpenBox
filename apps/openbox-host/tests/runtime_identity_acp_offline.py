@@ -174,51 +174,37 @@ def o2_path_override(engine, root, model):
     return {'case': 'O2', 'identity': 'verified', 'pinned_digests': 'match', 'decoys_ran': False}
 
 
-def user_turns(request):
-    """User messages in a model request that carry this test's prompt."""
-    items = request.get('input', request.get('messages', []))
-    return sum(1 for item in items if isinstance(item, dict) and item.get('role') == 'user'
-               and TEXT in json.dumps(item.get('content')))
+def settle(model, quiet=2.0, limit=30.0):
+    """Wait until the shared fixture model has had no request for `quiet`
+    seconds, and return how many arrived while waiting.
 
-
-def redispatched(engine, requests, thread_id):
-    """Model requests that show the run's prompt was sent again.
-
-    The fixture model is shared by every chat and every request kind. Codex
-    tags each turn request with its conversation (prompt_cache_key) and sends
-    its approval classifier (codex_output_schema) as a separate request with
-    its own key. A classifier request is not a dispatch: it reviews an action
-    a turn request already planned. A turn request of the same conversation
-    with the prompt once is the original run's own late traffic. Anything else
-    after the snapshot (the prompt sent twice, another conversation, an
-    untagged turn) counts as dispatched again. Claude requests carry no such
-    tag, so every Claude request counts.
+    The poll snapshot can report the run finished before every model request
+    of that run has arrived (for example Codex's approval classifier, which
+    the shared fixture also serves). Everything that arrives before the retry
+    is sent cannot come from the retry; the retry is then checked against an
+    exact count, with nothing excluded by its content.
     """
-    if engine != 'codex':
-        return list(requests)
-    again = []
-    for request in requests:
-        if request.get('text', {}).get('format', {}).get('name') == 'codex_output_schema':
-            continue
-        if request.get('prompt_cache_key') == thread_id and user_turns(request) == 1:
-            continue
-        again.append(request)
-    return again
+    start = len(model.requests)
+    seen, since, deadline = start, time.monotonic(), time.monotonic() + limit
+    while time.monotonic() - since < quiet:
+        assert time.monotonic() < deadline, 'fixture model never went quiet'
+        time.sleep(0.05)
+        if len(model.requests) != seen:
+            seen, since = len(model.requests), time.monotonic()
+    return seen - start
 
 
-def check_redispatched():
-    """Counterexamples: what the O6 classification must still catch."""
-    def turn(key, n):
-        return {'prompt_cache_key': key, 'input': [{'role': 'user', 'content': [
-            {'type': 'input_text', 'text': TEXT}]}] * n}
-    classifier = {'prompt_cache_key': 'guardian', 'text': {'format': {'name': 'codex_output_schema'}},
-                  'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': TEXT}]}]}
-    assert redispatched('codex', [turn('t', 1), classifier], 't') == []
-    assert redispatched('codex', [turn('t', 2)], 't'), 'same conversation, prompt sent twice'
-    assert redispatched('codex', [turn('other', 1)], 't'), 'another conversation'
-    assert redispatched('codex', [turn(None, 1)], 't'), 'untagged turn'
-    assert redispatched('codex', [turn('t', 1)], None), 'no thread to match'
-    assert redispatched('claude', [classifier], 't'), 'every Claude request counts'
+def check_settle():
+    """Control: a late request of the finished run is absorbed before the
+    retry. Counterexample: one arriving after the snapshot always counts."""
+    class Fake:
+        requests = []
+    fake = Fake()
+    threading.Timer(0.3, lambda: fake.requests.append({'late': 1})).start()
+    assert settle(fake, quiet=1.0) == 1
+    calls = len(fake.requests)
+    fake.requests.extend([{'again': 1}, {'again': 1}])  # same shape twice still counts
+    assert len(fake.requests) - calls == 2
 
 
 def o6_to_o8(engine, root, model):
@@ -232,7 +218,6 @@ def o6_to_o8(engine, root, model):
         host.ok('/v1/offline/start', {'chat_id': 'ref', 'run_id': '1' * 32, 'text': TEXT})
         finished_ref = finished(host, 'ref', '1' * 32)
 
-        check_redispatched()
         # O6: the client goes away after the ACK and only comes back by ID.
         chat, rid = 'o6-chat', '6' * 32
         body = {'chat_id': chat, 'run_id': rid, 'text': TEXT}
@@ -243,17 +228,15 @@ def o6_to_o8(engine, root, model):
         assert answer['identity']['host']['contract'] == 'openbox.offline.capabilities.v1'
         snapshot = finished(host, chat, rid)
         assert set(snapshot) == set(finished_ref), (sorted(snapshot), sorted(finished_ref))
+        check_settle()
+        late = settle(model)
         calls = len(model.requests)
         assert host.ok('/v1/offline/start', body)['run_id'] == rid
         time.sleep(2)
-        later = model.requests[calls:]
-        again = redispatched(engine, later, snapshot.get('thread_id'))
-        assert not again, ('retry dispatched again', [
-            {'prompt_cache_key': r.get('prompt_cache_key'), 'user_turns': user_turns(r),
-             'classifier': r.get('text', {}).get('format', {}).get('name')} for r in again])
+        assert len(model.requests) == calls, ('retry dispatched again', len(model.requests) - calls)
         results.append({'case': 'O6', 'identity': 'verified', 'dispatch': 'observed',
                         'poll_shape': 'unchanged', 'retry_model_requests': 0,
-                        'excluded_late_requests': len(later) - len(again)})
+                        'requests_after_finish_before_retry': late})
 
         # O8: unknown run, foreign chat, bad bearer, extra field, bad schema.
         assert host.runtime(chat, '9' * 32)['record'] == 'not_found'

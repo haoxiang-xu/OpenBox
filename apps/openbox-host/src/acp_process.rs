@@ -481,14 +481,7 @@ impl Process {
             &config.engine,
             config.owned_broker,
         );
-        let durable = match gate {
-            Some(SpawnGate { claim, durable }) => {
-                claim(()).await?;
-                Some(durable)
-            }
-            None => None,
-        };
-        let gate = if gated {
+        let gate_fds = if gated {
             let mut fds = [0i32; 2];
             // SAFETY: plain pipe(2); both ends are owned at once, so they are
             // closed on every path, including a start dropped mid-await.
@@ -500,8 +493,13 @@ impl Process {
                 unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
             let (read_fd, write_fd) = (read_end.as_raw_fd(), write_end.as_raw_fd());
             unsafe {
-                libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                // Both ends must be close-on-exec before any spawn: a pipe end
+                // inherited elsewhere could hold the gate open.
+                if libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0
+                    || libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0
+                {
+                    return Err(format!("spawn gate: {}", std::io::Error::last_os_error()));
+                }
                 // SAFETY: only dup2 runs in the child, and it does not block:
                 // the child sees the read end as descriptor 3 and nothing else.
                 cmd.pre_exec(move || {
@@ -519,6 +517,14 @@ impl Process {
             Some((read_end, write_end))
         } else {
             None
+        };
+        let (gate, durable) = match (gate_fds, gate) {
+            (gate_fds, Some(SpawnGate { claim, durable })) => {
+                // Last step before the OS spawn, after the pipe is ready.
+                claim(()).await?;
+                (gate_fds, Some(durable))
+            }
+            (gate_fds, None) => (gate_fds, None),
         };
         let spawned = cmd.spawn();
         // The Host keeps only the write end.

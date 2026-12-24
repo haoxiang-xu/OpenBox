@@ -1711,6 +1711,21 @@ impl AcpSessions {
             }
         }
     }
+    /// Every Stop answer for a run ID with no run record passes here, read
+    /// when the answer is returned: while the journal still holds this run
+    /// ID's adapter ownership for the chat (its exit was never confirmed,
+    /// for example a claim left by an earlier attempt), the answer is
+    /// unknown/unconfirmed, never a start that did not happen.
+    async fn stop_owned_result(&self, rid: &str, chat: &str, result: Value) -> Value {
+        let state = self.state.lock().await;
+        if !state.runs.contains_key(rid)
+            && owns_unconfirmed_exit(&state, rid, chat)
+            && result["cleanup"] != "unconfirmed"
+        {
+            return cancel_response("unknown", "unconfirmed", "unchanged");
+        }
+        result
+    }
     /// The one way a start registers: under the state lock, a run ID the
     /// journal binds to another chat is refused before the registry is
     /// touched.
@@ -3246,7 +3261,7 @@ impl AcpSessions {
         let response = cancel_response;
         // One synchronous decision against the start registry, taken while the
         // state lock is held so no fence can record the run in between.
-        let (decision, owned) = {
+        let decision = {
             let state = self.state.lock().await;
             // A run ID the journal binds to another chat (an adapter
             // ownership or a recorded refusal, with no run record) is refused
@@ -3255,33 +3270,19 @@ impl AcpSessions {
             if journal_binds_elsewhere(&state, rid, chat) {
                 return Err("run identity conflict".into());
             }
-            let owned = !state.runs.contains_key(rid)
-                && state
-                    .unconfirmed_exits
-                    .get(chat)
-                    .is_some_and(|owner| string(owner, "run_id") == rid);
-            (
-                self.starts.stop(rid, chat, state.runs.contains_key(rid)),
-                owned,
-            )
-        };
-        // A start that failed before its run record, with its adapter exit
-        // still unconfirmed, is not a run that never started.
-        let decision = match decision {
-            StopDecision::Result(result) if owned && result["cleanup"] != "unconfirmed" => {
-                StopDecision::Result(response("unknown", "unconfirmed", "unchanged"))
-            }
-            other => other,
+            self.starts.stop(rid, chat, state.runs.contains_key(rid))
         };
         match decision {
-            StopDecision::Result(result) => return Ok(result),
+            StopDecision::Result(result) => {
+                return Ok(self.stop_owned_result(rid, chat, result).await);
+            }
             StopDecision::Refused(error) => return Err(error.into()),
             StopDecision::Wait => {
                 // Not under any Stop lock: waiting here must not delay other Stops.
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
                 loop {
                     if let Some(result) = self.starts.result(rid, chat) {
-                        return Ok(result);
+                        return Ok(self.stop_owned_result(rid, chat, result).await);
                     }
                     if tokio::time::Instant::now() >= deadline {
                         // Fenced: nothing can be dispatched, but cleanup is not yet seen.
@@ -6290,6 +6291,88 @@ mod dispatch_gate_fixture_tests {
                 }
                 assert_eq!(adapters_started(&f), adapters, "no new spawn");
                 assert_eq!(prompts(&f), 0, "no prompt");
+                // A Stop that meets a same-run-ID retry of that claim, while
+                // the retry is still pending, answers unknown/unconfirmed:
+                // (1) after the slot snapshot, (2) queued for admission
+                // behind another chat's start. The claim stays, a new run ID
+                // is still refused, and no adapter starts for this chat.
+                let stop_pending = |s: Arc<AcpSessions>, chat: String, rid: String| {
+                    tokio::spawn(async move { s.cancel(&chat, &rid).await })
+                };
+                let (reached, resume) = pause_at("after_slot_snapshot", &rid);
+                let retry = {
+                    let (s, rid, chat) = (s.clone(), rid.clone(), chat.to_owned());
+                    tokio::spawn(async move { builder_start_in(&s, &chat, &rid, vec![]).await })
+                };
+                reached.await.unwrap();
+                let stop = stop_pending(s.clone(), chat.to_owned(), rid.clone());
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                resume.send(()).unwrap();
+                assert!(retry.await.unwrap().is_err());
+                assert_eq!(
+                    stop.await.unwrap().unwrap(),
+                    cancel_response("unknown", "unconfirmed", "unchanged"),
+                    "after_slot_snapshot"
+                );
+                let hold = "4c".repeat(16);
+                let (held, release) = pause_at("after_slot_snapshot", &hold);
+                let holder = {
+                    let (s, hold) = (s.clone(), hold.clone());
+                    tokio::spawn(
+                        async move { builder_start_in(&s, "chat-hold", &hold, vec![]).await },
+                    )
+                };
+                held.await.unwrap();
+                let retry = {
+                    let (s, rid, chat) = (s.clone(), rid.clone(), chat.to_owned());
+                    tokio::spawn(async move { builder_start_in(&s, &chat, &rid, vec![]).await })
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let stop = stop_pending(s.clone(), chat.to_owned(), rid.clone());
+                assert!(retry.await.unwrap().is_err());
+                assert_eq!(
+                    stop.await.unwrap().unwrap(),
+                    cancel_response("unknown", "unconfirmed", "unchanged"),
+                    "queued"
+                );
+                release.send(()).unwrap();
+                let _ = holder.await.unwrap();
+                assert!(s.state.lock().await.unconfirmed_exits[chat]["pgid"].is_null());
+                let adapters = adapters_started(&f);
+                assert_eq!(
+                    builder_start_in(&s, chat, &"3e".repeat(16), vec![])
+                        .await
+                        .expect_err("still blocked"),
+                    RESTART_REQUIRED
+                );
+                assert_eq!(adapters_started(&f), adapters);
+                // Control: a chat with no earlier ownership stopped at the
+                // same point is a start that never happened.
+                let ctrl = "4d".repeat(16);
+                let (reached, resume) = pause_at("after_slot_snapshot", &ctrl);
+                let fresh = {
+                    let (s, ctrl) = (s.clone(), ctrl.clone());
+                    tokio::spawn(
+                        async move { builder_start_in(&s, "chat-ctrl", &ctrl, vec![]).await },
+                    )
+                };
+                reached.await.unwrap();
+                let stop = stop_pending(s.clone(), "chat-ctrl".into(), ctrl.clone());
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                resume.send(()).unwrap();
+                assert!(fresh.await.unwrap().is_err());
+                assert_eq!(
+                    stop.await.unwrap().unwrap(),
+                    cancel_response("cancelled", "not_applicable", "unchanged"),
+                    "control"
+                );
+                assert!(
+                    !s.state
+                        .lock()
+                        .await
+                        .unconfirmed_exits
+                        .contains_key("chat-ctrl")
+                );
             } else {
                 assert!(!s.state.lock().await.unconfirmed_exits.contains_key(chat));
                 builder_start_in(&s, chat, &"3f".repeat(16), vec![])
