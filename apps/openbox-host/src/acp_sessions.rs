@@ -430,6 +430,12 @@ impl StartRegistry {
         self.lock().get(rid).map(|entry| entry.group.clone())
     }
     #[cfg(test)]
+    fn queued(&self, rid: &str) -> bool {
+        self.lock()
+            .get(rid)
+            .is_some_and(|entry| entry.phase == StartPhase::Queued)
+    }
+    #[cfg(test)]
     fn cancelling(&self, rid: &str) -> bool {
         self.lock()
             .get(rid)
@@ -3343,11 +3349,13 @@ impl AcpSessions {
             }
             if !matches!(string(run, "state"), "starting" | "running" | "approval") {
                 // The run ended on its own; report its own process cleanup
-                // only as far as it was recorded.
+                // only as far as it was recorded. A Builder run always had an
+                // adapter: until its cleanup is recorded (for example the run
+                // task has not reached it yet, its slot and ownership still
+                // held), that cleanup is not confirmed.
                 let cleanup = match string(run, "process_cleanup") {
                     "confirmed" => "confirmed",
-                    "unconfirmed" => "unconfirmed",
-                    _ => "not_applicable",
+                    _ => "unconfirmed",
                 };
                 return Ok(response("already_terminal", cleanup, "unknown"));
             }
@@ -6314,29 +6322,6 @@ mod dispatch_gate_fixture_tests {
                     cancel_response("unknown", "unconfirmed", "unchanged"),
                     "after_slot_snapshot"
                 );
-                let hold = "4c".repeat(16);
-                let (held, release) = pause_at("after_slot_snapshot", &hold);
-                let holder = {
-                    let (s, hold) = (s.clone(), hold.clone());
-                    tokio::spawn(
-                        async move { builder_start_in(&s, "chat-hold", &hold, vec![]).await },
-                    )
-                };
-                held.await.unwrap();
-                let retry = {
-                    let (s, rid, chat) = (s.clone(), rid.clone(), chat.to_owned());
-                    tokio::spawn(async move { builder_start_in(&s, &chat, &rid, vec![]).await })
-                };
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                let stop = stop_pending(s.clone(), chat.to_owned(), rid.clone());
-                assert!(retry.await.unwrap().is_err());
-                assert_eq!(
-                    stop.await.unwrap().unwrap(),
-                    cancel_response("unknown", "unconfirmed", "unchanged"),
-                    "queued"
-                );
-                release.send(()).unwrap();
-                let _ = holder.await.unwrap();
                 assert!(s.state.lock().await.unconfirmed_exits[chat]["pgid"].is_null());
                 let adapters = adapters_started(&f);
                 assert_eq!(
@@ -6380,6 +6365,84 @@ mod dispatch_gate_fixture_tests {
                     .expect("recovered after the group is confirmed gone");
                 assert_eq!(adapters_started(&f), adapters + 1);
             }
+            let _ = s.shutdown().await;
+        }
+
+        // A Stop that meets a same-run-ID retry of a null owner while the
+        // retry is queued for admission: its own fixture, null owner and run
+        // ID (never stopped before), read back by a restart.
+        {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            inject_save_fault(&state_root(&f), "spawn_pgid", SaveFault::BeforeReplace);
+            inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
+            assert!(
+                builder_start_in(&s, "chat-pgid-q", &"47".repeat(16), vec![])
+                    .await
+                    .is_err()
+            );
+            assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
+            let _ = s.shutdown().await;
+            drop(s);
+            let s = sessions_with(&f, true).await.expect("reopen");
+            let stop_pending = |s: Arc<AcpSessions>, chat: String, rid: String| {
+                tokio::spawn(async move { s.cancel(&chat, &rid).await })
+            };
+            let adapters = adapters_started(&f);
+            // Queued: its own null owner and run ID, never stopped before,
+            // so the retry really registers and waits for admission
+            // behind another chat's start that holds it.
+            let (qchat, qrid) = ("chat-pgid-q", "47".repeat(16));
+            assert!(s.state.lock().await.unconfirmed_exits[qchat]["pgid"].is_null());
+            let hold = "4c".repeat(16);
+            let (held, release) = pause_at("after_slot_snapshot", &hold);
+            let holder = {
+                let (s, hold) = (s.clone(), hold.clone());
+                tokio::spawn(async move { builder_start_in(&s, "chat-hold", &hold, vec![]).await })
+            };
+            held.await.unwrap();
+            let retry = {
+                let (s, qrid) = (s.clone(), qrid.clone());
+                tokio::spawn(async move { builder_start_in(&s, qchat, &qrid, vec![]).await })
+            };
+            let mut queued = false;
+            for _ in 0..200 {
+                if s.starts.queued(&qrid) {
+                    queued = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(queued, "the retry is queued for admission");
+            let stop = stop_pending(s.clone(), qchat.to_owned(), qrid.clone());
+            assert_eq!(
+                retry.await.unwrap().expect_err("stopped while queued"),
+                CANCELLED_BEFORE_DISPATCH
+            );
+            // The queued start recorded the registry's own result for a
+            // start that never ran; the Stop answer reads the journal.
+            assert_eq!(
+                s.starts.result(&qrid, qchat),
+                Some(cancel_response("cancelled", "not_applicable", "unchanged"))
+            );
+            assert_eq!(
+                stop.await.unwrap().unwrap(),
+                cancel_response("unknown", "unconfirmed", "unchanged"),
+                "queued"
+            );
+            // Admission is shared: let the holder finish before the next start.
+            release.send(()).unwrap();
+            let _ = holder.await.unwrap();
+            assert!(s.state.lock().await.unconfirmed_exits[qchat]["pgid"].is_null());
+            assert_eq!(
+                builder_start_in(&s, qchat, &"48".repeat(16), vec![])
+                    .await
+                    .expect_err("still blocked"),
+                RESTART_REQUIRED
+            );
+            // Only the holder's adapter started; none for the null owner.
+            assert_eq!(adapters_started(&f), adapters + 1);
             let _ = s.shutdown().await;
         }
 
@@ -6525,6 +6588,77 @@ mod dispatch_gate_fixture_tests {
         }
         assert!(s.state.lock().await.unconfirmed_exits.is_empty());
         let _ = s.shutdown().await;
+
+        // A Builder run settled unknown by ACP Closed, stopped before its task has
+        // cleaned up its adapter (slot and ownership still held): the Stop
+        // answers unconfirmed, never not_applicable. The task's own cleanup
+        // then confirms the exit, releases the ownership, and a later Stop
+        // reports the recorded cleanup.
+        {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let rid = "4e".repeat(16);
+            let (reached, resume) = pause_at("task_before_cleanup", &rid);
+            builder_start(&s, &rid).await.expect("started");
+            reached.await.unwrap();
+            // The adapter goes away while the task waits before its cleanup:
+            // ACP Closed settles the run unknown, slot and ownership still held.
+            let pgid = s.state.lock().await.unconfirmed_exits["chat-t"]["pgid"]
+                .as_u64()
+                .expect("group recorded") as i32;
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            let mut state = String::new();
+            for _ in 0..200 {
+                state = string(&s.state.lock().await.runs[&rid], "state").to_owned();
+                if state == "unknown" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(state, "unknown");
+            assert!(
+                s.state.lock().await.runs[&rid]
+                    .get("process_cleanup")
+                    .is_none()
+            );
+            assert!(s.generic_processes.lock().await.contains_key("chat-t"));
+            assert!(owns_unconfirmed_exit(
+                &*s.state.lock().await,
+                &rid,
+                "chat-t"
+            ));
+            assert_eq!(
+                s.cancel("chat-t", &rid).await.unwrap(),
+                cancel_response("already_terminal", "unconfirmed", "unknown")
+            );
+            assert!(s.generic_processes.lock().await.contains_key("chat-t"));
+            assert!(owns_unconfirmed_exit(
+                &*s.state.lock().await,
+                &rid,
+                "chat-t"
+            ));
+            resume.send(()).unwrap();
+            for _ in 0..100 {
+                if !s.generic_processes.lock().await.contains_key("chat-t")
+                    && s.state.lock().await.unconfirmed_exits.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(!s.generic_processes.lock().await.contains_key("chat-t"));
+            assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+            assert_eq!(
+                s.state.lock().await.runs[&rid]["process_cleanup"],
+                "confirmed"
+            );
+            assert_eq!(
+                s.cancel("chat-t", &rid).await.unwrap(),
+                cancel_response("already_terminal", "confirmed", "unknown")
+            );
+            let _ = s.shutdown().await;
+        }
 
         // Run A still holds the chat's slot when run B takes its snapshot; A
         // exits before B is admitted, so B spawns and owns the slot. B then

@@ -208,6 +208,7 @@ def check_settle():
 
 
 def o6_to_o8(engine, root, model):
+    check_settle()  # synthetic, before any Host or run exists
     state = root / 'state'
     state.mkdir(mode=0o700)
     host = Host(engine, state, model)
@@ -228,7 +229,6 @@ def o6_to_o8(engine, root, model):
         assert answer['identity']['host']['contract'] == 'openbox.offline.capabilities.v1'
         snapshot = finished(host, chat, rid)
         assert set(snapshot) == set(finished_ref), (sorted(snapshot), sorted(finished_ref))
-        check_settle()
         late = settle(model)
         calls = len(model.requests)
         assert host.ok('/v1/offline/start', body)['run_id'] == rid
@@ -236,7 +236,7 @@ def o6_to_o8(engine, root, model):
         assert len(model.requests) == calls, ('retry dispatched again', len(model.requests) - calls)
         results.append({'case': 'O6', 'identity': 'verified', 'dispatch': 'observed',
                         'poll_shape': 'unchanged', 'retry_model_requests': 0,
-                        'requests_after_finish_before_retry': late})
+                        'settle_window_requests': late})
 
         # O8: unknown run, foreign chat, bad bearer, extra field, bad schema.
         assert host.runtime(chat, '9' * 32)['record'] == 'not_found'
