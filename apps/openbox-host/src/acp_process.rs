@@ -236,6 +236,12 @@ fn configure_owned_broker_timeout(
         cmd.env("MCP_TOOL_TIMEOUT", "380000");
     }
 }
+/// Descriptor the spawn gate reads its go line from.
+const SPAWN_GATE_FD: i32 = 3;
+/// Waits for the Host's go line on descriptor 3, closes it, then execs the
+/// adapter command given as the positional parameters.
+const SPAWN_GATE_SCRIPT: &str =
+    "IFS= read -r go <&3 && [ \"$go\" = 1 ] && exec 3<&- && exec \"$@\"; exit 125";
 impl Process {
     pub async fn spawn(config: ProcessConfig) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
         Self::spawn_observed(config, None).await
@@ -247,6 +253,48 @@ impl Process {
         config: ProcessConfig,
         group: Option<&std::sync::Mutex<Option<u32>>>,
     ) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
+        Self::spawn_gated(config, group, None).await
+    }
+}
+/// Step run by `spawn_gated` with the state it needs to confirm.
+pub type GateStep<'a, T> =
+    Box<dyn FnOnce(T) -> futures_util::future::BoxFuture<'a, Result<(), String>> + Send + 'a>;
+/// Durable steps around a Builder spawn: `claim` runs after every check and
+/// digest verification, right before the OS spawn (nothing is spawned unless
+/// it succeeds); `durable` runs with the new process group ID before the
+/// adapter is exec'd.
+pub struct SpawnGate<'a> {
+    pub claim: GateStep<'a, ()>,
+    pub durable: GateStep<'a, u32>,
+}
+impl Process {
+    /// Like `spawn_observed`; when `durable` is given, the adapter is not
+    /// exec'd until `durable(pid)` has confirmed its own write. The child
+    /// starts as `/bin/sh` waiting on a pipe whose only writer is this Host,
+    /// and execs the adapter (same PID and process group) only after the go
+    /// line. If the write is refused, or the Host dies first, the pipe closes
+    /// without it and the child exits without ever running the adapter. So
+    /// an adapter never runs while its process group is not durable.
+    pub async fn spawn_gated(
+        config: ProcessConfig,
+        group: Option<&std::sync::Mutex<Option<u32>>>,
+        gate: Option<SpawnGate<'_>>,
+    ) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
+        let gated = gate.is_some();
+        // `"$@"` keeps the program and its arguments as separate words.
+        let launcher = |program: &Path| {
+            if gated {
+                let mut command = Command::new("/bin/sh");
+                command
+                    .arg("-c")
+                    .arg(SPAWN_GATE_SCRIPT)
+                    .arg("openbox-spawn-gate")
+                    .arg(program);
+                command
+            } else {
+                Command::new(program)
+            }
+        };
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err("offline ACP requires macOS arm64".into());
         }
@@ -383,13 +431,13 @@ impl Process {
             } else {
                 profile
             };
-            let mut command = Command::new("/usr/bin/sandbox-exec");
+            let mut command = launcher(Path::new("/usr/bin/sandbox-exec"));
             command.arg("-p").arg(profile).arg(&program);
             command
         } else if config.official {
-            Command::new(&program)
+            launcher(&program)
         } else {
-            let mut command = Command::new("/usr/bin/sandbox-exec");
+            let mut command = launcher(Path::new("/usr/bin/sandbox-exec"));
             command.arg("-p").arg(PROFILE).arg(&program);
             command
         };
@@ -433,10 +481,74 @@ impl Process {
             &config.engine,
             config.owned_broker,
         );
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let durable = match gate {
+            Some(SpawnGate { claim, durable }) => {
+                claim(()).await?;
+                Some(durable)
+            }
+            None => None,
+        };
+        let gate = if gated {
+            let mut fds = [0i32; 2];
+            // SAFETY: plain pipe(2); both ends are owned at once, so they are
+            // closed on every path, including a start dropped mid-await.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(format!("spawn gate: {}", std::io::Error::last_os_error()));
+            }
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            let (read_end, write_end) =
+                unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            let (read_fd, write_fd) = (read_end.as_raw_fd(), write_end.as_raw_fd());
+            unsafe {
+                libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                // SAFETY: only dup2 runs in the child, and it does not block:
+                // the child sees the read end as descriptor 3 and nothing else.
+                cmd.pre_exec(move || {
+                    if read_fd == SPAWN_GATE_FD {
+                        // dup2 onto itself keeps close-on-exec: clear it.
+                        if libc::fcntl(read_fd, libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    } else if libc::dup2(read_fd, SPAWN_GATE_FD) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Some((read_end, write_end))
+        } else {
+            None
+        };
+        let spawned = cmd.spawn();
+        // The Host keeps only the write end.
+        let gate = gate.map(|(read_end, write_end)| {
+            drop(read_end);
+            write_end
+        });
+        let mut child = spawned.map_err(|e| e.to_string())?;
         let pid = child.id().ok_or("missing PID")?;
         if let Some(group) = group {
             *group.lock().expect("process group sink") = Some(pid);
+        }
+        if let (Some(write_end), Some(durable)) = (gate, durable) {
+            let confirmed = durable(pid).await;
+            let released = confirmed.is_ok()
+                && unsafe {
+                    libc::write(
+                        std::os::fd::AsRawFd::as_raw_fd(&write_end),
+                        b"1\n".as_ptr().cast(),
+                        2,
+                    )
+                } == 2;
+            drop(write_end);
+            if !released {
+                // The gate exits on the closed pipe without running the adapter.
+                let _ = child.kill().await;
+                return Err(confirmed
+                    .err()
+                    .unwrap_or_else(|| "spawn gate release failed".into()));
+            }
         }
         let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("missing stdin")?));
         let stdout = child.stdout.take().ok_or("missing stdout")?;

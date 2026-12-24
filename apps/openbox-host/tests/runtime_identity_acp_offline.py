@@ -174,6 +174,53 @@ def o2_path_override(engine, root, model):
     return {'case': 'O2', 'identity': 'verified', 'pinned_digests': 'match', 'decoys_ran': False}
 
 
+def user_turns(request):
+    """User messages in a model request that carry this test's prompt."""
+    items = request.get('input', request.get('messages', []))
+    return sum(1 for item in items if isinstance(item, dict) and item.get('role') == 'user'
+               and TEXT in json.dumps(item.get('content')))
+
+
+def redispatched(engine, requests, thread_id):
+    """Model requests that show the run's prompt was sent again.
+
+    The fixture model is shared by every chat and every request kind. Codex
+    tags each turn request with its conversation (prompt_cache_key) and sends
+    its approval classifier (codex_output_schema) as a separate request with
+    its own key. A classifier request is not a dispatch: it reviews an action
+    a turn request already planned. A turn request of the same conversation
+    with the prompt once is the original run's own late traffic. Anything else
+    after the snapshot (the prompt sent twice, another conversation, an
+    untagged turn) counts as dispatched again. Claude requests carry no such
+    tag, so every Claude request counts.
+    """
+    if engine != 'codex':
+        return list(requests)
+    again = []
+    for request in requests:
+        if request.get('text', {}).get('format', {}).get('name') == 'codex_output_schema':
+            continue
+        if request.get('prompt_cache_key') == thread_id and user_turns(request) == 1:
+            continue
+        again.append(request)
+    return again
+
+
+def check_redispatched():
+    """Counterexamples: what the O6 classification must still catch."""
+    def turn(key, n):
+        return {'prompt_cache_key': key, 'input': [{'role': 'user', 'content': [
+            {'type': 'input_text', 'text': TEXT}]}] * n}
+    classifier = {'prompt_cache_key': 'guardian', 'text': {'format': {'name': 'codex_output_schema'}},
+                  'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': TEXT}]}]}
+    assert redispatched('codex', [turn('t', 1), classifier], 't') == []
+    assert redispatched('codex', [turn('t', 2)], 't'), 'same conversation, prompt sent twice'
+    assert redispatched('codex', [turn('other', 1)], 't'), 'another conversation'
+    assert redispatched('codex', [turn(None, 1)], 't'), 'untagged turn'
+    assert redispatched('codex', [turn('t', 1)], None), 'no thread to match'
+    assert redispatched('claude', [classifier], 't'), 'every Claude request counts'
+
+
 def o6_to_o8(engine, root, model):
     state = root / 'state'
     state.mkdir(mode=0o700)
@@ -185,6 +232,7 @@ def o6_to_o8(engine, root, model):
         host.ok('/v1/offline/start', {'chat_id': 'ref', 'run_id': '1' * 32, 'text': TEXT})
         finished_ref = finished(host, 'ref', '1' * 32)
 
+        check_redispatched()
         # O6: the client goes away after the ACK and only comes back by ID.
         chat, rid = 'o6-chat', '6' * 32
         body = {'chat_id': chat, 'run_id': rid, 'text': TEXT}
@@ -198,9 +246,14 @@ def o6_to_o8(engine, root, model):
         calls = len(model.requests)
         assert host.ok('/v1/offline/start', body)['run_id'] == rid
         time.sleep(2)
-        assert len(model.requests) == calls, 'retry dispatched again'
+        later = model.requests[calls:]
+        again = redispatched(engine, later, snapshot.get('thread_id'))
+        assert not again, ('retry dispatched again', [
+            {'prompt_cache_key': r.get('prompt_cache_key'), 'user_turns': user_turns(r),
+             'classifier': r.get('text', {}).get('format', {}).get('name')} for r in again])
         results.append({'case': 'O6', 'identity': 'verified', 'dispatch': 'observed',
-                        'poll_shape': 'unchanged', 'retry_model_requests': 0})
+                        'poll_shape': 'unchanged', 'retry_model_requests': 0,
+                        'excluded_late_requests': len(later) - len(again)})
 
         # O8: unknown run, foreign chat, bad bearer, extra field, bad schema.
         assert host.runtime(chat, '9' * 32)['record'] == 'not_found'

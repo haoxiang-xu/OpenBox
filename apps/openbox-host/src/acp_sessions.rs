@@ -957,6 +957,16 @@ fn journal_binds_elsewhere(s: &State, rid: &str, chat: &str) -> bool {
                 .get(rid)
                 .is_some_and(|r| string(r, "chat_id") != chat))
 }
+/// A Builder spawn for this chat is refused: an earlier adapter's exit is
+/// not confirmed.
+fn builder_spawn_blocked(s: &State, chat: &str) -> bool {
+    s.unconfirmed_exits.contains_key(chat)
+        || s.runs.values().any(|r| {
+            string(r, "chat_id") == chat
+                && string(r, "tool_id") == "__generic__"
+                && cleanup_unconfirmed(r)
+        })
+}
 /// This run ID started an adapter for the chat whose exit is not confirmed.
 fn owns_unconfirmed_exit(s: &State, rid: &str, chat: &str) -> bool {
     s.unconfirmed_exits
@@ -1526,6 +1536,8 @@ impl AcpSessions {
             }
             // An owner whose process group is confirmed gone (ESRCH) is
             // released; any other stays and keeps the chat from spawning.
+            // That includes an owner with no recorded group: a claim alone
+            // does not prove that nothing was spawned.
             state.unconfirmed_exits.retain(|_, owner| {
                 !owner["pgid"]
                     .as_u64()
@@ -1652,6 +1664,52 @@ impl AcpSessions {
             .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED".to_owned())?;
         self.release_exit(chat, rid).await;
         Ok(())
+    }
+    /// Every Builder spawn (fresh, warm continuation or cold recovery) passes
+    /// here: no second adapter while an earlier one of this chat is live or
+    /// its exit was never confirmed.
+    async fn check_builder_spawn(&self, chat: &str) -> Result<(), String> {
+        // A previous run that is still winding down holds the slot: the chat
+        // is busy, retry later.
+        if self.generic_processes.lock().await.contains_key(chat) {
+            return Err("chat busy".into());
+        }
+        let s = self.state.lock().await;
+        if builder_spawn_blocked(&s, chat) {
+            return Err(RESTART_REQUIRED.into());
+        }
+        Ok(())
+    }
+    /// Re-checks and writes the adapter ownership, right before the OS
+    /// spawn: if this write does not land, nothing is spawned.
+    async fn claim_builder_spawn(&self, chat: &str, rid: &str) -> Result<(), String> {
+        if self.generic_processes.lock().await.contains_key(chat) {
+            return Err("chat busy".into());
+        }
+        let mut s = self.state.lock().await;
+        if builder_spawn_blocked(&s, chat) {
+            return Err(RESTART_REQUIRED.into());
+        }
+        s.unconfirmed_exits
+            .insert(chat.to_owned(), json!({"run_id":rid,"pgid":null}));
+        match self.commit(&s, "spawn_claim") {
+            Ok(()) => Ok(()),
+            Err(Commit::NotWritten(error)) => {
+                s.unconfirmed_exits.remove(chat);
+                Err(error)
+            }
+            Err(Commit::Uncertain(error)) => {
+                // The claim may or may not survive a restart: spawn nothing,
+                // and take the claim back only if that write is confirmed;
+                // otherwise keep it.
+                s.unconfirmed_exits.remove(chat);
+                if self.commit(&s, "spawn_unclaim").is_err() {
+                    s.unconfirmed_exits
+                        .insert(chat.to_owned(), json!({"run_id":rid,"pgid":null}));
+                }
+                Err(error)
+            }
+        }
     }
     /// The one way a start registers: under the state lock, a run ID the
     /// journal binds to another chat is refused before the registry is
@@ -1895,7 +1953,13 @@ impl AcpSessions {
         let registered = cancelled_rx.is_some();
         let mut cancel_wait = cancelled_rx;
         let existed = self.generic_processes.lock().await.contains_key(chat);
-        let had_thread = self.state.lock().await.threads.contains_key(chat);
+        let (had_thread, prior_owner) = {
+            let s = self.state.lock().await;
+            (
+                s.threads.contains_key(chat),
+                owns_unconfirmed_exit(&s, rid, chat),
+            )
+        };
         #[cfg(test)]
         test_pause("after_slot_snapshot", rid).await;
         // Stop before the dispatch fence drops the start at its current await
@@ -1959,8 +2023,11 @@ impl AcpSessions {
             cancel_response("cancelled", "not_applicable", "unchanged")
         };
         // A failed start keeps the ownership written before its spawn unless
-        // its own adapter is confirmed gone (or was never started).
-        if result.is_err() && outcome["cleanup"] != "unconfirmed" {
+        // its own adapter is confirmed gone (or was never started). An
+        // ownership this start found already there (an earlier attempt of
+        // the same run ID) is not this start's to release: this start spawned
+        // nothing, so it confirms nothing about that earlier adapter.
+        if result.is_err() && outcome["cleanup"] != "unconfirmed" && !prior_owner {
             self.release_exit(chat, rid).await;
         }
         let result = match cleanup {
@@ -2206,52 +2273,64 @@ impl AcpSessions {
             // Every Builder spawn (fresh, warm continuation or cold recovery)
             // passes here: no second adapter while an earlier one of this chat
             // is live or its exit was never confirmed.
-            {
-                // A previous run that is still winding down holds the slot:
-                // the chat is busy, retry later.
-                if self.generic_processes.lock().await.contains_key(chat) {
-                    return Err("chat busy".into());
-                }
-                let mut s = self.state.lock().await;
-                if s.unconfirmed_exits.contains_key(chat)
-                    || s.runs.values().any(|r| {
-                        string(r, "chat_id") == chat
-                            && string(r, "tool_id") == "__generic__"
-                            && cleanup_unconfirmed(r)
-                    })
-                {
-                    return Err(RESTART_REQUIRED.into());
-                }
-                // Ownership is durable before the adapter exists: if this
-                // write does not land, nothing is spawned.
-                s.unconfirmed_exits
-                    .insert(chat.to_owned(), json!({"run_id":rid,"pgid":null}));
-                match self.commit(&s, "spawn_claim") {
-                    Ok(()) => {}
-                    Err(Commit::NotWritten(error)) => {
-                        s.unconfirmed_exits.remove(chat);
-                        return Err(error);
-                    }
-                    Err(Commit::Uncertain(error)) => {
-                        // The claim may or may not survive a restart: spawn
-                        // nothing, and take the claim back only if that
-                        // write is confirmed; otherwise keep it.
-                        s.unconfirmed_exits.remove(chat);
-                        if self.commit(&s, "spawn_unclaim").is_err() {
-                            s.unconfirmed_exits
-                                .insert(chat.to_owned(), json!({"run_id":rid,"pgid":null}));
-                        }
-                        return Err(error);
-                    }
-                }
-            }
+            // Checked here before any spawn work, and again under the same
+            // lock as the claim right before the spawn.
+            self.check_builder_spawn(chat).await?;
             let mut process_config = self.process_config.clone();
             process_config.owned_broker = true;
             let group = self
                 .starts
                 .group(rid)
                 .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
-            let (child, rx) = match Process::spawn_observed(process_config, Some(&group)).await {
+            // The adapter is exec'd only after its process group is durable
+            // next to the ownership, so a Host that dies during initialize
+            // leaves a group a restart can check. A refused write (not
+            // written or not proven durable) never execs the adapter; the
+            // ownership stays and keeps the chat blocked.
+            let me = self.clone();
+            let claimer = self.clone();
+            let (claim_chat, claim_rid) = (chat.to_owned(), rid.to_owned());
+            let owner_chat = chat.to_owned();
+            #[cfg(test)]
+            let pause_rid = rid.to_owned();
+            let claim: crate::offline_acp_process::GateStep<'static, ()> = Box::new(move |()| {
+                Box::pin(async move { claimer.claim_builder_spawn(&claim_chat, &claim_rid).await })
+            });
+            let durable: crate::offline_acp_process::GateStep<'static, u32> =
+                Box::new(move |pid| {
+                    Box::pin(async move {
+                        let mut s = me.state.lock().await;
+                        let Some(owner) = s.unconfirmed_exits.get_mut(&owner_chat) else {
+                            return Err(RESTART_REQUIRED.to_owned());
+                        };
+                        owner["pgid"] = json!(pid);
+                        match me.commit(&s, "spawn_pgid") {
+                            Ok(()) => {
+                                #[cfg(test)]
+                                {
+                                    drop(s);
+                                    test_pause("after_spawn_pgid", &pause_rid).await;
+                                }
+                                Ok(())
+                            }
+                            // state.json still holds the claim with no group.
+                            Err(Commit::NotWritten(error)) => {
+                                if let Some(owner) = s.unconfirmed_exits.get_mut(&owner_chat) {
+                                    owner["pgid"] = Value::Null;
+                                }
+                                Err(error)
+                            }
+                            Err(Commit::Uncertain(error)) => Err(error),
+                        }
+                    })
+                });
+            let (child, rx) = match Process::spawn_gated(
+                process_config,
+                Some(&group),
+                Some(crate::offline_acp_process::SpawnGate { claim, durable }),
+            )
+            .await
+            {
                 Ok(spawned) => spawned,
                 Err(error) => {
                     if let Some((code, roles)) = crate::offline_acp_process::gate_refusal(&error) {
@@ -2271,15 +2350,6 @@ impl AcpSessions {
             {
                 let _ = child.shutdown().await;
                 return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
-            }
-            // Record the process group with the ownership; a restart can
-            // then release it only after confirming that group is gone.
-            {
-                let mut s = self.state.lock().await;
-                if let Some(owner) = s.unconfirmed_exits.get_mut(chat) {
-                    owner["pgid"] = json!(child.pid);
-                    let _ = self.save(&s);
-                }
             }
             let child = Arc::new(child);
             let handler = child.clone();
@@ -5354,7 +5424,9 @@ mod dispatch_gate_fixture_tests {
             "tools":[{"name":"read_file","description":"Read a file","inputSchema":{"type":"object"},"toolkit_id":"builder"}]
         }))
         .unwrap();
-        s.start(
+        // Boxed: the long gate test awaits many starts, and a debug build
+        // keeps every inline start future in its own stack slot.
+        Box::pin(s.start(
             chat,
             "hello",
             rid,
@@ -5364,7 +5436,7 @@ mod dispatch_gate_fixture_tests {
             Some(binding),
             None,
             parts,
-        )
+        ))
         .await
     }
     fn state_root(f: &Fixture) -> PathBuf {
@@ -5381,11 +5453,10 @@ mod dispatch_gate_fixture_tests {
     async fn sessions_with(f: &Fixture, caps: bool) -> Result<Arc<AcpSessions>, String> {
         fs::create_dir_all(f.root.join("chat-state")).unwrap();
         fs::set_permissions(f.root.join("chat-state"), fs::Permissions::from_mode(0o700)).unwrap();
-        AcpSessions::new(config(f, caps)).await
+        Box::pin(AcpSessions::new(config(f, caps))).await
     }
     async fn start(s: &Arc<AcpSessions>, rid: &str) -> Result<Value, String> {
-        s.start("chat-1", "hello", rid, None, None, None, None, None, vec![])
-            .await
+        Box::pin(s.start("chat-1", "hello", rid, None, None, None, None, None, vec![])).await
     }
 
     // One test: the digest override is process-global.
@@ -6128,15 +6199,14 @@ mod dispatch_gate_fixture_tests {
         let _ = s.shutdown().await;
 
         // First start on an empty chat: no run record, the adapter is refused
-        // in configuration, its exit is not confirmed, and the saves after the
-        // spawn claim fail. The ownership written before the spawn is what a
-        // reopened journal reads, and the next run ID starts no adapter.
+        // in configuration and its exit is not confirmed. The ownership and
+        // process group written before the adapter ran are what a reopened
+        // journal reads, and the next run ID starts no adapter.
         let f = fixture("mode-refused");
         pin(&f, false);
         let s = sessions_with(&f, true).await.expect("gate passes");
         let rid = "3e".repeat(16);
         inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
-        inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
         assert!(builder_start(&s, &rid).await.is_err());
         assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
         let _ = s.shutdown().await;
@@ -6147,6 +6217,10 @@ mod dispatch_gate_fixture_tests {
         assert!(journal["runs"].as_object().unwrap().is_empty(), "{journal}");
         assert!(journal["threads"].get("chat-t").is_none(), "{journal}");
         assert_eq!(journal["unconfirmed_exits"]["chat-t"]["run_id"], json!(rid));
+        assert!(
+            journal["unconfirmed_exits"]["chat-t"]["pgid"].is_u64(),
+            "{journal}"
+        );
         fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
         let s = sessions_with(&f, true).await.expect("reopen");
         assert_eq!(
@@ -6167,6 +6241,116 @@ mod dispatch_gate_fixture_tests {
         let _ = s.shutdown().await;
         drop(s);
 
+        // The process group write is refused, and so is the release that
+        // follows the confirmed cleanup: the adapter is never exec'd and no
+        // prompt is sent. What a reopened journal reads decides recovery.
+        // Not written: only the claim with no group is durable. A claim with
+        // no group is not proof that nothing ran, so it stays and blocks the
+        // chat for the same and any new run ID, with no adapter started.
+        // Replaced but not proven durable: the group is durable, the restart
+        // confirms it gone and releases the claim, and the chat recovers.
+        for (fault, rid, chat) in [
+            (SaveFault::BeforeReplace, "3a".repeat(16), "chat-pgid-a"),
+            (SaveFault::AfterReplace, "3b".repeat(16), "chat-pgid-b"),
+        ] {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let adapters = adapters_started(&f);
+            inject_save_fault(&state_root(&f), "spawn_pgid", fault);
+            inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
+            assert!(builder_start_in(&s, chat, &rid, vec![]).await.is_err());
+            assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
+            assert_eq!(adapters_started(&f), adapters, "{fault:?}: no adapter ran");
+            assert_eq!(prompts(&f), 0);
+            let _ = s.shutdown().await;
+            drop(s);
+            let journal: Value = serde_json::from_str(
+                &fs::read_to_string(state_root(&f).join("state.json")).unwrap(),
+            )
+            .unwrap();
+            let owner = &journal["unconfirmed_exits"][chat];
+            assert_eq!(owner["run_id"], json!(rid), "{journal}");
+            assert_eq!(
+                owner["pgid"].is_null(),
+                fault == SaveFault::BeforeReplace,
+                "{journal}"
+            );
+            let s = sessions_with(&f, true).await.expect("reopen");
+            let adapters = adapters_started(&f);
+            if fault == SaveFault::BeforeReplace {
+                assert!(s.state.lock().await.unconfirmed_exits[chat]["pgid"].is_null());
+                for retry in [rid.clone(), "3f".repeat(16)] {
+                    assert_eq!(
+                        builder_start_in(&s, chat, &retry, vec![])
+                            .await
+                            .expect_err("null owner blocks"),
+                        RESTART_REQUIRED
+                    );
+                }
+                assert_eq!(adapters_started(&f), adapters, "no new spawn");
+                assert_eq!(prompts(&f), 0, "no prompt");
+            } else {
+                assert!(!s.state.lock().await.unconfirmed_exits.contains_key(chat));
+                builder_start_in(&s, chat, &"3f".repeat(16), vec![])
+                    .await
+                    .expect("recovered after the group is confirmed gone");
+                assert_eq!(adapters_started(&f), adapters + 1);
+            }
+            let _ = s.shutdown().await;
+        }
+
+        // The Host goes away once the process group is durable and before
+        // initialize finished (the start is dropped there). The reopened
+        // journal names the group; once that group is confirmed gone, the
+        // claim is released and the chat recovers with one new adapter.
+        {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let rid = "4a".repeat(16);
+            let (reached, _resume) = pause_at("after_spawn_pgid", &rid);
+            let task = {
+                let (s, rid) = (s.clone(), rid.clone());
+                tokio::spawn(async move { builder_start_in(&s, "chat-init", &rid, vec![]).await })
+            };
+            reached.await.unwrap();
+            let pgid = s.state.lock().await.unconfirmed_exits["chat-init"]["pgid"]
+                .as_u64()
+                .expect("group recorded") as u32;
+            task.abort();
+            let _ = task.await;
+            let _ = s.shutdown().await;
+            drop(s);
+            let journal: Value = serde_json::from_str(
+                &fs::read_to_string(state_root(&f).join("state.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                journal["unconfirmed_exits"]["chat-init"]["pgid"],
+                json!(pgid),
+                "{journal}"
+            );
+            assert!(
+                process_group_gone(pgid).await,
+                "dropped start left its group"
+            );
+            let s = sessions_with(&f, true).await.expect("reopen");
+            assert!(
+                !s.state
+                    .lock()
+                    .await
+                    .unconfirmed_exits
+                    .contains_key("chat-init")
+            );
+            let adapters = adapters_started(&f);
+            builder_start_in(&s, "chat-init", &"4b".repeat(16), vec![])
+                .await
+                .expect("recovers after the group is confirmed gone");
+            assert_eq!(adapters_started(&f), adapters + 1);
+            let _ = s.shutdown().await;
+        }
+
         // A start that fails on a journal write after spawning (no run and
         // no refusal record) with its adapter exit unconfirmed: H4 answers
         // not_found with process.cleanup unconfirmed. It does not say the
@@ -6177,8 +6361,8 @@ mod dispatch_gate_fixture_tests {
         let rid = "3c".repeat(16);
         inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
         inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
-        inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
         assert!(builder_start(&s, &rid).await.is_err());
+        assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
         let _ = s.shutdown().await;
         drop(s);
         let s = sessions_with(&f, true).await.expect("reopen");
