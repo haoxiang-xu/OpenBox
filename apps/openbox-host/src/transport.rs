@@ -576,6 +576,10 @@ fn router(state: AppState) -> Router {
             post(offline_media_capabilities),
         )
         .route("/v1/offline/poll", post(offline_poll))
+        .route(
+            "/v1/offline/runtime",
+            post(offline_runtime).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/v1/offline/cancel", post(offline_cancel))
         .route("/v1/offline/respond", post(offline_respond))
         .route(
@@ -845,6 +849,14 @@ struct OfflinePoll {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OfflineRuntime {
+    schema: String,
+    chat_id: String,
+    run_id: String,
+}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OfflineRespond {
     run_id: String,
     chat_id: String,
@@ -1043,6 +1055,25 @@ async fn offline_start(State(state): State<AppState>, request: Request) -> Respo
             .await
         })
         .await,
+    )
+}
+/// Plan H4: read-only runtime identity of one run, by original chat and run ID.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+async fn offline_runtime(State(state): State<AppState>, request: Request) -> Response {
+    let request: OfflineRuntime = match offline_body(&state, request).await {
+        Ok(value) => value,
+        Err(error) => return *error,
+    };
+    if request.schema != "openbox.offline.runtime-request.v1" {
+        return transport_error(
+            StatusCode::BAD_REQUEST,
+            "schema_unsupported",
+            "unsupported runtime request schema",
+        );
+    }
+    let acp = state.offline_acp.clone().expect("checked");
+    offline_result(
+        detached(async move { acp.runtime(&request.run_id, &request.chat_id).await }).await,
     )
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

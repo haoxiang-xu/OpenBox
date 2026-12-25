@@ -50,6 +50,10 @@ pub enum Inbound {
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 pub struct Process {
     pub capabilities: Value,
+    /// Identity verified before this process could receive any prompt:
+    /// pinned digests of every asset (checked before spawn) and the ACP
+    /// handshake (checked at initialize). Never a self-reported version alone.
+    pub runtime: Value,
     official: bool,
     official_chat: bool,
     pub pid: u32,
@@ -59,8 +63,34 @@ pub struct Process {
     server_ids: Arc<Mutex<HashSet<String>>>,
     next: AtomicU64,
     stopped: AtomicBool,
+    /// Set when a frame could not be written in time: the frame may be
+    /// partly in the pipe, so the connection is never used again.
+    broken: AtomicBool,
 }
+/// How long one frame may take to reach the adapter's stdin, including the
+/// wait for the writer lock. Past it the outcome is unknown.
+#[cfg(not(test))]
+pub(crate) const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+pub(crate) const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 
+/// Stable refusal codes for the pre-dispatch gate (plan H3, §5.2).
+pub const RUNTIME_IDENTITY_MISMATCH: &str = "OPENBOX_RUNTIME_IDENTITY_MISMATCH";
+pub const PROTOCOL_UNSUPPORTED: &str = "OPENBOX_PROTOCOL_UNSUPPORTED";
+/// The refusal code carried by a spawn error, if it is one of the gate codes.
+pub fn gate_refusal(error: &str) -> Option<(&'static str, Vec<String>)> {
+    if let Some(rest) = error.strip_prefix(RUNTIME_IDENTITY_MISMATCH) {
+        let roles = rest
+            .strip_prefix(':')
+            .map(|r| vec![r.to_owned()])
+            .unwrap_or_default();
+        return Some((RUNTIME_IDENTITY_MISMATCH, roles));
+    }
+    if error.starts_with(PROTOCOL_UNSUPPORTED) {
+        return Some((PROTOCOL_UNSUPPORTED, vec![]));
+    }
+    None
+}
 const CODEX_NODE_SHA256: &str = "ee6fb0e015284d83a91e8ec5213f43a157f8a392b58555301682892ba928c04a";
 const CODEX_ADAPTER_SHA256: &str =
     "df41d2b8fc9d1247c035adcaf73d639c610b579ed84dbe5e6e98f51cc2940827";
@@ -84,6 +114,38 @@ pub fn pinned_closure(engine: &str) -> Option<Value> {
         _ => None,
     }
 }
+/// Every pinned asset of an engine, as reported by the runtime identity read.
+/// `launch` says how the asset is used: spawned by the Host itself, handed to
+/// the adapter as the only permitted CLI path, or only allowed by the exec
+/// sandbox (its launch is not observed by the Host).
+fn pinned_components(engine: &str) -> Value {
+    match engine {
+        "codex" => json!([
+            {"role":"runtime","name":"node","version":"24.18.0","sha256":CODEX_NODE_SHA256,"launch":"host_spawned"},
+            {"role":"adapter","name":"@agentclientprotocol/codex-acp","version":"2.12.1","sha256":CODEX_ADAPTER_SHA256,"launch":"host_spawned"},
+            {"role":"cli","name":"codex","version":"0.172.0","sha256":CODEX_CLI_SHA256,"launch":"pinned_path_for_adapter"},
+            {"role":"helper","name":"codex-code-mode-host","version":"0.172.0","sha256":CODEX_CODE_MODE_HOST_SHA256,"launch":"sandbox_allowed_not_observed"}
+        ]),
+        "claude" => json!([
+            {"role":"adapter","name":"@agentclientprotocol/claude-agent-acp","version":"0.113.0","sha256":CLAUDE_ADAPTER_SHA256,"launch":"host_spawned"},
+            {"role":"cli","name":"claude","version":null,"sha256":CLAUDE_CLI_SHA256,"launch":"pinned_path_for_adapter"}
+        ]),
+        _ => Value::Null,
+    }
+}
+/// The pre-dispatch handshake gate: the exact ACP protocol and the pinned
+/// adapter identity. Anything else is `OPENBOX_PROTOCOL_UNSUPPORTED`.
+fn initialize_accepted(engine: &str, v: &Value) -> bool {
+    let (name, version) = if engine == "codex" {
+        ("@agentclientprotocol/codex-acp", "2.12.1")
+    } else {
+        ("@agentclientprotocol/claude-agent-acp", "0.113.0")
+    };
+    v["protocolVersion"] == 1
+        && v["agentInfo"]["version"] == version
+        && v["agentInfo"]["name"] == name
+        && v["agentCapabilities"].is_object()
+}
 fn private_dir(path: &Path) -> Result<(), String> {
     let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.permissions().mode() & 0o077 != 0 {
@@ -102,6 +164,27 @@ fn directory(path: &Path) -> Result<(), String> {
         Err(e) => return Err(e.to_string()),
     }
     private_dir(path)
+}
+/// `verify`, but any failure (missing file, link, unreadable, wrong digest) is
+/// the stable identity-mismatch refusal naming only the role, never the bytes.
+#[cfg(test)]
+pub(crate) static TEST_PINS: std::sync::Mutex<Option<HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+async fn verify_pinned(path: &Path, digest: &str, role: &str) -> Result<(), String> {
+    // Test target only: a local ACP stub is bound to an explicit test digest
+    // and still goes through the same asset check. Release builds never
+    // compile this and always use the pinned constants.
+    #[cfg(test)]
+    let test_digest = TEST_PINS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|pins| pins.get(role).cloned());
+    #[cfg(test)]
+    let digest = test_digest.as_deref().unwrap_or(digest);
+    verify(path, digest)
+        .await
+        .map_err(|_| format!("{RUNTIME_IDENTITY_MISMATCH}:{role}"))
 }
 async fn verify(path: &Path, digest: &str) -> Result<(), String> {
     if !std::fs::symlink_metadata(path)
@@ -153,6 +236,12 @@ fn configure_owned_broker_timeout(
         cmd.env("MCP_TOOL_TIMEOUT", "380000");
     }
 }
+/// Descriptor the spawn gate reads its go line from.
+const SPAWN_GATE_FD: i32 = 3;
+/// Waits for the Host's go line on descriptor 3, closes it, then execs the
+/// adapter command given as the positional parameters.
+const SPAWN_GATE_SCRIPT: &str =
+    "IFS= read -r go <&3 && [ \"$go\" = 1 ] && exec 3<&- && exec \"$@\"; exit 125";
 impl Process {
     pub async fn spawn(config: ProcessConfig) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
         Self::spawn_observed(config, None).await
@@ -164,6 +253,48 @@ impl Process {
         config: ProcessConfig,
         group: Option<&std::sync::Mutex<Option<u32>>>,
     ) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
+        Self::spawn_gated(config, group, None).await
+    }
+}
+/// Step run by `spawn_gated` with the state it needs to confirm.
+pub type GateStep<'a, T> =
+    Box<dyn FnOnce(T) -> futures_util::future::BoxFuture<'a, Result<(), String>> + Send + 'a>;
+/// Durable steps around a Builder spawn: `claim` runs after every check and
+/// digest verification, right before the OS spawn (nothing is spawned unless
+/// it succeeds); `durable` runs with the new process group ID before the
+/// adapter is exec'd.
+pub struct SpawnGate<'a> {
+    pub claim: GateStep<'a, ()>,
+    pub durable: GateStep<'a, u32>,
+}
+impl Process {
+    /// Like `spawn_observed`; when `durable` is given, the adapter is not
+    /// exec'd until `durable(pid)` has confirmed its own write. The child
+    /// starts as `/bin/sh` waiting on a pipe whose only writer is this Host,
+    /// and execs the adapter (same PID and process group) only after the go
+    /// line. If the write is refused, or the Host dies first, the pipe closes
+    /// without it and the child exits without ever running the adapter. So
+    /// an adapter never runs while its process group is not durable.
+    pub async fn spawn_gated(
+        config: ProcessConfig,
+        group: Option<&std::sync::Mutex<Option<u32>>>,
+        gate: Option<SpawnGate<'_>>,
+    ) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
+        let gated = gate.is_some();
+        // `"$@"` keeps the program and its arguments as separate words.
+        let launcher = |program: &Path| {
+            if gated {
+                let mut command = Command::new("/bin/sh");
+                command
+                    .arg("-c")
+                    .arg(SPAWN_GATE_SCRIPT)
+                    .arg("openbox-spawn-gate")
+                    .arg(program);
+                command
+            } else {
+                Command::new(program)
+            }
+        };
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err("offline ACP requires macOS arm64".into());
         }
@@ -199,7 +330,8 @@ impl Process {
                 return Err("network guard failed".into());
             }
         }
-        let assets = std::fs::canonicalize(&config.assets).map_err(|e| e.to_string())?;
+        let assets = std::fs::canonicalize(&config.assets)
+            .map_err(|_| format!("{RUNTIME_IDENTITY_MISMATCH}:adapter"))?;
         let home = config.private_root.join(if config.engine == "claude" {
             "claude-home"
         } else {
@@ -212,12 +344,13 @@ impl Process {
                 if !node.is_absolute() {
                     return Err("Node path must be absolute".into());
                 }
-                let node = std::fs::canonicalize(node).map_err(|e| e.to_string())?;
+                let node = std::fs::canonicalize(node)
+                    .map_err(|_| format!("{RUNTIME_IDENTITY_MISMATCH}:runtime"))?;
                 let a = assets.join("codex-acp-v2.12.1/dist/index.js");
                 let c = assets.join("codex-v0.172.0/codex-aarch64-apple-darwin");
-                verify(&node, CODEX_NODE_SHA256).await?;
-                verify(&a, CODEX_ADAPTER_SHA256).await?;
-                verify(&c, CODEX_CLI_SHA256).await?;
+                verify_pinned(&node, CODEX_NODE_SHA256, "runtime").await?;
+                verify_pinned(&a, CODEX_ADAPTER_SHA256, "adapter").await?;
+                verify_pinned(&c, CODEX_CLI_SHA256, "cli").await?;
                 (node, vec![a], c)
             }
             "claude" => {
@@ -226,15 +359,15 @@ impl Process {
                 }
                 let a = assets.join("claude-v0.113.0/claude-agent-acp");
                 let c = assets.join("claude-v0.113.0/claude");
-                verify(&a, CLAUDE_ADAPTER_SHA256).await?;
-                verify(&c, CLAUDE_CLI_SHA256).await?;
+                verify_pinned(&a, CLAUDE_ADAPTER_SHA256, "adapter").await?;
+                verify_pinned(&c, CLAUDE_CLI_SHA256, "cli").await?;
                 (a, vec![], c)
             }
             _ => return Err("unknown engine".into()),
         };
         let code_mode_host = if config.engine == "codex" {
             let host = assets.join("codex-v0.172.0/codex-code-mode-host");
-            verify(&host, CODEX_CODE_MODE_HOST_SHA256).await?;
+            verify_pinned(&host, CODEX_CODE_MODE_HOST_SHA256, "helper").await?;
             Some(host)
         } else {
             None
@@ -298,13 +431,13 @@ impl Process {
             } else {
                 profile
             };
-            let mut command = Command::new("/usr/bin/sandbox-exec");
+            let mut command = launcher(Path::new("/usr/bin/sandbox-exec"));
             command.arg("-p").arg(profile).arg(&program);
             command
         } else if config.official {
-            Command::new(&program)
+            launcher(&program)
         } else {
-            let mut command = Command::new("/usr/bin/sandbox-exec");
+            let mut command = launcher(Path::new("/usr/bin/sandbox-exec"));
             command.arg("-p").arg(PROFILE).arg(&program);
             command
         };
@@ -348,10 +481,80 @@ impl Process {
             &config.engine,
             config.owned_broker,
         );
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let gate_fds = if gated {
+            let mut fds = [0i32; 2];
+            // SAFETY: plain pipe(2); both ends are owned at once, so they are
+            // closed on every path, including a start dropped mid-await.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(format!("spawn gate: {}", std::io::Error::last_os_error()));
+            }
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            let (read_end, write_end) =
+                unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            let (read_fd, write_fd) = (read_end.as_raw_fd(), write_end.as_raw_fd());
+            unsafe {
+                // Both ends must be close-on-exec before any spawn: a pipe end
+                // inherited elsewhere could hold the gate open.
+                if libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0
+                    || libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0
+                {
+                    return Err(format!("spawn gate: {}", std::io::Error::last_os_error()));
+                }
+                // SAFETY: only dup2 runs in the child, and it does not block:
+                // the child sees the read end as descriptor 3 and nothing else.
+                cmd.pre_exec(move || {
+                    if read_fd == SPAWN_GATE_FD {
+                        // dup2 onto itself keeps close-on-exec: clear it.
+                        if libc::fcntl(read_fd, libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    } else if libc::dup2(read_fd, SPAWN_GATE_FD) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Some((read_end, write_end))
+        } else {
+            None
+        };
+        let (gate, durable) = match (gate_fds, gate) {
+            (gate_fds, Some(SpawnGate { claim, durable })) => {
+                // Last step before the OS spawn, after the pipe is ready.
+                claim(()).await?;
+                (gate_fds, Some(durable))
+            }
+            (gate_fds, None) => (gate_fds, None),
+        };
+        let spawned = cmd.spawn();
+        // The Host keeps only the write end.
+        let gate = gate.map(|(read_end, write_end)| {
+            drop(read_end);
+            write_end
+        });
+        let mut child = spawned.map_err(|e| e.to_string())?;
         let pid = child.id().ok_or("missing PID")?;
         if let Some(group) = group {
             *group.lock().expect("process group sink") = Some(pid);
+        }
+        if let (Some(write_end), Some(durable)) = (gate, durable) {
+            let confirmed = durable(pid).await;
+            let released = confirmed.is_ok()
+                && unsafe {
+                    libc::write(
+                        std::os::fd::AsRawFd::as_raw_fd(&write_end),
+                        b"1\n".as_ptr().cast(),
+                        2,
+                    )
+                } == 2;
+            drop(write_end);
+            if !released {
+                // The gate exits on the closed pipe without running the adapter.
+                let _ = child.kill().await;
+                return Err(confirmed
+                    .err()
+                    .unwrap_or_else(|| "spawn gate release failed".into()));
+            }
         }
         let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("missing stdin")?));
         let stdout = child.stdout.take().ok_or("missing stdout")?;
@@ -450,8 +653,10 @@ impl Process {
             }
             let _ = tx.send(Inbound::Closed(reason)).await;
         });
+        let engine = config.engine.clone();
         let mut process = Self {
             capabilities: Value::Null,
+            runtime: Value::Null,
             official: config.official,
             official_chat: config.official_chat,
             pid,
@@ -461,6 +666,7 @@ impl Process {
             server_ids,
             next: AtomicU64::new(1),
             stopped: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
         };
         let capabilities = if (config.official_chat || config.pupu_chat) && config.engine == "codex"
         {
@@ -472,29 +678,24 @@ impl Process {
         };
         let init = process.request("initialize", json!({"protocolVersion":1,"clientCapabilities":capabilities,"clientInfo":{"name":"openbox-offline","version":"0.1"}})).await;
         match init {
-            Ok(v)
-                if v["protocolVersion"] == 1
-                    && v["agentInfo"]["version"]
-                        == if config.engine == "codex" {
-                            "2.12.1"
-                        } else {
-                            "0.113.0"
-                        }
-                    && v["agentInfo"]["name"]
-                        == if config.engine == "codex" {
-                            "@agentclientprotocol/codex-acp"
-                        } else {
-                            "@agentclientprotocol/claude-agent-acp"
-                        }
-                    && v["agentCapabilities"].is_object() =>
-            {
+            Ok(v) if initialize_accepted(&config.engine, &v) => {
+                process.runtime = json!({
+                    "engine": engine,
+                    "components": pinned_components(&engine),
+                    "protocol": {"acp": 1},
+                    "agent": {"name": v["agentInfo"]["name"], "version": v["agentInfo"]["version"]},
+                    "verified_at_unix_ms": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                });
                 process.capabilities = v;
                 Ok((process, rx))
             }
             Ok(v) => {
                 let _ = process.shutdown().await;
                 Err(format!(
-                    "unexpected ACP initialize identity/capabilities: {v}"
+                    "{PROTOCOL_UNSUPPORTED}: unexpected ACP initialize identity/capabilities: {v}"
                 ))
             }
             Err(e) => {
@@ -514,9 +715,26 @@ impl Process {
             return Err("ACP frame too large".into());
         }
         bytes.push(b'\n');
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(&bytes).await.map_err(|e| e.to_string())?;
-        stdin.flush().await.map_err(|e| e.to_string())
+        let write = async {
+            let mut stdin = self.stdin.lock().await;
+            // Checked under the writer lock, so a write queued behind a
+            // timed-out one never reuses the connection. The flag is set for
+            // the duration of the write and cleared only once the whole frame
+            // is flushed: a write cancelled by its deadline or failing midway
+            // leaves it set.
+            if self.broken.swap(true, Ordering::AcqRel) {
+                return Err("ACP connection unusable".to_owned());
+            }
+            stdin.write_all(&bytes).await.map_err(|e| e.to_string())?;
+            stdin.flush().await.map_err(|e| e.to_string())?;
+            self.broken.store(false, Ordering::Release);
+            Ok(())
+        };
+        match timeout(WRITE_DEADLINE, write).await {
+            Ok(result) => result,
+            // Possibly a partial frame in the pipe: the connection stays retired.
+            Err(_) => Err("ACP write timed out; outcome unknown".into()),
+        }
     }
     pub async fn request_metadata_model(
         &self,
@@ -540,18 +758,25 @@ impl Process {
             json!({"sessionId":session_id,"configId":config_id,"value":value}),
             true,
             None,
+            None,
         )
         .await
     }
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.request_inner(method, params, false, None).await
+        self.request_inner(method, params, false, None, None).await
     }
+    /// Sends `session/prompt`. `written` fires once the write ends: `true`
+    /// when the whole frame was handed to the adapter's stdin, `false` when
+    /// the write failed or timed out (possibly a partial frame). It only ends
+    /// the window in which a Stop can still prevent the write; it is never
+    /// evidence that the adapter received the prompt.
     pub async fn request_prompt(
         &self,
         params: Value,
         waiting: Arc<AtomicBool>,
+        written: Option<oneshot::Sender<bool>>,
     ) -> Result<Value, String> {
-        self.request_inner("session/prompt", params, false, Some(waiting))
+        self.request_inner("session/prompt", params, false, Some(waiting), written)
             .await
     }
     pub async fn cancel_session(&self, session_id: &str) -> Result<(), String> {
@@ -566,6 +791,7 @@ impl Process {
         params: Value,
         metadata_model: bool,
         waiting: Option<Arc<AtomicBool>>,
+        written: Option<oneshot::Sender<bool>>,
     ) -> Result<Value, String> {
         if self.official
             && !self.official_chat
@@ -580,10 +806,13 @@ impl Process {
         }
         let (tx, mut rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
-        if let Err(e) = self
+        let sent = self
             .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await
-        {
+            .await;
+        if let Some(written) = written {
+            let _ = written.send(sent.is_ok());
+        }
+        if let Err(e) = sent {
             self.pending.lock().await.remove(&id);
             return Err(e);
         }
@@ -672,6 +901,25 @@ mod official_method_tests {
     }
 }
 
+#[cfg(test)]
+mod initialize_gate_tests {
+    use super::*;
+    #[test]
+    fn only_the_pinned_protocol_and_adapter_pass() {
+        let ok = json!({"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.113.0"},"agentCapabilities":{}});
+        assert!(initialize_accepted("claude", &ok));
+        let mut v2 = ok.clone();
+        v2["protocolVersion"] = json!(2);
+        assert!(!initialize_accepted("claude", &v2));
+        let mut other = ok.clone();
+        other["agentInfo"]["version"] = json!("0.114.0");
+        assert!(!initialize_accepted("claude", &other));
+        assert!(!initialize_accepted("codex", &ok));
+        let mut no_caps = ok;
+        no_caps["agentCapabilities"] = Value::Null;
+        assert!(!initialize_accepted("claude", &no_caps));
+    }
+}
 #[cfg(test)]
 mod broker_timeout_tests {
     use super::*;

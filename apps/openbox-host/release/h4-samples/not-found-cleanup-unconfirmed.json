@@ -1,0 +1,9 @@
+{
+  "chat_id": "chat-t",
+  "process": {
+    "cleanup": "unconfirmed"
+  },
+  "record": "not_found",
+  "run_id": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+  "schema": "openbox.offline.runtime.v1"
+}
