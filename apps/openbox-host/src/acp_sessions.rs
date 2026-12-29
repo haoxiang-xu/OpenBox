@@ -195,6 +195,8 @@ pub struct SessionConfig {
 }
 type GenericProcessSlot = (String, Arc<Process>, tokio::task::JoinHandle<()>);
 pub struct AcpSessions {
+    /// SHA-256 of this Host executable, read once at startup.
+    host_sha256: String,
     process: RwLock<Arc<Process>>,
     process_config: ProcessConfig,
     generic_processes: Mutex<HashMap<String, GenericProcessSlot>>,
@@ -428,6 +430,12 @@ impl StartRegistry {
         self.lock().get(rid).map(|entry| entry.group.clone())
     }
     #[cfg(test)]
+    fn queued(&self, rid: &str) -> bool {
+        self.lock()
+            .get(rid)
+            .is_some_and(|entry| entry.phase == StartPhase::Queued)
+    }
+    #[cfg(test)]
     fn cancelling(&self, rid: &str) -> bool {
         self.lock()
             .get(rid)
@@ -534,6 +542,9 @@ impl StartRegistry {
     }
 }
 const CANCELLED_BEFORE_DISPATCH: &str = "OPENBOX_CANCELLED_BEFORE_DISPATCH";
+/// The run's process was taken by another cleanup path and its exit is not
+/// confirmed yet.
+const CLEANUP_ELSEWHERE: &str = "OPENBOX_PROCESS_CLEANUP_UNCONFIRMED";
 /// Removes a per-run Stop lock from the map when the last Stop using it ends.
 struct CancelLockCleanup<'a> {
     locks: &'a std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -554,6 +565,11 @@ impl Drop for CancelLockCleanup<'_> {
     }
 }
 /// Wait until a process group no longer exists (ESRCH), for at most 5 s.
+/// One immediate check that a process group no longer exists.
+fn process_group_absent(pgid: u32) -> bool {
+    let result = unsafe { libc::kill(-(pgid as i32), 0) };
+    result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
 async fn process_group_gone(pgid: u32) -> bool {
     for _ in 0..100 {
         let alive = unsafe { libc::kill(-(pgid as i32), 0) } == 0
@@ -591,6 +607,13 @@ struct State {
     /// generic run completes with confirmed process cleanup; read by cold
     /// recovery instead of searching unordered run records.
     generations: HashMap<String, Value>,
+    /// Starts refused by the pre-dispatch gate before a run record existed
+    /// (plan H3). Read by the runtime identity answer; never dispatched.
+    runtime_refusals: HashMap<String, Value>,
+    /// Builder adapter ownership, written before the adapter is spawned and
+    /// removed only once its exit is confirmed: chat -> {"run_id", "pgid"}.
+    /// While a chat has an entry, no further adapter is spawned for it.
+    unconfirmed_exits: HashMap<String, Value>,
     next_seq: u64,
 }
 fn fail(s: impl ToString) -> String {
@@ -675,6 +698,286 @@ fn validate_start(
         return Err("invalid input".into());
     }
     Ok(())
+}
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+/// Digest of the complete start binding that run-identity replay compares:
+/// text, model, tool, Skill, tool binding (with its scope), reasoning effort
+/// and attachments. Chat is compared separately.
+#[allow(clippy::too_many_arguments)]
+fn intent_digest(
+    text: &str,
+    model: Option<&str>,
+    tool: Option<&str>,
+    skill: &Value,
+    tool_binding: &Value,
+    reasoning_effort: Option<&str>,
+    attachments: &Value,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let encoded = serde_json::to_vec(&json!([
+        text,
+        model,
+        tool,
+        skill,
+        tool_binding,
+        reasoning_effort,
+        attachments
+    ]))
+    .unwrap_or_default();
+    format!("{:x}", Sha256::digest(encoded))
+}
+/// A gate refusal is the original outcome of its run ID: the same request
+/// gets the same refusal, any other request is a conflict, and repaired
+/// assets never turn the ID into a new dispatch.
+fn refusal_outcome(s: &State, rid: &str, chat: &str, intent: &str) -> Option<String> {
+    let r = s.runtime_refusals.get(rid)?;
+    Some(
+        if string(r, "chat_id") == chat && string(r, "intent_sha256") == intent {
+            string(r, "code").to_owned()
+        } else {
+            "run identity conflict".to_owned()
+        },
+    )
+}
+/// Dispatch status proven by the prompt request's own outcome: only a
+/// correlated successful response confirms the adapter received it.
+fn dispatch_after_prompt(result: &Result<Value, String>) -> Option<&'static str> {
+    result.as_ref().ok().map(|_| "observed")
+}
+#[derive(Debug)]
+enum Commit {
+    NotWritten(String),
+    Uncertain(String),
+}
+impl Commit {
+    fn message(&self) -> &str {
+        match self {
+            Commit::NotWritten(m) | Commit::Uncertain(m) => m,
+        }
+    }
+}
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SaveFault {
+    BeforeReplace,
+    AfterReplace,
+}
+#[cfg(test)]
+static SAVE_FAULTS: std::sync::Mutex<Vec<(PathBuf, String, SaveFault)>> =
+    std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+static TEST_ORPHANS: std::sync::Mutex<Vec<Arc<Process>>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+fn keep_orphan(slot: Option<GenericProcessSlot>) {
+    if let Some((_, process, task)) = slot {
+        task.abort();
+        TEST_ORPHANS.lock().unwrap().push(process);
+    }
+}
+#[cfg(test)]
+type Pause = (
+    String,
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+#[cfg(test)]
+static TEST_PAUSES: std::sync::Mutex<Vec<Pause>> = std::sync::Mutex::new(Vec::new());
+/// Test target only: stop at `point` for run `rid` until the test resumes.
+#[cfg(test)]
+fn pause_at(
+    point: &str,
+    rid: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    TEST_PAUSES
+        .lock()
+        .unwrap()
+        .push((point.to_owned(), rid.to_owned(), reached_tx, resume_rx));
+    (reached_rx, resume_tx)
+}
+#[cfg(test)]
+async fn test_pause(point: &str, rid: &str) {
+    let pause = {
+        let mut pauses = TEST_PAUSES.lock().unwrap();
+        pauses
+            .iter()
+            .position(|(p, r, _, _)| p == point && r == rid)
+            .map(|i| pauses.remove(i))
+    };
+    if let Some((_, _, reached, resume)) = pause {
+        let _ = reached.send(());
+        let _ = resume.await;
+    }
+}
+/// Test target only: fail the next save with this label under this root.
+#[cfg(test)]
+fn inject_save_fault(root: &std::path::Path, label: &str, fault: SaveFault) {
+    SAVE_FAULTS
+        .lock()
+        .unwrap()
+        .push((root.to_path_buf(), label.to_owned(), fault));
+}
+#[cfg(test)]
+fn take_save_fault(root: &std::path::Path, label: &str) -> Option<SaveFault> {
+    let mut faults = SAVE_FAULTS.lock().unwrap();
+    let i = faults
+        .iter()
+        .position(|(r, l, _)| r == root && l == label)?;
+    Some(faults.remove(i).2)
+}
+/// The run's own adapter process was not confirmed gone.
+fn cleanup_unconfirmed(r: &Value) -> bool {
+    string(r, "process_cleanup") == "unconfirmed"
+        || r["cancel_result"]["cleanup"] == "unconfirmed"
+        || string(r, "error") == "process cleanup unconfirmed"
+}
+/// A run that is settled and confirmed never dispatched, whose own adapter
+/// process (if it had one) was confirmed gone.
+fn settled_undispatched(r: &Value) -> bool {
+    string(r, "dispatch") == "none"
+        && string(r, "state") == "failed"
+        && (string(r, "tool_id") != "__generic__" || r["cancel_result"]["cleanup"] == "confirmed")
+}
+/// Checks the last configuration read-back before dispatch: the fixed mode
+/// (where it is read back at all), and the model and effort that were set.
+fn final_config_refusal(
+    mode_read_back: bool,
+    mode: &str,
+    effective: &Value,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Option<&'static str> {
+    if mode_read_back && effective["mode"] != mode {
+        return Some(MODE_UNAVAILABLE);
+    }
+    if model.is_some_and(|m| effective["model"] != m) {
+        return Some("OPENBOX_MODEL_UNAVAILABLE");
+    }
+    if effort.is_some_and(|e| effective["reasoning_effort"] != e) {
+        return Some("OPENBOX_EFFORT_UNAVAILABLE");
+    }
+    None
+}
+/// Pre-dispatch refusal: the effective mode could not be established.
+const MODE_UNAVAILABLE: &str = "OPENBOX_MODE_UNAVAILABLE";
+fn valid_runtime_refusal(r: &Value) -> bool {
+    r.as_object().is_some_and(|m| {
+        let mut keys: Vec<_> = m.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys == [
+            "chat_id",
+            "checked_at_unix_ms",
+            "code",
+            "engine",
+            "intent_sha256",
+            "mismatched_roles",
+        ]
+    }) && matches!(
+        string(r, "code"),
+        crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH
+            | crate::offline_acp_process::PROTOCOL_UNSUPPORTED
+            | MODE_UNAVAILABLE
+    ) && r["mismatched_roles"].as_array().is_some_and(|a| {
+        a.iter()
+            .all(|x| matches!(x.as_str(), Some("adapter" | "cli" | "runtime" | "helper")))
+    })
+}
+fn host_executable_sha256() -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let exe = std::env::current_exe().map_err(fail)?;
+    let bytes = fs::read(exe).map_err(fail)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+fn runtime_answer(s: &State, rid: &str, chat: &str) -> Value {
+    let mut out =
+        json!({"schema":"openbox.offline.runtime.v1","chat_id":chat,"run_id":rid,"record":"found"});
+    if let Some(run) = s.runs.get(rid).filter(|r| string(r, "chat_id") == chat) {
+        out["dispatch"] = match string(run, "dispatch") {
+            "none" => json!({"status":"none"}),
+            "observed" => {
+                json!({"status":"observed","observed_at_unix_ms":run["dispatch_observed_at_unix_ms"]})
+            }
+            // `unknown`, or a record written before this field existed.
+            _ => json!({"status":"unknown"}),
+        };
+        let runtime = &run["runtime"];
+        let complete = [
+            "verified_at_unix_ms",
+            "host",
+            "engine",
+            "components",
+            "protocol",
+            "agent",
+            "effective",
+            "capabilities",
+        ]
+        .iter()
+        .all(|k| runtime.get(*k).is_some_and(|v| !v.is_null()));
+        out["identity"] = if complete {
+            json!({"status":"verified","verified_at_unix_ms":runtime["verified_at_unix_ms"],"host":runtime["host"],"engine":runtime["engine"],"components":runtime["components"],"protocol":runtime["protocol"],"agent":runtime["agent"],"effective":runtime["effective"],"capabilities":runtime["capabilities"]})
+        } else {
+            json!({"status":"unconfirmed","reason":"OPENBOX_RUNTIME_UNCONFIRMED"})
+        };
+        return out;
+    }
+    if let Some(r) = s
+        .runtime_refusals
+        .get(rid)
+        .filter(|r| string(r, "chat_id") == chat)
+    {
+        out["identity"] = json!({"status":"refused","code":r["code"],"checked_at_unix_ms":r["checked_at_unix_ms"],"engine":r["engine"],"mismatched_roles":r["mismatched_roles"]});
+        out["dispatch"] = json!({"status":"none"});
+        if owns_unconfirmed_exit(s, rid, chat) {
+            out["process"] = json!({"cleanup":"unconfirmed"});
+        }
+        return out;
+    }
+    let mut out = json!({"schema":"openbox.offline.runtime.v1","chat_id":chat,"run_id":rid,"record":"not_found"});
+    // No run record, but this run ID started an adapter whose exit is not
+    // confirmed: it is still being cleaned up, unlike a run never started.
+    if owns_unconfirmed_exit(s, rid, chat) {
+        out["process"] = json!({"cleanup":"unconfirmed"});
+    }
+    out
+}
+/// The journal binds this run ID, with no run record, to another chat: an
+/// adapter ownership or a recorded refusal. Start and Stop refuse it before
+/// touching the start registry.
+fn journal_binds_elsewhere(s: &State, rid: &str, chat: &str) -> bool {
+    !s.runs.contains_key(rid)
+        && (s
+            .unconfirmed_exits
+            .iter()
+            .any(|(c, owner)| string(owner, "run_id") == rid && c != chat)
+            || s.runtime_refusals
+                .get(rid)
+                .is_some_and(|r| string(r, "chat_id") != chat))
+}
+/// A Builder spawn for this chat is refused: an earlier adapter's exit is
+/// not confirmed.
+fn builder_spawn_blocked(s: &State, chat: &str) -> bool {
+    s.unconfirmed_exits.contains_key(chat)
+        || s.runs.values().any(|r| {
+            string(r, "chat_id") == chat
+                && string(r, "tool_id") == "__generic__"
+                && cleanup_unconfirmed(r)
+        })
+}
+/// This run ID started an adapter for the chat whose exit is not confirmed.
+fn owns_unconfirmed_exit(s: &State, rid: &str, chat: &str) -> bool {
+    s.unconfirmed_exits
+        .get(chat)
+        .is_some_and(|owner| string(owner, "run_id") == rid)
 }
 #[allow(clippy::too_many_arguments)]
 fn admit_start(
@@ -1120,6 +1423,8 @@ impl AcpSessions {
             question_deliveries: HashMap::new(),
             options: HashMap::new(),
             generations: HashMap::new(),
+            runtime_refusals: HashMap::new(),
+            unconfirmed_exits: HashMap::new(),
             next_seq: 0,
         };
         if statefile.exists() {
@@ -1167,8 +1472,14 @@ impl AcpSessions {
             for (id, run) in &mut state.runs {
                 let chat = string(run, "chat_id");
                 let sid = string(run, "thread_id");
+                // A settled, confirmed-undispatched run may keep the session
+                // it was admitted on after its chat moved to a fresh one, as
+                // long as no other chat owns that session.
+                let undispatched = settled_undispatched(run)
+                    && valid_session(sid)
+                    && !state.threads.iter().any(|(c, t)| t == sid && c != chat);
                 if !valid_id(id)
-                    || state.threads.get(chat).map(String::as_str) != Some(sid)
+                    || (state.threads.get(chat).map(String::as_str) != Some(sid) && !undispatched)
                     || !matches!(
                         string(run, "state"),
                         "starting" | "running" | "approval" | "completed" | "failed" | "unknown"
@@ -1176,7 +1487,17 @@ impl AcpSessions {
                 {
                     return Err(fail("invalid run binding"));
                 }
-                if matches!(string(run, "state"), "starting" | "running" | "approval") {
+                if matches!(string(run, "state"), "starting" | "running")
+                    && string(run, "dispatch") == "none"
+                {
+                    // The write-ahead `unknown` never reached the journal, so
+                    // the prompt was never sent: settled as failed, and the
+                    // chat stays free for a new run ID. A record without
+                    // `dispatch` (older Host) is still treated as uncertain.
+                    run["state"] = json!("failed");
+                    run["error"] = json!("OPENBOX_NOT_DISPATCHED");
+                    run["approval"] = Value::Null;
+                } else if matches!(string(run, "state"), "starting" | "running" | "approval") {
                     run["state"] = json!("unknown");
                     run["error"] = json!("host restarted while operation outcome was uncertain");
                     run["approval"] = Value::Null;
@@ -1187,6 +1508,62 @@ impl AcpSessions {
             state.generations =
                 serde_json::from_value(v.get("generations").cloned().unwrap_or(json!({})))
                     .map_err(fail)?;
+            state.runtime_refusals =
+                serde_json::from_value(v.get("runtime_refusals").cloned().unwrap_or(json!({})))
+                    .map_err(fail)?;
+            state.unconfirmed_exits =
+                serde_json::from_value(v.get("unconfirmed_exits").cloned().unwrap_or(json!({})))
+                    .map_err(fail)?;
+            if state.unconfirmed_exits.iter().any(|(chat, owner)| {
+                chat.is_empty()
+                    || chat.len() > 128
+                    || !valid_id(string(owner, "run_id"))
+                    || !(owner["pgid"].is_null() || owner["pgid"].as_u64().is_some_and(|p| p > 1))
+            }) {
+                return Err(fail("invalid unconfirmed exit"));
+            }
+            // One owner per run ID, and never a run ID the journal binds to
+            // another chat through a run or a refusal.
+            let mut owners = HashSet::new();
+            for (chat, owner) in &state.unconfirmed_exits {
+                let id = string(owner, "run_id");
+                if !owners.insert(id.to_owned())
+                    || state
+                        .runs
+                        .get(id)
+                        .is_some_and(|r| string(r, "chat_id") != chat)
+                    || state
+                        .runtime_refusals
+                        .get(id)
+                        .is_some_and(|r| string(r, "chat_id") != chat)
+                {
+                    return Err(fail("conflicting unconfirmed exit"));
+                }
+            }
+            // An owner whose process group is confirmed gone (ESRCH) is
+            // released; any other stays and keeps the chat from spawning.
+            // That includes an owner with no recorded group: a claim alone
+            // does not prove that nothing was spawned.
+            state.unconfirmed_exits.retain(|_, owner| {
+                !owner["pgid"]
+                    .as_u64()
+                    .is_some_and(|pgid| process_group_absent(pgid as u32))
+            });
+            // A Stop that was still cleaning up when the Host went away never
+            // confirmed the exit.
+            for run in state.runs.values_mut() {
+                if run.get("cancel_pending").is_some() {
+                    run.as_object_mut().map(|o| o.remove("cancel_pending"));
+                    if run.get("cancel_result").is_none() {
+                        run["cancel_result"] = cancel_response("unknown", "unconfirmed", "unknown");
+                    }
+                }
+            }
+            if state.runtime_refusals.iter().any(|(id, r)| {
+                !valid_id(id) || !valid_runtime_refusal(r) || state.runs.contains_key(id)
+            }) {
+                return Err(fail("invalid runtime refusal"));
+            }
             validate_recovery_state(&state)?;
         }
         let process_config = config.process.clone();
@@ -1198,6 +1575,7 @@ impl AcpSessions {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let this = Arc::new(Self {
+            host_sha256: host_executable_sha256()?,
             process: RwLock::new(process.clone()),
             process_config,
             generic_processes: Mutex::new(HashMap::new()),
@@ -1229,7 +1607,17 @@ impl AcpSessions {
         tokio::spawn(async move { me.events(rx, process, None).await });
         Ok(this)
     }
-    async fn cleanup_generic_process(&self, chat: &str, rid: &str) -> Result<(), String> {
+    /// Takes this run's own adapter process out of its chat slot and shuts
+    /// it down. `None`: the slot held no process of this run. `Some(true)`:
+    /// its process group is confirmed gone.
+    async fn take_generic_process(&self, chat: &str, rid: &str) -> Option<bool> {
+        #[cfg(test)]
+        if take_save_fault(&self.root, "cleanup").is_some() {
+            // The slot is emptied but the exit is never confirmed; the test
+            // keeps the process to shut it down itself.
+            keep_orphan(self.generic_processes.lock().await.remove(chat));
+            return Some(false);
+        }
         let slot = {
             let mut slots = self.generic_processes.lock().await;
             if slots.get(chat).is_some_and(|(id, _, _)| id == rid) {
@@ -1238,18 +1626,172 @@ impl AcpSessions {
                 None
             }
         };
-        if let Some((_, process, task)) = slot {
-            task.abort();
-            let _ = task.await;
-            process
-                .shutdown()
-                .await
-                .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED".to_owned())?;
+        let (_, process, task) = slot?;
+        task.abort();
+        let _ = task.await;
+        let gone = process.shutdown().await.is_ok();
+        if gone {
+            self.release_exit(chat, rid).await;
+        }
+        Some(gone)
+    }
+    /// Cleans up this run's own adapter process. `Ok` only when this call
+    /// confirmed the exit, or the run's ownership was already released by
+    /// whoever did. If another path holds the process (taken from the slot,
+    /// still exiting), the exit is not confirmed here.
+    async fn cleanup_generic_process(&self, chat: &str, rid: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if take_save_fault(&self.root, "cleanup").is_some() {
+            keep_orphan(self.generic_processes.lock().await.remove(chat));
+            return Err("injected cleanup failure".into());
+        }
+        let slot = {
+            let mut slots = self.generic_processes.lock().await;
+            if slots.get(chat).is_some_and(|(id, _, _)| id == rid) {
+                slots.remove(chat)
+            } else {
+                None
+            }
+        };
+        let Some((_, process, task)) = slot else {
+            return if self.owns_exit(chat, rid).await {
+                Err(CLEANUP_ELSEWHERE.into())
+            } else {
+                Ok(())
+            };
+        };
+        #[cfg(test)]
+        test_pause("cleanup_slot_taken", rid).await;
+        task.abort();
+        let _ = task.await;
+        process
+            .shutdown()
+            .await
+            .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED".to_owned())?;
+        self.release_exit(chat, rid).await;
+        Ok(())
+    }
+    /// Every Builder spawn (fresh, warm continuation or cold recovery) passes
+    /// here: no second adapter while an earlier one of this chat is live or
+    /// its exit was never confirmed.
+    async fn check_builder_spawn(&self, chat: &str) -> Result<(), String> {
+        // A previous run that is still winding down holds the slot: the chat
+        // is busy, retry later.
+        if self.generic_processes.lock().await.contains_key(chat) {
+            return Err("chat busy".into());
+        }
+        let s = self.state.lock().await;
+        if builder_spawn_blocked(&s, chat) {
+            return Err(RESTART_REQUIRED.into());
         }
         Ok(())
     }
+    /// Re-checks and writes the adapter ownership, right before the OS
+    /// spawn: if this write does not land, nothing is spawned.
+    async fn claim_builder_spawn(&self, chat: &str, rid: &str) -> Result<(), String> {
+        if self.generic_processes.lock().await.contains_key(chat) {
+            return Err("chat busy".into());
+        }
+        let mut s = self.state.lock().await;
+        if builder_spawn_blocked(&s, chat) {
+            return Err(RESTART_REQUIRED.into());
+        }
+        s.unconfirmed_exits
+            .insert(chat.to_owned(), json!({"run_id":rid,"pgid":null}));
+        match self.commit(&s, "spawn_claim") {
+            Ok(()) => Ok(()),
+            Err(Commit::NotWritten(error)) => {
+                s.unconfirmed_exits.remove(chat);
+                Err(error)
+            }
+            Err(Commit::Uncertain(error)) => {
+                // The claim may or may not survive a restart: spawn nothing,
+                // and take the claim back only if that write is confirmed;
+                // otherwise keep it.
+                s.unconfirmed_exits.remove(chat);
+                if self.commit(&s, "spawn_unclaim").is_err() {
+                    s.unconfirmed_exits
+                        .insert(chat.to_owned(), json!({"run_id":rid,"pgid":null}));
+                }
+                Err(error)
+            }
+        }
+    }
+    /// Every Stop answer for a run ID with no run record passes here, read
+    /// when the answer is returned: while the journal still holds this run
+    /// ID's adapter ownership for the chat (its exit was never confirmed,
+    /// for example a claim left by an earlier attempt), the answer is
+    /// unknown/unconfirmed, never a start that did not happen.
+    async fn stop_owned_result(&self, rid: &str, chat: &str, result: Value) -> Value {
+        let state = self.state.lock().await;
+        if !state.runs.contains_key(rid)
+            && owns_unconfirmed_exit(&state, rid, chat)
+            && result["cleanup"] != "unconfirmed"
+        {
+            return cancel_response("unknown", "unconfirmed", "unchanged");
+        }
+        result
+    }
+    /// The one way a start registers: under the state lock, a run ID the
+    /// journal binds to another chat is refused before the registry is
+    /// touched.
+    async fn register_start(&self, rid: &str, chat: &str) -> Registered {
+        let state = self.state.lock().await;
+        if journal_binds_elsewhere(&state, rid, chat) {
+            return Registered::Refused("run identity conflict");
+        }
+        self.starts
+            .register(rid, chat, state.runs.contains_key(rid))
+    }
+    /// Whether this run ID still holds the chat's adapter ownership.
+    async fn owns_exit(&self, chat: &str, rid: &str) -> bool {
+        self.state
+            .lock()
+            .await
+            .unconfirmed_exits
+            .get(chat)
+            .is_some_and(|owner| string(owner, "run_id") == rid)
+    }
+    /// Releases the chat's adapter ownership held by this run ID, once its
+    /// process exit is confirmed. If the release cannot be saved, the
+    /// journal keeps the ownership and a restart stays conservative.
+    async fn release_exit(&self, chat: &str, rid: &str) {
+        let mut s = self.state.lock().await;
+        if s.unconfirmed_exits
+            .get(chat)
+            .is_some_and(|owner| string(owner, "run_id") == rid)
+        {
+            s.unconfirmed_exits.remove(chat);
+            let _ = self.save(&s);
+        }
+    }
     fn save(&self, s: &State) -> Result<(), String> {
-        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs,"generations":s.generations,"next_seq":s.next_seq});
+        self.commit(s, "state").map_err(|e| e.message().to_owned())
+    }
+    /// Saves the journal and says how far the save got: `NotWritten` means
+    /// state.json still holds the previous journal; `Uncertain` means the new
+    /// journal replaced it but the directory sync failed, so a restart may
+    /// read either one.
+    fn commit(&self, s: &State, label: &str) -> Result<(), Commit> {
+        #[cfg(test)]
+        let fault = take_save_fault(&self.root, label);
+        #[cfg(not(test))]
+        let _ = label;
+        #[cfg(test)]
+        if fault == Some(SaveFault::BeforeReplace) {
+            return Err(Commit::NotWritten("injected save failure".into()));
+        }
+        self.write_journal(s).map_err(Commit::NotWritten)?;
+        #[cfg(test)]
+        if fault == Some(SaveFault::AfterReplace) {
+            return Err(Commit::Uncertain("injected sync failure".into()));
+        }
+        File::open(&self.root)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| Commit::Uncertain(e.to_string()))
+    }
+    fn write_journal(&self, s: &State) -> Result<(), String> {
+        let data = json!({"version":1,"threads":s.threads,"thread_tools":s.thread_tools,"thread_models":s.thread_models,"runs":s.runs,"generations":s.generations,"runtime_refusals":s.runtime_refusals,"unconfirmed_exits":s.unconfirmed_exits,"next_seq":s.next_seq});
         let mut tmp = tempfile::Builder::new()
             .prefix(".state-")
             .tempfile_in(&self.root)
@@ -1260,9 +1802,6 @@ impl AcpSessions {
         serde_json::to_writer(&mut tmp, &data).map_err(fail)?;
         tmp.as_file().sync_all().map_err(fail)?;
         tmp.persist(self.root.join("state.json")).map_err(fail)?;
-        File::open(&self.root)
-            .and_then(|f| f.sync_all())
-            .map_err(fail)?;
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -1293,11 +1832,7 @@ impl AcpSessions {
                 // this loop always makes progress against other tasks.
                 tokio::task::yield_now().await;
             }
-            let registration = {
-                let state = self.state.lock().await;
-                self.starts
-                    .register(rid, chat, state.runs.contains_key(rid))
-            };
+            let registration = self.register_start(rid, chat).await;
             match registration {
                 Registered::Fresh(receiver) => break (Some(receiver), true),
                 Registered::Duplicate(None) => break (None, false),
@@ -1353,11 +1888,7 @@ impl AcpSessions {
         let (cancelled_rx, registered) = if registered {
             (cancelled_rx, true)
         } else {
-            let again = {
-                let state = self.state.lock().await;
-                self.starts
-                    .register(rid, chat, state.runs.contains_key(rid))
-            };
+            let again = self.register_start(rid, chat).await;
             match again {
                 Registered::Fresh(receiver) => {
                     if !self.starts.admit(rid) {
@@ -1443,7 +1974,15 @@ impl AcpSessions {
         let registered = cancelled_rx.is_some();
         let mut cancel_wait = cancelled_rx;
         let existed = self.generic_processes.lock().await.contains_key(chat);
-        let had_thread = self.state.lock().await.threads.contains_key(chat);
+        let (had_thread, prior_owner) = {
+            let s = self.state.lock().await;
+            (
+                s.threads.contains_key(chat),
+                owns_unconfirmed_exit(&s, rid, chat),
+            )
+        };
+        #[cfg(test)]
+        test_pause("after_slot_snapshot", rid).await;
         // Stop before the dispatch fence drops the start at its current await
         // (process spawn, session/load or a config RPC). A dropped owned
         // process kills its process group; it is verified below.
@@ -1467,12 +2006,19 @@ impl AcpSessions {
             .await
             .get(chat)
             .is_some_and(|(run, _, _)| run == rid);
+        #[cfg(test)]
+        test_pause("after_had_slot", rid).await;
         let mut cleanup = Ok(());
-        if result.is_err() && !existed {
+        // Clean up by the run's own process ownership at failure time, not
+        // by the slot snapshot taken before admission: another run's process
+        // may have exited in between and this run may own the slot now.
+        if result.is_err() && (had_slot || !existed) {
             if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
                 lab.finish().await;
             }
-            cleanup = self.cleanup_generic_process(chat, rid).await;
+            if had_slot {
+                cleanup = self.cleanup_generic_process(chat, rid).await;
+            }
         }
         // The Stop result this start would report if a Stop took it; used
         // only if the registry says so when the start settles.
@@ -1497,6 +2043,14 @@ impl AcpSessions {
         } else {
             cancel_response("cancelled", "not_applicable", "unchanged")
         };
+        // A failed start keeps the ownership written before its spawn unless
+        // its own adapter is confirmed gone (or was never started). An
+        // ownership this start found already there (an earlier attempt of
+        // the same run ID) is not this start's to release: this start spawned
+        // nothing, so it confirms nothing about that earlier adapter.
+        if result.is_err() && outcome["cleanup"] != "unconfirmed" && !prior_owner {
+            self.release_exit(chat, rid).await;
+        }
         let result = match cleanup {
             Err(error) if result.is_err() => Err(error),
             _ => result,
@@ -1585,8 +2139,20 @@ impl AcpSessions {
             .map(SkillSnapshot::metadata)
             .unwrap_or(Value::Null);
         let skill_projection = skill.as_ref().map(SkillSnapshot::projection);
+        let intent = intent_digest(
+            text,
+            model_id,
+            tool_id,
+            &skill_metadata,
+            &serde_json::to_value(&tool_binding).map_err(fail)?,
+            reasoning_effort,
+            &attachment_metadata,
+        );
         {
             let s = self.state.lock().await;
+            if let Some(outcome) = refusal_outcome(&s, rid, chat, &intent) {
+                return Err(outcome);
+            }
             if let Some(existing) = s.runs.get(rid)
                 && (existing.get("tool_binding").cloned().unwrap_or(Value::Null)
                     != serde_json::to_value(&tool_binding).map_err(fail)?
@@ -1646,6 +2212,33 @@ impl AcpSessions {
                 return Ok(replay);
             }
         }
+        if tool_binding.is_some() {
+            // A Builder chat whose every run is confirmed never dispatched
+            // (dispatch `none`, settled) has an empty native session: nothing
+            // to resume, so a new run ID starts a fresh session instead of a
+            // rebind or a cold recovery. The earlier runs keep their own
+            // session ID, so their records still answer by run ID.
+            // The old adapter must be proven gone first: no live process slot
+            // for the chat, and every generic run's recorded cleanup confirmed.
+            let live = self.generic_processes.lock().await.contains_key(chat);
+            let mut s = self.state.lock().await;
+            let empty = !live
+                && s.threads.contains_key(chat)
+                && s.runs
+                    .values()
+                    .filter(|r| string(r, "chat_id") == chat)
+                    .all(settled_undispatched);
+            if empty {
+                s.threads.remove(chat);
+                s.generations.remove(chat);
+                s.thread_tools.remove(chat);
+                s.thread_models.remove(chat);
+                s.resumed.remove(chat);
+                s.options.remove(chat);
+                drop(s);
+                self.generic_sessions.lock().await.remove(chat);
+            }
+        }
         let rebind = tool_binding.is_some() && self.state.lock().await.threads.contains_key(chat);
         // A rebind whose chat is not owned by this Host instance is a cold
         // recovery: the native session was created by an earlier Host process.
@@ -1698,15 +2291,77 @@ impl AcpSessions {
             .or(pinned_model.as_deref());
         let effort_target = reasoning_effort.or(cold_effort.as_deref());
         let process = if tool_binding.is_some() {
+            // Every Builder spawn (fresh, warm continuation or cold recovery)
+            // passes here: no second adapter while an earlier one of this chat
+            // is live or its exit was never confirmed.
+            // Checked here before any spawn work, and again under the same
+            // lock as the claim right before the spawn.
+            self.check_builder_spawn(chat).await?;
             let mut process_config = self.process_config.clone();
             process_config.owned_broker = true;
             let group = self
                 .starts
                 .group(rid)
                 .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
-            let (child, rx) = Process::spawn_observed(process_config, Some(&group))
-                .await
-                .map_err(|_| "OPENBOX_TOOL_SESSION_RESTART_REQUIRED")?;
+            // The adapter is exec'd only after its process group is durable
+            // next to the ownership, so a Host that dies during initialize
+            // leaves a group a restart can check. A refused write (not
+            // written or not proven durable) never execs the adapter; the
+            // ownership stays and keeps the chat blocked.
+            let me = self.clone();
+            let claimer = self.clone();
+            let (claim_chat, claim_rid) = (chat.to_owned(), rid.to_owned());
+            let owner_chat = chat.to_owned();
+            #[cfg(test)]
+            let pause_rid = rid.to_owned();
+            let claim: crate::offline_acp_process::GateStep<'static, ()> = Box::new(move |()| {
+                Box::pin(async move { claimer.claim_builder_spawn(&claim_chat, &claim_rid).await })
+            });
+            let durable: crate::offline_acp_process::GateStep<'static, u32> =
+                Box::new(move |pid| {
+                    Box::pin(async move {
+                        let mut s = me.state.lock().await;
+                        let Some(owner) = s.unconfirmed_exits.get_mut(&owner_chat) else {
+                            return Err(RESTART_REQUIRED.to_owned());
+                        };
+                        owner["pgid"] = json!(pid);
+                        match me.commit(&s, "spawn_pgid") {
+                            Ok(()) => {
+                                #[cfg(test)]
+                                {
+                                    drop(s);
+                                    test_pause("after_spawn_pgid", &pause_rid).await;
+                                }
+                                Ok(())
+                            }
+                            // state.json still holds the claim with no group.
+                            Err(Commit::NotWritten(error)) => {
+                                if let Some(owner) = s.unconfirmed_exits.get_mut(&owner_chat) {
+                                    owner["pgid"] = Value::Null;
+                                }
+                                Err(error)
+                            }
+                            Err(Commit::Uncertain(error)) => Err(error),
+                        }
+                    })
+                });
+            let (child, rx) = match Process::spawn_gated(
+                process_config,
+                Some(&group),
+                Some(crate::offline_acp_process::SpawnGate { claim, durable }),
+            )
+            .await
+            {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    if let Some((code, roles)) = crate::offline_acp_process::gate_refusal(&error) {
+                        self.record_runtime_refusal(chat, rid, &intent, code, roles)
+                            .await?;
+                        return Err(code.into());
+                    }
+                    return Err("OPENBOX_TOOL_SESSION_RESTART_REQUIRED".into());
+                }
+            };
             if rebind
                 && !child
                     .capabilities
@@ -1854,7 +2509,11 @@ impl AcpSessions {
                 return Err(fail("invalid session id"));
             }
             let mut s = self.state.lock().await;
-            if s.threads.values().any(|v| v == &sid) {
+            // Checked against every session the journal still names, current
+            // or kept by an earlier run, so a saved journal always loads.
+            if s.threads.values().any(|v| v == &sid)
+                || s.runs.values().any(|r| string(r, "thread_id") == sid)
+            {
                 return Err(fail("session identity collision"));
             }
             s.threads.insert(chat.to_owned(), sid.clone());
@@ -1884,9 +2543,11 @@ impl AcpSessions {
         }
         let prepared: Result<(Option<String>, Value), String> = async {
             let mut effective_reasoning_effort: Option<String> = None;
-            let setup = if self.pupu_chat {
+            let setup = if self.pupu_chat || self.official_chat {
                 // Apply the fixed permission mode through configOptions so the
-                // adapter's resulting value is read back, for both engines.
+                // adapter's resulting value is read back, for both engines. A
+                // successful reply whose mode is wrong or missing is refused
+                // before any prompt, and the read-back is the run's snapshot.
                 let mode = generic_permission_mode(&self.engine);
                 process
                     .request(
@@ -1926,6 +2587,7 @@ impl AcpSessions {
                             .map(|x| string(x, "currentValue"))
                             .collect();
                         if selected == ["read-only"] {
+                            session_options = v;
                             Ok(())
                         } else {
                             Err("read-only mode not accepted".into())
@@ -1934,7 +2596,7 @@ impl AcpSessions {
             };
             if let Err(e) = setup {
                 return Err(if self.official_chat {
-                    "OPENBOX_MODE_UNAVAILABLE".into()
+                    MODE_UNAVAILABLE.into()
                 } else {
                     e.to_string()
                 });
@@ -2007,12 +2669,29 @@ impl AcpSessions {
                     .await
                     .options
                     .insert(chat.to_owned(), value.clone());
-                if self.pupu_chat {
-                    session_options = value;
-                }
+                session_options = value;
                 effective_reasoning_effort = Some(effort.to_owned());
             }
             let effective = effective_config(&session_options);
+            // Each configuration reply replaces the previous read-back, so the
+            // last one decides: it must still show the fixed mode and every
+            // value that was set before anything is dispatched.
+            if let Some(code) = final_config_refusal(
+                self.pupu_chat || self.official_chat || self.engine == "codex",
+                generic_permission_mode(&self.engine),
+                &effective,
+                selected_model,
+                effective_reasoning_effort.as_deref(),
+            ) {
+                return Err(if self.official_chat || code != MODE_UNAVAILABLE {
+                    code.into()
+                } else {
+                    format!(
+                        "{} mode not accepted",
+                        generic_permission_mode(&self.engine)
+                    )
+                });
+            }
             if let Some(expected) = &cold_config
                 && effective != *expected
             {
@@ -2039,6 +2718,12 @@ impl AcpSessions {
                         state.options.remove(chat);
                         self.save(&state)?;
                     }
+                }
+                if error == MODE_UNAVAILABLE {
+                    // Nothing was dispatched; keep the refusal as this run
+                    // ID's original outcome (identity refused, dispatch none).
+                    self.record_runtime_refusal(chat, rid, &intent, MODE_UNAVAILABLE, vec![])
+                        .await?;
                 }
                 return Err(error);
             }
@@ -2081,7 +2766,8 @@ impl AcpSessions {
             let cold_recovery = cold.as_ref().map_or(Value::Null, |(generation, _)| {
                 json!({"from_generation":generation["generation"],"from_run":generation["run_id"],"identity_digest":generation["identity_digest"]})
             });
-            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null}));
+            let effective_snapshot = effective.clone();
+            s.runs.insert(rid.to_owned(),json!({"seq":seq,"recovery_identity":identity,"effective_config":if tool_binding.is_some() { effective } else { Value::Null },"native_load":native_load,"cold_recovery":cold_recovery,"attachments":attachment_metadata,"skill":skill_metadata,"tool_binding":tool_binding,"tool_id":tool_id,"model_id":model_id,"reasoning_effort":reasoning_effort,"effective_reasoning_effort":effective_reasoning_effort,"chat_id":chat,"input_text":text,"thread_id":sid,"state":if lab.is_none() { "running" } else { "starting" },"text":"","approval":null,"approval_history":[],"question_history":[],"error":null,"receipt":null,"runtime":self.runtime_snapshot(&process.runtime, &effective_snapshot),"dispatch":"none"}));
             self.save(&s)?;
         }
         if let Some(lab) = &lab
@@ -2098,12 +2784,32 @@ impl AcpSessions {
             self.save(&s)?;
             return Err(error);
         }
+        // Stop and the write-ahead step serialize on the run's Stop lock
+        // (taken before the state lock, in the same order as Stop), so a Stop
+        // either settles the run first or sees the cleanup this step reports.
+        let run_lock = self
+            .cancel_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(rid.to_owned())
+            .or_default()
+            .clone();
+        // Declared before the guard so the guard is released first.
+        let stop_cleanup = CancelLockCleanup {
+            locks: &self.cancel_locks,
+            rid,
+            lock: &run_lock,
+        };
+        #[cfg(test)]
+        test_pause("before_write_ahead", rid).await;
+        let stop_guard = run_lock.clone().lock_owned().await;
         {
             let mut s = self.state.lock().await;
             let run = s.runs.get_mut(rid).expect("run saved");
             if string(run, "state") == "starting" {
                 run["state"] = json!("running");
-            } else if string(run, "state") != "running" {
+            }
+            if string(run, "state") != "running" {
                 // Stopped after the fence and before the prompt: the run is
                 // already settled (Unknown, per SEQ-033); never dispatch.
                 drop(s);
@@ -2114,8 +2820,62 @@ impl AcpSessions {
                     json!({"run_id":rid,"thread_id":sid,"effective_reasoning_effort":effective_reasoning_effort}),
                 );
             }
-            self.save(&s)?;
+            // Write-ahead: from here a restart cannot prove the prompt was not
+            // sent, so the persisted dispatch is `unknown` until observed.
+            run["dispatch"] = json!("unknown");
+            if let Err(error) = self.commit(&s, "write_ahead") {
+                // Not durable, so the prompt never goes out, and the run is
+                // settled instead of left running with no work behind it.
+                if let Some(run) = s.runs.get_mut(rid) {
+                    run["state"] = json!(if matches!(error, Commit::NotWritten(_)) {
+                        "failed"
+                    } else {
+                        "unknown"
+                    });
+                    run["error"] = json!("state journal unavailable");
+                    if matches!(error, Commit::NotWritten(_)) {
+                        // state.json still says `none`, which is the truth.
+                        run["dispatch"] = json!("none");
+                    }
+                    // Replaced but not proven durable: a restart may read
+                    // `unknown`, so it stays `unknown` and the run ID only
+                    // replays; it is reconciled by ID, never redispatched.
+                }
+                let generic = s
+                    .runs
+                    .get(rid)
+                    .is_some_and(|r| string(r, "tool_id") == "__generic__");
+                drop(s);
+                if let Some(lab) = self.generic_labs.lock().await.remove(chat) {
+                    lab.finish().await;
+                }
+                // What a Stop of this run reports: whether the run's own
+                // adapter process actually exited. Nothing was sent.
+                let result = if !generic {
+                    cancel_response("cancelled", "not_applicable", "unchanged")
+                } else if self.cleanup_generic_process(chat, rid).await.is_ok() {
+                    cancel_response("cancelled", "confirmed", "unchanged")
+                } else {
+                    cancel_response("unknown", "unconfirmed", "unchanged")
+                };
+                let mut s = self.state.lock().await;
+                if let Some(run) = s.runs.get_mut(rid) {
+                    if result["cleanup"] == "unconfirmed" {
+                        run["error"] = json!("process cleanup unconfirmed");
+                    }
+                    run["cancel_result"] = result;
+                }
+                let _ = self.save(&s);
+                drop(s);
+                drop(stop_guard);
+                drop(stop_cleanup);
+                return Err(error.message().to_owned());
+            }
         }
+        // The guard stays held until the first prompt frame is written, so a
+        // Stop either wins before the write-ahead (and nothing is sent) or
+        // runs after the frame was handed to the adapter (effects unknown).
+        drop(stop_cleanup);
         let has_images = attachment_prompt.iter().any(|part| part["type"] == "image");
         let mut prompt = vec![json!({"type":"text","text":text})];
         prompt.extend(attachment_prompt);
@@ -2174,9 +2934,35 @@ impl AcpSessions {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             });
-            let result = process
-                .request_prompt(json!({"sessionId":sid,"prompt":prompt}), waiting)
-                .await;
+            let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+            let prompt_request = process.request_prompt(
+                json!({"sessionId":sid,"prompt":prompt}),
+                waiting,
+                Some(written_tx),
+            );
+            tokio::pin!(prompt_request);
+            let mut stop_guard = Some(stop_guard);
+            let result = tokio::select! {
+                result = &mut prompt_request => result,
+                written = written_rx => {
+                    // A whole frame went out: a Stop may now run (effects
+                    // unknown). A failed or timed-out write keeps the lock:
+                    // this task settles the run and its process first.
+                    if written.unwrap_or(false) {
+                        stop_guard.take();
+                    }
+                    prompt_request.await
+                }
+            };
+            if result.is_ok() {
+                stop_guard.take();
+            }
+            // Only the adapter's response to this exact request (correlated
+            // by JSON-RPC id) confirms receipt. A local pipe write, a timeout
+            // or a closed connection leaves dispatch `unknown`.
+            if let Some(status) = dispatch_after_prompt(&result) {
+                me.set_dispatch(&rid, status).await;
+            }
             watcher.abort();
             let generic_result = if let Some(generic) = &generic_lab {
                 generic.finish().await;
@@ -2193,8 +2979,28 @@ impl AcpSessions {
             if generic_lab.is_some() {
                 me.generic_labs.lock().await.remove(&chat);
             }
-            let cleanup_failed =
-                generic_lab.is_some() && me.cleanup_generic_process(&chat, &rid).await.is_err();
+            // Process cleanup and the record of its outcome are serialized
+            // with Stop on the run's Stop lock, so a Stop either cleans the
+            // process itself or reads this outcome; it never sees neither.
+            // Declared first so the guard below is released before the map
+            // entry for this run's Stop lock is cleaned up.
+            let _lock_cleanup = CancelLockCleanup {
+                locks: &me.cancel_locks,
+                rid: &rid,
+                lock: &run_lock,
+            };
+            #[cfg(test)]
+            test_pause("task_before_cleanup", &rid).await;
+            let _stop_guard = match stop_guard {
+                Some(guard) => guard,
+                None => run_lock.clone().lock_owned().await,
+            };
+            let cleanup = if generic_lab.is_some() {
+                me.take_generic_process(&chat, &rid).await
+            } else {
+                None
+            };
+            let cleanup_failed = cleanup == Some(false);
             let may_discard_empty = generic_lab.is_some()
                 && !rebind
                 && !cleanup_failed
@@ -2223,6 +3029,9 @@ impl AcpSessions {
                 }
                 if cleanup_failed {
                     r["error"] = json!("process cleanup unconfirmed");
+                }
+                if let Some(gone) = cleanup {
+                    r["process_cleanup"] = json!(if gone { "confirmed" } else { "unconfirmed" });
                 }
                 if let Some(snapshot) = &generic_result {
                     r["approval_history"] = snapshot["approval_history"].clone();
@@ -2317,7 +3126,7 @@ impl AcpSessions {
                 s.resumed.remove(&chat);
                 s.options.remove(&chat);
             }
-            let _ = me.save(&s);
+            let _ = me.commit(&s, "complete");
             drop(s);
             if me.official_chat {
                 me.labs.lock().await.remove(&chat);
@@ -2356,6 +3165,80 @@ impl AcpSessions {
         .map_err(str::to_owned)?;
         Ok(json!({"status":"authenticated"}))
     }
+    async fn record_runtime_refusal(
+        &self,
+        chat: &str,
+        rid: &str,
+        intent: &str,
+        code: &str,
+        roles: Vec<String>,
+    ) -> Result<(), String> {
+        let mut s = self.state.lock().await;
+        if s.runs.contains_key(rid) || s.runtime_refusals.contains_key(rid) {
+            return Ok(());
+        }
+        s.runtime_refusals.insert(
+            rid.to_owned(),
+            json!({"chat_id":chat,"intent_sha256":intent,"code":code,"engine":self.engine,"mismatched_roles":roles,"checked_at_unix_ms":unix_ms()}),
+        );
+        match self.commit(&s, "refusal") {
+            Ok(()) => Ok(()),
+            // Not written: nothing durable, so nothing is published.
+            Err(Commit::NotWritten(error)) => {
+                s.runtime_refusals.remove(rid);
+                Err(error)
+            }
+            // Written but not proven durable: a restart may read it, so this
+            // run ID keeps the refusal here too and is never dispatched.
+            Err(Commit::Uncertain(error)) => Err(error),
+        }
+    }
+    async fn set_dispatch(&self, rid: &str, status: &str) {
+        let mut s = self.state.lock().await;
+        if let Some(run) = s.runs.get_mut(rid)
+            && string(run, "dispatch") == "unknown"
+        {
+            run["dispatch"] = json!(status);
+            run["dispatch_observed_at_unix_ms"] = json!(unix_ms());
+            // Same rule as every journal write: not written rolls back;
+            // replaced but not proven durable keeps the new value, which is
+            // what the replaced state.json says (and the receipt did arrive).
+            if let Err(Commit::NotWritten(_)) = self.commit(&s, "dispatch")
+                && let Some(run) = s.runs.get_mut(rid)
+            {
+                run["dispatch"] = json!("unknown");
+                if let Some(m) = run.as_object_mut() {
+                    m.remove("dispatch_observed_at_unix_ms");
+                }
+            }
+        }
+    }
+    /// Read-only runtime identity answer (plan H4, `openbox.offline.runtime.v1`).
+    /// Never starts a process, sends a prompt or changes run state. IDs use the
+    /// same v1 validation as start, poll and cancel.
+    pub async fn runtime(&self, rid: &str, chat: &str) -> Result<Value, String> {
+        if chat.is_empty() || chat.len() > 128 || !valid_id(rid) {
+            return Err("invalid input".into());
+        }
+        let s = self.state.lock().await;
+        Ok(runtime_answer(&s, rid, chat))
+    }
+    /// Identity persisted with a run at admission: the spawned process's
+    /// verified runtime plus this Host's digest and instance capabilities, so
+    /// a later Host answers with the original snapshot, never its own.
+    fn runtime_snapshot(&self, runtime: &Value, effective: &Value) -> Value {
+        if !runtime.is_object() {
+            return Value::Null;
+        }
+        let mut snapshot = runtime.clone();
+        // The configuration the adapter reported back for this run.
+        snapshot["effective"] = effective.clone();
+        snapshot["host"] =
+            json!({"sha256":self.host_sha256,"contract":"openbox.offline.capabilities.v1"});
+        // The same values the instance capability answers report.
+        snapshot["capabilities"] = json!({"pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":if self.cold_resume_supported() { 1 } else { 0 },"question":self.supports_questions()});
+        snapshot
+    }
     pub async fn poll(&self, rid: &str, chat: &str) -> Result<Value, String> {
         let mut out = self.poll_inner(rid, chat).await?;
         let state = self.state.lock().await;
@@ -2386,17 +3269,26 @@ impl AcpSessions {
         // state lock is held so no fence can record the run in between.
         let decision = {
             let state = self.state.lock().await;
+            // A run ID the journal binds to another chat (an adapter
+            // ownership or a recorded refusal, with no run record) is refused
+            // before the start registry is touched, so a foreign Stop cannot
+            // claim it.
+            if journal_binds_elsewhere(&state, rid, chat) {
+                return Err("run identity conflict".into());
+            }
             self.starts.stop(rid, chat, state.runs.contains_key(rid))
         };
         match decision {
-            StopDecision::Result(result) => return Ok(result),
+            StopDecision::Result(result) => {
+                return Ok(self.stop_owned_result(rid, chat, result).await);
+            }
             StopDecision::Refused(error) => return Err(error.into()),
             StopDecision::Wait => {
                 // Not under any Stop lock: waiting here must not delay other Stops.
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
                 loop {
                     if let Some(result) = self.starts.result(rid, chat) {
-                        return Ok(result);
+                        return Ok(self.stop_owned_result(rid, chat, result).await);
                     }
                     if tokio::time::Instant::now() >= deadline {
                         // Fenced: nothing can be dispatched, but cleanup is not yet seen.
@@ -2414,7 +3306,14 @@ impl AcpSessions {
             .entry(rid.to_owned())
             .or_default()
             .clone();
-        let _cancel = run_lock.lock().await;
+        // The lock is held across the write-ahead and the first prompt frame,
+        // whose write is itself bounded. Stop still has its own deadline: past
+        // it, Stop goes on without the lock through the same steps below, so
+        // the run's tools and approvals are fenced first, exactly one caller
+        // takes the run's process out of its slot to clean it up, and the
+        // result is recorded for a retried Stop to read back.
+        let wait = super::offline_acp_process::WRITE_DEADLINE + std::time::Duration::from_secs(5);
+        let _cancel = tokio::time::timeout(wait, run_lock.lock()).await.ok();
         // Drop this run's Stop lock from the map once no other Stop holds it.
         // Locals drop in reverse order, so `_cleanup` runs just before the
         // `_cancel` guard is released. That is safe: this Stop has no work left
@@ -2439,11 +3338,26 @@ impl AcpSessions {
             if let Some(previous) = run.get("cancel_result") {
                 return Ok(previous.clone());
             }
+            if run.get("cancel_pending").is_some() {
+                // Another Stop owns this run's cleanup: wait for its result
+                // for a bounded time, or say it is not confirmed yet.
+                drop(state);
+                return Ok(self.await_cancel_result(rid).await);
+            }
             if string(run, "tool_id") != "__generic__" {
                 return Ok(response("unavailable", "not_applicable", "unchanged"));
             }
             if !matches!(string(run, "state"), "starting" | "running" | "approval") {
-                return Ok(response("already_terminal", "not_applicable", "unknown"));
+                // The run ended on its own; report its own process cleanup
+                // only as far as it was recorded. A Builder run always had an
+                // adapter: until its cleanup is recorded (for example the run
+                // task has not reached it yet, its slot and ownership still
+                // held), that cleanup is not confirmed.
+                let cleanup = match string(run, "process_cleanup") {
+                    "confirmed" => "confirmed",
+                    _ => "unconfirmed",
+                };
+                return Ok(response("already_terminal", cleanup, "unknown"));
             }
             let sid = string(run, "thread_id").to_owned();
             let snapshot = if let Some(lab) = &lab {
@@ -2462,7 +3376,15 @@ impl AcpSessions {
             run["approval"] = Value::Null;
             state.pending.remove(rid);
             state.questions.remove(rid);
-            self.save(&state)?;
+            // This Stop now owns the run's cleanup until it records a result.
+            if let Some(run) = state.runs.get_mut(rid) {
+                run["cancel_pending"] = json!(true);
+            }
+            // Even if this save fails, the Stop goes on: native cancel and
+            // process cleanup still run for this run ID, and the result below
+            // reports only what was actually confirmed. A retried Stop then
+            // returns that same result instead of `already_terminal`.
+            let _ = self.commit(&state, "stop");
             sid
         };
         let slot = {
@@ -2473,6 +3395,8 @@ impl AcpSessions {
                 None
             }
         };
+        #[cfg(test)]
+        test_pause("stop_cleanup_owned", rid).await;
         let cleanup = if let Some((_, process, task)) = slot {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
@@ -2482,6 +3406,7 @@ impl AcpSessions {
             task.abort();
             let _ = task.await;
             if process.shutdown().await.is_ok() {
+                self.release_exit(chat, rid).await;
                 "confirmed"
             } else {
                 "unconfirmed"
@@ -2501,9 +3426,27 @@ impl AcpSessions {
         let mut state = self.state.lock().await;
         if let Some(run) = state.runs.get_mut(rid) {
             run["cancel_result"] = result.clone();
+            run.as_object_mut().map(|o| o.remove("cancel_pending"));
         }
-        self.save(&state)?;
+        let _ = self.commit(&state, "stop_result");
         Ok(result)
+    }
+    /// Waits for the Stop that owns this run's cleanup to record its result.
+    async fn await_cancel_result(&self, rid: &str) -> Value {
+        for _ in 0..300 {
+            if let Some(result) = self
+                .state
+                .lock()
+                .await
+                .runs
+                .get(rid)
+                .and_then(|r| r.get("cancel_result"))
+            {
+                return result.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        cancel_response("unknown", "unconfirmed", "unknown")
     }
     async fn poll_inner(&self, rid: &str, chat: &str) -> Result<Value, String> {
         let is_current = self
@@ -3221,7 +4164,10 @@ impl AcpSessions {
             .map(|(chat, (rid, _, _))| (chat.clone(), rid.clone()))
             .collect();
         for (chat, rid) in keys {
-            self.cleanup_generic_process(&chat, &rid).await?;
+            match self.cleanup_generic_process(&chat, &rid).await {
+                Err(error) if error != CLEANUP_ELSEWHERE => return Err(error),
+                _ => {}
+            }
         }
         let process = self.process.read().await.clone();
         process.shutdown().await
@@ -3373,6 +4319,8 @@ mod tests {
             question_deliveries: HashMap::new(),
             options: HashMap::new(),
             generations: HashMap::new(),
+            runtime_refusals: HashMap::new(),
+            unconfirmed_exits: HashMap::new(),
             next_seq: 0,
         };
         s.threads.insert("chat".into(), "session".into());
@@ -3661,6 +4609,8 @@ mod cold_recovery_tests {
             question_deliveries: HashMap::new(),
             options: HashMap::new(),
             generations: HashMap::new(),
+            runtime_refusals: HashMap::new(),
+            unconfirmed_exits: HashMap::new(),
             next_seq: 0,
         }
     }
@@ -3758,6 +4708,205 @@ mod cold_recovery_tests {
         assert!(cold_generation(&s, "chat").is_err());
     }
 
+    #[test]
+    fn runtime_answer_separates_identity_from_dispatch() {
+        let mut s = state();
+        let rid = "a".repeat(32);
+        let host = json!({"sha256":"h-at-admission","contract":"openbox.offline.capabilities.v1"});
+        let caps = json!({"pupu_tools_multiturn":true,"pupu_tools_cancel":1,"pupu_tools_cold_resume":0,"question":true});
+        let runtime = json!({"engine":"codex","components":[],"protocol":{"acp":1},"agent":{"name":"n","version":"v"},"verified_at_unix_ms":1,"host":host,"capabilities":caps,"effective":{"mode":"read-only"}});
+        for (dispatch, expect) in [
+            ("none", "none"),
+            ("unknown", "unknown"),
+            ("observed", "observed"),
+        ] {
+            s.runs.insert(
+                rid.clone(),
+                json!({"chat_id":"c","runtime":runtime,"dispatch":dispatch}),
+            );
+            let v = runtime_answer(&s, &rid, "c");
+            assert_eq!(v["record"], "found");
+            assert_eq!(v["identity"]["status"], "verified");
+            assert_eq!(v["dispatch"]["status"], expect);
+            // The snapshot persisted at admission, not the answering Host's.
+            assert_eq!(v["identity"]["host"], host);
+            assert_eq!(v["identity"]["capabilities"], caps);
+            assert_eq!(v["identity"]["effective"]["mode"], "read-only");
+        }
+        // Older records without the full admission snapshot cannot be confirmed.
+        let mut partial = runtime.clone();
+        partial.as_object_mut().unwrap().remove("host");
+        s.runs.insert(
+            rid.clone(),
+            json!({"chat_id":"c","runtime":partial,"dispatch":"observed"}),
+        );
+        assert_eq!(
+            runtime_answer(&s, &rid, "c")["identity"]["status"],
+            "unconfirmed"
+        );
+        s.runs.insert(rid.clone(), json!({"chat_id":"c"}));
+        let v = runtime_answer(&s, &rid, "c");
+        assert_eq!(v["identity"]["status"], "unconfirmed");
+        assert_eq!(v["dispatch"]["status"], "unknown");
+        // A foreign chat never sees the record.
+        assert_eq!(runtime_answer(&s, &rid, "other")["record"], "not_found");
+        assert!(runtime_answer(&s, &rid, "other").get("identity").is_none());
+    }
+    #[test]
+    fn gate_refusal_keeps_its_run_id_and_full_binding() {
+        let mut s = state();
+        let rid = "b".repeat(32);
+        let binding = json!({"schema":"openbox.tools.binding.v2","scope_digest":"s1"});
+        let attachments = json!([{"sha256":"x"}]);
+        let base = || {
+            (
+                json!(null),
+                binding.clone(),
+                Some("high"),
+                attachments.clone(),
+            )
+        };
+        let digest =
+            |text: &str,
+             model: Option<&str>,
+             tool: Option<&str>,
+             skill: &Value,
+             tb: &Value,
+             effort: Option<&str>,
+             att: &Value| { intent_digest(text, model, tool, skill, tb, effort, att) };
+        let (skill, tb, effort, att) = base();
+        let original = digest(
+            "hi",
+            Some("m"),
+            Some("__generic__"),
+            &skill,
+            &tb,
+            effort,
+            &att,
+        );
+        let r = json!({"chat_id":"c","intent_sha256":original,"code":crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH,"engine":"claude","mismatched_roles":["adapter"],"checked_at_unix_ms":2});
+        assert!(valid_runtime_refusal(&r));
+        s.runtime_refusals.insert(rid.clone(), r);
+        let v = runtime_answer(&s, &rid, "c");
+        assert_eq!(v["identity"]["status"], "refused");
+        assert_eq!(v["dispatch"]["status"], "none");
+        // Same request: the original refusal, even after the assets are fixed.
+        assert_eq!(
+            refusal_outcome(&s, &rid, "c", &original).as_deref(),
+            Some(crate::offline_acp_process::RUNTIME_IDENTITY_MISMATCH)
+        );
+        // Changing any bound field is a conflict.
+        let changed = [
+            digest(
+                "other",
+                Some("m"),
+                Some("__generic__"),
+                &skill,
+                &tb,
+                effort,
+                &att,
+            ),
+            digest(
+                "hi",
+                Some("m2"),
+                Some("__generic__"),
+                &skill,
+                &tb,
+                effort,
+                &att,
+            ),
+            digest("hi", Some("m"), None, &skill, &tb, effort, &att),
+            digest(
+                "hi",
+                Some("m"),
+                Some("__generic__"),
+                &json!({"name":"s"}),
+                &tb,
+                effort,
+                &att,
+            ),
+            digest(
+                "hi",
+                Some("m"),
+                Some("__generic__"),
+                &skill,
+                &json!({"schema":"openbox.tools.binding.v2","scope_digest":"s2"}),
+                effort,
+                &att,
+            ),
+            digest(
+                "hi",
+                Some("m"),
+                Some("__generic__"),
+                &skill,
+                &tb,
+                Some("low"),
+                &att,
+            ),
+            digest(
+                "hi",
+                Some("m"),
+                Some("__generic__"),
+                &skill,
+                &tb,
+                effort,
+                &json!([]),
+            ),
+        ];
+        for intent in changed {
+            assert_ne!(intent, original);
+            assert_eq!(
+                refusal_outcome(&s, &rid, "c", &intent).as_deref(),
+                Some("run identity conflict")
+            );
+        }
+        assert_eq!(
+            refusal_outcome(&s, &rid, "d", &original).as_deref(),
+            Some("run identity conflict")
+        );
+        assert!(refusal_outcome(&s, &"c".repeat(32), "c", &original).is_none());
+        assert!(s.runtime_refusals.contains_key(&rid));
+        assert_eq!(
+            runtime_answer(&s, &"c".repeat(32), "c")["record"],
+            "not_found"
+        );
+        let mut extra = s.runtime_refusals[&rid].clone();
+        extra["sha256"] = json!("x");
+        assert!(!valid_runtime_refusal(&extra));
+        let mut bad_role = s.runtime_refusals[&rid].clone();
+        bad_role["mismatched_roles"] = json!(["../x"]);
+        assert!(!valid_runtime_refusal(&bad_role));
+    }
+    #[test]
+    fn dispatch_is_observed_only_on_the_correlated_response() {
+        assert_eq!(
+            dispatch_after_prompt(&Ok(json!({"stopReason":"end_turn"}))),
+            Some("observed")
+        );
+        // Written to the pipe but never answered, timed out, or disconnected.
+        for error in [
+            "ACP request timed out; outcome unknown",
+            "ACP connection closed",
+            "ACP error: {\"code\":-32603}",
+        ] {
+            assert_eq!(dispatch_after_prompt(&Err(error.to_owned())), None);
+        }
+    }
+    #[test]
+    fn gate_refusal_codes_are_stable() {
+        use crate::offline_acp_process::{
+            PROTOCOL_UNSUPPORTED, RUNTIME_IDENTITY_MISMATCH, gate_refusal,
+        };
+        assert_eq!(
+            gate_refusal("OPENBOX_RUNTIME_IDENTITY_MISMATCH:cli"),
+            Some((RUNTIME_IDENTITY_MISMATCH, vec!["cli".to_owned()]))
+        );
+        assert_eq!(
+            gate_refusal("OPENBOX_PROTOCOL_UNSUPPORTED: unexpected"),
+            Some((PROTOCOL_UNSUPPORTED, vec![]))
+        );
+        assert_eq!(gate_refusal("ACP connection closed"), None);
+    }
     #[test]
     fn persisted_generation_records_are_closed_and_consistent() {
         let mut s = state();
@@ -4127,5 +5276,1809 @@ mod start_registry_tests {
         let _rx = fresh(&r, "y", "a");
         r.finish("y");
         assert!(matches!(r.register("y", "a", false), Registered::Fresh(_)));
+    }
+}
+
+/// Pre-dispatch gate driven through the production `AcpSessions::new` and
+/// `start()` with a local ACP stub bound to explicit test digests (test target
+/// only). Prompts are counted by the stub itself. These are fixture results,
+/// recorded separately from integration evidence on the pinned assets.
+#[cfg(test)]
+mod dispatch_gate_fixture_tests {
+    use super::*;
+    use crate::offline_acp_process::{
+        PROTOCOL_UNSUPPORTED, ProcessConfig, RUNTIME_IDENTITY_MISMATCH, TEST_PINS,
+    };
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        assets: PathBuf,
+        adapter_dir: PathBuf,
+    }
+    fn digest(path: &Path) -> String {
+        format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+    }
+    fn fixture(mode: &str) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("profile");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let assets = base.join("assets");
+        let adapter_dir = assets.join("claude-v0.113.0");
+        fs::create_dir_all(&adapter_dir).unwrap();
+        let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_acp_adapter.py");
+        let adapter = adapter_dir.join("claude-agent-acp");
+        fs::copy(stub, &adapter).unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = adapter_dir.join("claude");
+        fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(adapter_dir.join("fake-mode"), mode).unwrap();
+        Fixture {
+            _dir: dir,
+            root,
+            assets,
+            adapter_dir,
+        }
+    }
+    fn pin(f: &Fixture, tamper_adapter: bool) {
+        let mut pins = HashMap::new();
+        let adapter = digest(&f.adapter_dir.join("claude-agent-acp"));
+        pins.insert(
+            "adapter".to_owned(),
+            if tamper_adapter {
+                "0".repeat(64)
+            } else {
+                adapter
+            },
+        );
+        pins.insert("cli".to_owned(), digest(&f.adapter_dir.join("claude")));
+        *TEST_PINS.lock().unwrap() = Some(pins);
+    }
+    fn config(f: &Fixture, chat_capabilities: bool) -> SessionConfig {
+        SessionConfig {
+            process: ProcessConfig {
+                engine: "claude".into(),
+                assets: f.assets.clone(),
+                node: None,
+                private_root: f.root.clone(),
+                model_port: 0,
+                official: true,
+                official_chat: true,
+                pupu_chat: false,
+                owned_broker: false,
+            },
+            state_dir: f.root.join("chat-state"),
+            engine: "claude".into(),
+            mcp: PathBuf::new(),
+            vfkit: PathBuf::new(),
+            iso: PathBuf::new(),
+            official_chat: true,
+            pupu_chat: false,
+            chat_capabilities,
+            cold_resume: false,
+        }
+    }
+    /// Checks an H4 answer against the committed v1 sample of the same name
+    /// (release/h4-samples, read by the strict consumer test); only the
+    /// refusal timestamp may differ. With OPENBOX_H4_SAMPLES_DIR set, also
+    /// writes the answer there to refresh the samples.
+    fn dump_h4(name: &str, answer: &Value) {
+        let committed = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("release/h4-samples")
+            .join(format!("{name}.json"));
+        let mut expected: Value =
+            serde_json::from_str(&fs::read_to_string(committed).unwrap()).unwrap();
+        let mut actual = answer.clone();
+        for v in [&mut expected, &mut actual] {
+            if let Some(identity) = v.get_mut("identity").and_then(Value::as_object_mut) {
+                identity.remove("checked_at_unix_ms");
+            }
+        }
+        assert_eq!(actual, expected, "H4 sample {name} drifted");
+        if let Some(dir) = std::env::var_os("OPENBOX_H4_SAMPLES_DIR") {
+            fs::write(
+                Path::new(&dir).join(format!("{name}.json")),
+                serde_json::to_string_pretty(answer).unwrap() + "\n",
+            )
+            .unwrap();
+        }
+    }
+    async fn builder_start(s: &Arc<AcpSessions>, rid: &str) -> Result<Value, String> {
+        builder_start_with(s, rid, vec![]).await
+    }
+    fn sessions_created(f: &Fixture) -> Vec<String> {
+        fs::read_to_string(f.adapter_dir.join("sessions.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+    fn adapters_started(f: &Fixture) -> usize {
+        fs::read_to_string(f.adapter_dir.join("init.log"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+    async fn builder_start_with(
+        s: &Arc<AcpSessions>,
+        rid: &str,
+        parts: Vec<crate::prompt_parts::PromptPart>,
+    ) -> Result<Value, String> {
+        builder_start_in(s, "chat-t", rid, parts).await
+    }
+    async fn wait_state(s: &Arc<AcpSessions>, chat: &str, rid: &str, want: &str) -> Value {
+        let mut polled = Value::Null;
+        for _ in 0..100 {
+            polled = s.poll(rid, chat).await.unwrap();
+            if polled["state"] == want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        polled
+    }
+    async fn builder_start_in(
+        s: &Arc<AcpSessions>,
+        chat: &str,
+        rid: &str,
+        parts: Vec<crate::prompt_parts::PromptPart>,
+    ) -> Result<Value, String> {
+        let binding: crate::generic_broker::ToolBinding = serde_json::from_value(json!({
+            "schema":"openbox.tools.binding.v1","binding_id":format!("builder-{}", &rid[..8]),"revision":"r1",
+            "tools":[{"name":"read_file","description":"Read a file","inputSchema":{"type":"object"},"toolkit_id":"builder"}]
+        }))
+        .unwrap();
+        // Boxed: the long gate test awaits many starts, and a debug build
+        // keeps every inline start future in its own stack slot.
+        Box::pin(s.start(
+            chat,
+            "hello",
+            rid,
+            None,
+            None,
+            None,
+            Some(binding),
+            None,
+            parts,
+        ))
+        .await
+    }
+    fn state_root(f: &Fixture) -> PathBuf {
+        f.root.join("chat-state")
+    }
+    fn prompts(f: &Fixture) -> usize {
+        fs::read_to_string(f.adapter_dir.join("prompts.log"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+    /// Drops a shut-down Host only once nothing else holds it. Its state
+    /// lock is released when the last reference goes, and the event tasks
+    /// (official process events, per-run tasks) end on their own after
+    /// shutdown, so a reopen right after `drop` can race them on a slow
+    /// runner. This waits for those references to go and fails the test if
+    /// one is still held after 10 s.
+    async fn close(s: Arc<AcpSessions>) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while Arc::strong_count(&s) > 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Host still referenced {} times after shutdown",
+                Arc::strong_count(&s)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(s);
+    }
+    async fn sessions(f: &Fixture) -> Result<Arc<AcpSessions>, String> {
+        sessions_with(f, false).await
+    }
+    async fn sessions_with(f: &Fixture, caps: bool) -> Result<Arc<AcpSessions>, String> {
+        fs::create_dir_all(f.root.join("chat-state")).unwrap();
+        fs::set_permissions(f.root.join("chat-state"), fs::Permissions::from_mode(0o700)).unwrap();
+        Box::pin(AcpSessions::new(config(f, caps))).await
+    }
+    async fn start(s: &Arc<AcpSessions>, rid: &str) -> Result<Value, String> {
+        Box::pin(s.start("chat-1", "hello", rid, None, None, None, None, None, vec![])).await
+    }
+
+    // One test: the digest override is process-global.
+    #[tokio::test]
+    async fn gate_refuses_before_any_native_prompt() {
+        // O1 (fixture): adapter bytes differ from the pin.
+        let f = fixture("ok");
+        pin(&f, true);
+        let error = sessions(&f).await.err().expect("refused");
+        assert_eq!(error, format!("{RUNTIME_IDENTITY_MISMATCH}:adapter"));
+        assert_eq!(prompts(&f), 0);
+
+        // O3 (fixture): unsupported ACP protocol at initialize.
+        let f = fixture("protocol-v2");
+        pin(&f, false);
+        let error = sessions(&f).await.err().expect("refused");
+        assert!(error.starts_with(PROTOCOL_UNSUPPORTED), "{error}");
+        assert_eq!(prompts(&f), 0);
+
+        // O4 (fixture): the effective mode cannot be established.
+        let f = fixture("mode-refused");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let rid = "4".repeat(32);
+        assert_eq!(start(&s, &rid).await, Err(MODE_UNAVAILABLE.into()));
+        assert_eq!(prompts(&f), 0);
+        let answer = s.runtime(&rid, "chat-1").await.unwrap();
+        assert_eq!(answer["record"], "found");
+        assert_eq!(answer["identity"]["status"], "refused", "{answer}");
+        assert_eq!(answer["identity"]["code"], MODE_UNAVAILABLE);
+        assert_eq!(answer["dispatch"]["status"], "none");
+        // Mode fixed: the same run ID still returns its original refusal,
+        // a changed request with that ID conflicts, and only a new run ID
+        // that the user starts can dispatch.
+        fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+        assert_eq!(start(&s, &rid).await, Err(MODE_UNAVAILABLE.into()));
+        assert_eq!(
+            s.start(
+                "chat-1",
+                "changed",
+                &rid,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![]
+            )
+            .await,
+            Err("run identity conflict".into())
+        );
+        assert_eq!(prompts(&f), 0);
+        assert_eq!(
+            s.runtime(&rid, "chat-1").await.unwrap()["identity"]["status"],
+            "refused"
+        );
+        let _ = s.shutdown().await;
+
+        // O4 (fixture): the adapter accepts the request but reads back a
+        // wrong or missing mode. Same refusal, zero prompts.
+        for (mode, rid) in [
+            ("mode-wrong", "8".repeat(32)),
+            ("mode-missing", "9".repeat(32)),
+        ] {
+            let f = fixture(mode);
+            pin(&f, false);
+            let s = sessions(&f).await.expect("gate passes");
+            assert_eq!(
+                start(&s, &rid).await,
+                Err(MODE_UNAVAILABLE.into()),
+                "{mode}"
+            );
+            assert_eq!(prompts(&f), 0, "{mode}");
+            let answer = s.runtime(&rid, "chat-1").await.unwrap();
+            assert_eq!(answer["identity"]["code"], MODE_UNAVAILABLE, "{mode}");
+            assert_eq!(answer["dispatch"]["status"], "none", "{mode}");
+            let _ = s.shutdown().await;
+        }
+
+        // O1 (fixture) on an already started Host: a Builder tool run spawns
+        // its own adapter, whose bytes no longer match. The original run ID
+        // reads refused / none, a retry keeps the refusal, zero prompts.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let adapter = f.adapter_dir.join("claude-agent-acp");
+        let mut bytes = fs::read(&adapter).unwrap();
+        bytes.push(b'\n');
+        fs::write(&adapter, bytes).unwrap();
+        let binding: crate::generic_broker::ToolBinding = serde_json::from_value(json!({
+            "schema":"openbox.tools.binding.v1","binding_id":"builder","revision":"r1",
+            "tools":[{"name":"read_file","description":"Read a file","inputSchema":{"type":"object"},"toolkit_id":"builder"}]
+        }))
+        .unwrap();
+        let rid = "b".repeat(32);
+        let tool_start = || {
+            s.start(
+                "chat-t",
+                "hello",
+                &rid,
+                None,
+                None,
+                None,
+                Some(binding.clone()),
+                None,
+                vec![],
+            )
+        };
+        assert_eq!(tool_start().await, Err(RUNTIME_IDENTITY_MISMATCH.into()));
+        assert_eq!(tool_start().await, Err(RUNTIME_IDENTITY_MISMATCH.into()));
+        assert_eq!(prompts(&f), 0);
+        let answer = s.runtime(&rid, "chat-t").await.unwrap();
+        assert_eq!(answer["identity"]["status"], "refused", "{answer}");
+        assert_eq!(answer["identity"]["mismatched_roles"], json!(["adapter"]));
+        assert_eq!(answer["dispatch"]["status"], "none");
+        let _ = s.shutdown().await;
+
+        // O4 (fixture): the mode read back right after it was set is fine,
+        // but the later model change degrades or drops it. The last
+        // read-back decides: refused on the original run ID, zero prompts.
+        for (mode, rid) in [
+            ("model-degrades-mode", "c".repeat(32)),
+            ("model-drops-mode", "d".repeat(32)),
+        ] {
+            let f = fixture(mode);
+            pin(&f, false);
+            let s = sessions(&f).await.expect("gate passes");
+            let begin = || {
+                s.start(
+                    "chat-1",
+                    "hello",
+                    &rid,
+                    Some("m2"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    vec![],
+                )
+            };
+            assert_eq!(begin().await, Err(MODE_UNAVAILABLE.into()), "{mode}");
+            assert_eq!(begin().await, Err(MODE_UNAVAILABLE.into()), "{mode}");
+            assert_eq!(prompts(&f), 0, "{mode}");
+            let answer = s.runtime(&rid, "chat-1").await.unwrap();
+            assert_eq!(answer["identity"]["status"], "refused", "{mode} {answer}");
+            assert_eq!(answer["dispatch"]["status"], "none", "{mode}");
+            let _ = s.shutdown().await;
+        }
+
+        // Official path, positive: the last read-back (mode, model, effort)
+        // is what H4 reports.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let rid = "e".repeat(32);
+        s.start(
+            "chat-1",
+            "hello",
+            &rid,
+            Some("m2"),
+            None,
+            None,
+            None,
+            Some("low"),
+            vec![],
+        )
+        .await
+        .expect("started");
+        let answer = s.runtime(&rid, "chat-1").await.unwrap();
+        assert_eq!(
+            answer["identity"]["effective"],
+            json!({"mode":"default","model":"m2","reasoning_effort":"low"}),
+            "{answer}"
+        );
+        let _ = s.shutdown().await;
+
+        // Durability, injected at each entry point before and after
+        // state.json is replaced.
+        // Refusal, not written: unpublished here and after a restart.
+        let f = fixture("mode-refused");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let rid = "1".repeat(32);
+        inject_save_fault(&state_root(&f), "refusal", SaveFault::BeforeReplace);
+        assert_ne!(start(&s, &rid).await, Err(MODE_UNAVAILABLE.into()));
+        assert_eq!(
+            s.runtime(&rid, "chat-1").await.unwrap()["record"],
+            "not_found"
+        );
+        // Refusal, replaced but not proven durable: kept here, read back
+        // after a restart, and the run ID keeps refusing.
+        let rid2 = "2".repeat(32);
+        inject_save_fault(&state_root(&f), "refusal", SaveFault::AfterReplace);
+        assert_ne!(start(&s, &rid2).await, Err(MODE_UNAVAILABLE.into()));
+        assert_eq!(
+            s.runtime(&rid2, "chat-1").await.unwrap()["identity"]["status"],
+            "refused"
+        );
+        assert_eq!(start(&s, &rid2).await, Err(MODE_UNAVAILABLE.into()));
+        assert_eq!(prompts(&f), 0);
+        // Control: while this Host is alive, a second Host on the same
+        // state is refused by the real lock; `close` must not mask that.
+        assert_eq!(
+            sessions(&f).await.err().as_deref(),
+            Some("state already locked")
+        );
+        let _ = s.shutdown().await;
+        close(s).await;
+        let s = sessions(&f).await.expect("restart");
+        assert_eq!(
+            s.runtime(&rid, "chat-1").await.unwrap()["record"],
+            "not_found"
+        );
+        assert_eq!(
+            s.runtime(&rid2, "chat-1").await.unwrap()["identity"]["status"],
+            "refused"
+        );
+        assert_eq!(start(&s, &rid2).await, Err(MODE_UNAVAILABLE.into()));
+        let _ = s.shutdown().await;
+
+        // Write-ahead before the prompt fails: nothing is sent, the run is
+        // settled the same way before and after a restart, Stop reports the
+        // actual cleanup, and the run ID only replays.
+        for (fault, rid, state, dispatch) in [
+            (SaveFault::BeforeReplace, "3".repeat(32), "failed", "none"),
+            (
+                SaveFault::AfterReplace,
+                "4".repeat(32),
+                "unknown",
+                "unknown",
+            ),
+        ] {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions(&f).await.expect("gate passes");
+            inject_save_fault(&state_root(&f), "write_ahead", fault);
+            assert!(start(&s, &rid).await.is_err(), "{fault:?}");
+            let polled = s.poll(&rid, "chat-1").await.unwrap();
+            assert_eq!(polled["state"], state, "{fault:?} {polled}");
+            assert_eq!(
+                s.runtime(&rid, "chat-1").await.unwrap()["dispatch"]["status"],
+                dispatch,
+                "{fault:?}"
+            );
+            // No per-run adapter on the official path: nothing to clean up.
+            assert_eq!(
+                s.cancel("chat-1", &rid).await.unwrap(),
+                cancel_response("cancelled", "not_applicable", "unchanged")
+            );
+            let _ = start(&s, &rid).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(prompts(&f), 0, "{fault:?}");
+            let _ = s.shutdown().await;
+            close(s).await;
+            let s = sessions(&f).await.expect("restart");
+            let polled = s.poll(&rid, "chat-1").await.unwrap();
+            let after = s.runtime(&rid, "chat-1").await.unwrap();
+            assert_eq!(polled["state"], state, "{fault:?} restart {polled}");
+            assert_eq!(
+                after["dispatch"]["status"], dispatch,
+                "{fault:?} restart {after}"
+            );
+            let _ = start(&s, &rid).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(prompts(&f), 0, "{fault:?}");
+            if fault == SaveFault::BeforeReplace {
+                // The chat is free: a new run ID is admitted and dispatched.
+                let next = "f".repeat(32);
+                start(&s, &next).await.expect("new run admitted");
+                for _ in 0..100 {
+                    if prompts(&f) == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                assert_eq!(prompts(&f), 1);
+            }
+            let _ = s.shutdown().await;
+        }
+        // An older record without `dispatch` stays uncertain after a restart,
+        // and one that says `none` is settled as not dispatched.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let (legacy, none) = ("1".repeat(32), "2".repeat(32));
+        for rid in [&legacy, &none] {
+            start(&s, rid).await.expect("started");
+            for _ in 0..100 {
+                if s.poll(rid, "chat-1").await.unwrap()["state"] == "completed" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let _ = s.shutdown().await;
+        close(s).await;
+        let path = state_root(&f).join("state.json");
+        let mut journal: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        journal["runs"][&legacy]["state"] = json!("running");
+        journal["runs"][&legacy]
+            .as_object_mut()
+            .unwrap()
+            .remove("dispatch");
+        journal["runs"][&none]["state"] = json!("running");
+        journal["runs"][&none]["dispatch"] = json!("none");
+        fs::write(&path, journal.to_string()).unwrap();
+        let s = sessions(&f).await.expect("restart");
+        assert_eq!(s.poll(&legacy, "chat-1").await.unwrap()["state"], "unknown");
+        assert_eq!(
+            s.runtime(&legacy, "chat-1").await.unwrap()["dispatch"]["status"],
+            "unknown"
+        );
+        assert_eq!(s.poll(&none, "chat-1").await.unwrap()["state"], "failed");
+        let _ = s.shutdown().await;
+
+        // Builder tool run: the write-ahead save fails and Stop reports that
+        // the run's own adapter process exited.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let binding: crate::generic_broker::ToolBinding = serde_json::from_value(json!({
+            "schema":"openbox.tools.binding.v1","binding_id":"builder","revision":"r1",
+            "tools":[{"name":"read_file","description":"Read a file","inputSchema":{"type":"object"},"toolkit_id":"builder"}]
+        }))
+        .unwrap();
+        let rid = "3".repeat(32);
+        inject_save_fault(&state_root(&f), "write_ahead", SaveFault::BeforeReplace);
+        let error = s
+            .start(
+                "chat-t",
+                "hello",
+                &rid,
+                None,
+                None,
+                None,
+                Some(binding),
+                None,
+                vec![],
+            )
+            .await
+            .expect_err("write-ahead fails");
+        assert!(error.contains("injected"), "{error}");
+        assert_eq!(
+            s.cancel("chat-t", &rid).await.unwrap(),
+            cancel_response("cancelled", "confirmed", "unchanged")
+        );
+        assert_eq!(prompts(&f), 0);
+        let _ = s.shutdown().await;
+
+        // Builder chat whose first run was confirmed undispatched (write-ahead
+        // not written): the run ID stays queryable and only replays, and a
+        // new run ID in the same chat runs once, before and after a restart.
+        for restart in [false, true] {
+            let f = fixture("ok");
+            pin(&f, false);
+            let mut s = sessions_with(&f, true).await.expect("gate passes");
+            let (first, next) = ("1".repeat(32), "2".repeat(32));
+            inject_save_fault(&state_root(&f), "write_ahead", SaveFault::BeforeReplace);
+            assert!(builder_start(&s, &first).await.is_err());
+            if restart {
+                let _ = s.shutdown().await;
+                close(s).await;
+                s = sessions_with(&f, true).await.expect("restart");
+            }
+            let answer = s.runtime(&first, "chat-t").await.unwrap();
+            assert_eq!(answer["record"], "found", "{restart} {answer}");
+            assert_eq!(answer["dispatch"]["status"], "none");
+            let _ = builder_start(&s, &first).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(prompts(&f), 0, "{restart}");
+            builder_start(&s, &next)
+                .await
+                .expect("new run in the same chat");
+            for _ in 0..100 {
+                if prompts(&f) == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(prompts(&f), 1, "{restart}");
+            // Two real session/new calls, two different native sessions.
+            let created = sessions_created(&f);
+            assert_eq!(created.len(), 2, "{restart} {created:?}");
+            assert_ne!(created[0], created[1]);
+            let _ = s.shutdown().await;
+            close(s).await;
+            // Both records still load, and each run ID returns to its own
+            // session: replays only, no new prompt and no new session.
+            let s = sessions_with(&f, true).await.expect("reload");
+            assert_eq!(
+                s.runtime(&first, "chat-t").await.unwrap()["dispatch"]["status"],
+                "none"
+            );
+            assert_eq!(s.runtime(&next, "chat-t").await.unwrap()["record"], "found");
+            assert_eq!(
+                builder_start(&s, &first).await.unwrap()["thread_id"],
+                created[0]
+            );
+            assert_eq!(
+                builder_start(&s, &next).await.unwrap()["thread_id"],
+                created[1]
+            );
+            assert_eq!((prompts(&f), sessions_created(&f).len()), (1, 2));
+            let _ = s.shutdown().await;
+            close(s).await;
+            // A history that does not hold together is refused at load: the
+            // undispatched run pointing at the session the chat now owns
+            // through another chat, or a dispatched run on the old session.
+            let path = state_root(&f).join("state.json");
+            let good = fs::read_to_string(&path).unwrap();
+            let mut moved: Value = serde_json::from_str(&good).unwrap();
+            moved["threads"]["chat-x"] = json!(created[0]);
+            fs::write(&path, moved.to_string()).unwrap();
+            assert!(sessions_with(&f, true).await.is_err(), "{restart}");
+            let mut sent: Value = serde_json::from_str(&good).unwrap();
+            sent["runs"][&first]["dispatch"] = json!("observed");
+            fs::write(&path, sent.to_string()).unwrap();
+            assert!(sessions_with(&f, true).await.is_err(), "{restart}");
+            fs::write(&path, &good).unwrap();
+        }
+
+        // The old adapter is not confirmed gone: a new run ID in that chat
+        // does not start a second adapter.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let (first, next) = ("5".repeat(32), "6".repeat(32));
+        inject_save_fault(&state_root(&f), "write_ahead", SaveFault::BeforeReplace);
+        inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &first).await.is_err());
+        assert_eq!(
+            s.cancel("chat-t", &first).await.unwrap(),
+            cancel_response("unknown", "unconfirmed", "unchanged")
+        );
+        let adapters = adapters_started(&f);
+        assert!(builder_start(&s, &next).await.is_err());
+        assert_eq!(adapters_started(&f), adapters);
+        assert_eq!(prompts(&f), 0);
+        let _ = s.shutdown().await;
+
+        // The adapter is alive but stops reading stdin partway through the
+        // first prompt frame. The write is bounded, Stop returns in bounded
+        // time, cleanup is reported only because the process group is gone,
+        // and effects stay unknown.
+        let f = fixture("stdin-stall");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "7".repeat(32);
+        let big = vec![b'a'; 1024 * 1024];
+        let digest = format!("{:x}", sha2::Sha256::digest(&big));
+        let part: crate::prompt_parts::PromptPart = serde_json::from_value(json!({
+            "type":"text","name":"big.txt","mime_type":"text/plain",
+            "data_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &big),
+            "sha256":digest,"attachment_id":"a1","source_sha256":digest,"page_number":null
+        }))
+        .unwrap();
+        builder_start_with(&s, &rid, vec![part])
+            .await
+            .expect("admitted");
+        for _ in 0..100 {
+            if f.adapter_dir.join("stall.log").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            f.adapter_dir.join("stall.log").exists(),
+            "partial frame read"
+        );
+        let began = std::time::Instant::now();
+        let stopped = s.cancel("chat-t", &rid).await.unwrap();
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(12),
+            "{:?}",
+            began.elapsed()
+        );
+        // The write failure ends the run while it still holds the Stop lock;
+        // Stop then reports the run's own recorded process cleanup.
+        assert_eq!(
+            stopped,
+            cancel_response("already_terminal", "confirmed", "unknown")
+        );
+        assert_eq!(s.poll(&rid, "chat-t").await.unwrap()["state"], "unknown");
+        assert_eq!(
+            s.runtime(&rid, "chat-t").await.unwrap()["dispatch"]["status"],
+            "unknown"
+        );
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        assert_eq!(prompts(&f), 0);
+        let _ = s.shutdown().await;
+
+        // Stop wins before the first prompt frame: nothing is sent, and the
+        // run's own adapter process is confirmed gone.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "3".repeat(32);
+        let (reached, resume) = pause_at("before_write_ahead", &rid);
+        let starter = {
+            let s = s.clone();
+            let rid = rid.clone();
+            tokio::spawn(async move { builder_start(&s, &rid).await })
+        };
+        reached.await.unwrap();
+        let stopped = s.cancel("chat-t", &rid).await.unwrap();
+        assert_eq!(stopped["cleanup"], "confirmed", "{stopped}");
+        resume.send(()).unwrap();
+        let _ = starter.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(prompts(&f), 0);
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        let _ = s.shutdown().await;
+
+        // Stop's own save fails: cancel and cleanup still run for the run ID,
+        // the prompt was written so effects stay unknown, and a retried Stop
+        // returns the same result instead of already_terminal.
+        let f = fixture("prompt-no-answer");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "4".repeat(32);
+        builder_start(&s, &rid).await.expect("started");
+        for _ in 0..100 {
+            if prompts(&f) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(prompts(&f), 1);
+        inject_save_fault(&state_root(&f), "stop", SaveFault::BeforeReplace);
+        let stopped = s.cancel("chat-t", &rid).await.unwrap();
+        assert_eq!(
+            stopped,
+            cancel_response("cancelled", "confirmed", "unknown")
+        );
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        let _ = s.shutdown().await;
+
+        // A history session is never handed to another chat: the adapter
+        // returns chat-t's kept session ID for a new chat-u session, and it
+        // is refused before anything is saved, so the journal still loads.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let (first, next, other) = ("8".repeat(32), "9".repeat(32), "a".repeat(32));
+        inject_save_fault(&state_root(&f), "write_ahead", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &first).await.is_err());
+        builder_start(&s, &next)
+            .await
+            .expect("fresh session for chat-t");
+        wait_state(&s, "chat-t", &next, "completed").await;
+        let created = sessions_created(&f);
+        assert_eq!(created.len(), 2);
+        fs::write(f.adapter_dir.join("fake-mode"), "reuse-first-session").unwrap();
+        let error = builder_start_in(&s, "chat-u", &other, vec![])
+            .await
+            .expect_err("history session refused");
+        assert!(error.contains("collision"), "{error}");
+        assert_eq!(sessions_created(&f)[2], created[0]);
+        let _ = s.shutdown().await;
+        close(s).await;
+        fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+        let s = sessions_with(&f, true).await.expect("journal still loads");
+        assert_eq!(
+            builder_start(&s, &first).await.unwrap()["thread_id"],
+            created[0]
+        );
+        let _ = s.shutdown().await;
+
+        // Warm continuation: round one completes, round two's own process
+        // exit is never confirmed, round three (a warm rebind) starts no
+        // second adapter. (A run that ends `unknown` keeps the chat busy at
+        // admission already.)
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rounds = ["b".repeat(32), "c".repeat(32), "d".repeat(32)];
+        builder_start(&s, &rounds[0]).await.expect("round one");
+        assert_eq!(
+            wait_state(&s, "chat-t", &rounds[0], "completed").await["state"],
+            "completed"
+        );
+        for _ in 0..100 {
+            if !s.generic_processes.lock().await.contains_key("chat-t") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Round two fails its write-ahead and its own process exit is not
+        // confirmed: settled as failed (so the chat is not busy), but its
+        // cleanup stays unconfirmed.
+        inject_save_fault(&state_root(&f), "write_ahead", SaveFault::BeforeReplace);
+        inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &rounds[1]).await.is_err());
+        assert_eq!(
+            s.cancel("chat-t", &rounds[1]).await.unwrap(),
+            cancel_response("unknown", "unconfirmed", "unchanged")
+        );
+        let adapters = adapters_started(&f);
+        // The Host's own startup adapter, then one per Builder round.
+        assert_eq!(adapters, 3);
+        let error = builder_start(&s, &rounds[2])
+            .await
+            .expect_err("round three refused");
+        assert_eq!(error, RESTART_REQUIRED);
+        assert_eq!(adapters_started(&f), adapters);
+        assert_eq!(prompts(&f), 1);
+        let _ = s.shutdown().await;
+
+        // Stop cannot get the run's lock in time: it still fences the run's
+        // question and approval, cleans up through the same single path and
+        // records the result, so every retried Stop reads the same answer.
+        let f = fixture("question");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "e".repeat(32);
+        builder_start(&s, &rid).await.expect("started");
+        let polled = wait_state(&s, "chat-t", &rid, "question").await;
+        assert_eq!(polled["state"], "question", "{polled}");
+        let (qid, revision) = (
+            string(&polled["question"], "id").to_owned(),
+            string(&polled["question"], "revision").to_owned(),
+        );
+        let lock = s
+            .cancel_locks
+            .lock()
+            .unwrap()
+            .entry(rid.clone())
+            .or_default()
+            .clone();
+        let held = lock.lock_owned().await;
+        let began = std::time::Instant::now();
+        let stopped = s.cancel("chat-t", &rid).await.unwrap();
+        let waited = began.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_secs(6)
+                && waited < std::time::Duration::from_secs(14),
+            "{waited:?}"
+        );
+        assert_eq!(
+            stopped,
+            cancel_response("cancelled", "confirmed", "unknown")
+        );
+        let after = s.poll(&rid, "chat-t").await.unwrap();
+        assert_eq!(after["state"], "unknown", "{after}");
+        assert!(
+            after["question"].is_null() && after["approval"].is_null(),
+            "{after}"
+        );
+        assert!(
+            s.question_respond(
+                "chat-t",
+                &rid,
+                &qid,
+                &revision,
+                "accept",
+                json!({"choice":"beta"})
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        drop(held);
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        assert!(!f.adapter_dir.join("elicitation.log").exists());
+        let _ = s.shutdown().await;
+
+        // Two Stops truly concurrent: the first owns the cleanup and is held
+        // before the process exits; the second, past its own lock deadline,
+        // waits for that same result instead of answering already_terminal.
+        let f = fixture("question");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "1a".repeat(16);
+        builder_start(&s, &rid).await.expect("started");
+        assert_eq!(
+            wait_state(&s, "chat-t", &rid, "question").await["state"],
+            "question"
+        );
+        let (reached, resume) = pause_at("stop_cleanup_owned", &rid);
+        let first = {
+            let s = s.clone();
+            let rid = rid.clone();
+            tokio::spawn(async move { s.cancel("chat-t", &rid).await })
+        };
+        reached.await.unwrap();
+        let second = {
+            let s = s.clone();
+            let rid = rid.clone();
+            tokio::spawn(async move { s.cancel("chat-t", &rid).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+        assert!(!second.is_finished(), "second Stop waits for the owner");
+        resume.send(()).unwrap();
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert_eq!(first, cancel_response("cancelled", "confirmed", "unknown"));
+        assert_eq!(second, first);
+        assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), first);
+        let _ = s.shutdown().await;
+
+        // A second-round adapter fails in configuration before any run
+        // record exists and its exit is not confirmed: the chat keeps that
+        // cleanup owned, and the next run ID starts no adapter, also after a
+        // restart.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rounds = ["2b".repeat(16), "2c".repeat(16), "2d".repeat(16)];
+        builder_start(&s, &rounds[0]).await.expect("round one");
+        wait_state(&s, "chat-t", &rounds[0], "completed").await;
+        for _ in 0..100 {
+            if !s.generic_processes.lock().await.contains_key("chat-t") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        fs::write(f.adapter_dir.join("fake-mode"), "mode-refused").unwrap();
+        inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &rounds[1]).await.is_err());
+        assert!(!s.state.lock().await.runs.contains_key(&rounds[1]));
+        assert_eq!(
+            s.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+            json!(rounds[1])
+        );
+        fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+        let adapters = adapters_started(&f);
+        assert_eq!(
+            builder_start(&s, &rounds[2])
+                .await
+                .expect_err("no third adapter"),
+            RESTART_REQUIRED
+        );
+        assert_eq!(adapters_started(&f), adapters);
+        let _ = s.shutdown().await;
+        close(s).await;
+        let s = sessions_with(&f, true).await.expect("restart");
+        let adapters = adapters_started(&f);
+        assert_eq!(
+            builder_start(&s, &rounds[2])
+                .await
+                .expect_err("still no adapter"),
+            RESTART_REQUIRED
+        );
+        // Only the restarted Host's own startup adapter was added.
+        assert_eq!(adapters_started(&f), adapters);
+        let _ = s.shutdown().await;
+
+        // First start on an empty chat: no run record, the adapter is refused
+        // in configuration and its exit is not confirmed. The ownership and
+        // process group written before the adapter ran are what a reopened
+        // journal reads, and the next run ID starts no adapter.
+        let f = fixture("mode-refused");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "3e".repeat(16);
+        inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &rid).await.is_err());
+        assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
+        let _ = s.shutdown().await;
+        close(s).await;
+        let journal: Value =
+            serde_json::from_str(&fs::read_to_string(state_root(&f).join("state.json")).unwrap())
+                .unwrap();
+        assert!(journal["runs"].as_object().unwrap().is_empty(), "{journal}");
+        assert!(journal["threads"].get("chat-t").is_none(), "{journal}");
+        assert_eq!(journal["unconfirmed_exits"]["chat-t"]["run_id"], json!(rid));
+        assert!(
+            journal["unconfirmed_exits"]["chat-t"]["pgid"].is_u64(),
+            "{journal}"
+        );
+        fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+        let s = sessions_with(&f, true).await.expect("reopen");
+        assert_eq!(
+            s.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+            json!(rid)
+        );
+        // H4: the refusal record answers found/refused, and the unconfirmed
+        // adapter exit is reported next to it.
+        let answer = s.runtime(&rid, "chat-t").await.unwrap();
+        assert_eq!(answer["record"], "found");
+        assert_eq!(answer["identity"]["status"], "refused");
+        assert_eq!(answer["process"], json!({"cleanup":"unconfirmed"}));
+        dump_h4("refused-cleanup-unconfirmed", &answer);
+        let plain = s.runtime(&"3d".repeat(16), "chat-t").await.unwrap();
+        assert_eq!(plain["record"], "not_found");
+        assert!(plain.get("process").is_none());
+        dump_h4("not-found", &plain);
+        let _ = s.shutdown().await;
+        close(s).await;
+
+        // The process group write is refused, and so is the release that
+        // follows the confirmed cleanup: the adapter is never exec'd and no
+        // prompt is sent. What a reopened journal reads decides recovery.
+        // Not written: only the claim with no group is durable. A claim with
+        // no group is not proof that nothing ran, so it stays and blocks the
+        // chat for the same and any new run ID, with no adapter started.
+        // Replaced but not proven durable: the group is durable, the restart
+        // confirms it gone and releases the claim, and the chat recovers.
+        for (fault, rid, chat) in [
+            (SaveFault::BeforeReplace, "3a".repeat(16), "chat-pgid-a"),
+            (SaveFault::AfterReplace, "3b".repeat(16), "chat-pgid-b"),
+        ] {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let adapters = adapters_started(&f);
+            inject_save_fault(&state_root(&f), "spawn_pgid", fault);
+            inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
+            assert!(builder_start_in(&s, chat, &rid, vec![]).await.is_err());
+            assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
+            assert_eq!(adapters_started(&f), adapters, "{fault:?}: no adapter ran");
+            assert_eq!(prompts(&f), 0);
+            let _ = s.shutdown().await;
+            close(s).await;
+            let journal: Value = serde_json::from_str(
+                &fs::read_to_string(state_root(&f).join("state.json")).unwrap(),
+            )
+            .unwrap();
+            let owner = &journal["unconfirmed_exits"][chat];
+            assert_eq!(owner["run_id"], json!(rid), "{journal}");
+            assert_eq!(
+                owner["pgid"].is_null(),
+                fault == SaveFault::BeforeReplace,
+                "{journal}"
+            );
+            let s = sessions_with(&f, true).await.expect("reopen");
+            let adapters = adapters_started(&f);
+            if fault == SaveFault::BeforeReplace {
+                assert!(s.state.lock().await.unconfirmed_exits[chat]["pgid"].is_null());
+                for retry in [rid.clone(), "3f".repeat(16)] {
+                    assert_eq!(
+                        builder_start_in(&s, chat, &retry, vec![])
+                            .await
+                            .expect_err("null owner blocks"),
+                        RESTART_REQUIRED
+                    );
+                }
+                assert_eq!(adapters_started(&f), adapters, "no new spawn");
+                assert_eq!(prompts(&f), 0, "no prompt");
+                // A Stop that meets a same-run-ID retry of that claim, while
+                // the retry is still pending, answers unknown/unconfirmed:
+                // (1) after the slot snapshot, (2) queued for admission
+                // behind another chat's start. The claim stays, a new run ID
+                // is still refused, and no adapter starts for this chat.
+                let stop_pending = |s: Arc<AcpSessions>, chat: String, rid: String| {
+                    tokio::spawn(async move { s.cancel(&chat, &rid).await })
+                };
+                let (reached, resume) = pause_at("after_slot_snapshot", &rid);
+                let retry = {
+                    let (s, rid, chat) = (s.clone(), rid.clone(), chat.to_owned());
+                    tokio::spawn(async move { builder_start_in(&s, &chat, &rid, vec![]).await })
+                };
+                reached.await.unwrap();
+                let stop = stop_pending(s.clone(), chat.to_owned(), rid.clone());
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                resume.send(()).unwrap();
+                assert!(retry.await.unwrap().is_err());
+                assert_eq!(
+                    stop.await.unwrap().unwrap(),
+                    cancel_response("unknown", "unconfirmed", "unchanged"),
+                    "after_slot_snapshot"
+                );
+                assert!(s.state.lock().await.unconfirmed_exits[chat]["pgid"].is_null());
+                let adapters = adapters_started(&f);
+                assert_eq!(
+                    builder_start_in(&s, chat, &"3e".repeat(16), vec![])
+                        .await
+                        .expect_err("still blocked"),
+                    RESTART_REQUIRED
+                );
+                assert_eq!(adapters_started(&f), adapters);
+                // Control: a chat with no earlier ownership stopped at the
+                // same point is a start that never happened.
+                let ctrl = "4d".repeat(16);
+                let (reached, resume) = pause_at("after_slot_snapshot", &ctrl);
+                let fresh = {
+                    let (s, ctrl) = (s.clone(), ctrl.clone());
+                    tokio::spawn(
+                        async move { builder_start_in(&s, "chat-ctrl", &ctrl, vec![]).await },
+                    )
+                };
+                reached.await.unwrap();
+                let stop = stop_pending(s.clone(), "chat-ctrl".into(), ctrl.clone());
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                resume.send(()).unwrap();
+                assert!(fresh.await.unwrap().is_err());
+                assert_eq!(
+                    stop.await.unwrap().unwrap(),
+                    cancel_response("cancelled", "not_applicable", "unchanged"),
+                    "control"
+                );
+                assert!(
+                    !s.state
+                        .lock()
+                        .await
+                        .unconfirmed_exits
+                        .contains_key("chat-ctrl")
+                );
+            } else {
+                assert!(!s.state.lock().await.unconfirmed_exits.contains_key(chat));
+                builder_start_in(&s, chat, &"3f".repeat(16), vec![])
+                    .await
+                    .expect("recovered after the group is confirmed gone");
+                assert_eq!(adapters_started(&f), adapters + 1);
+            }
+            let _ = s.shutdown().await;
+        }
+
+        // A Stop that meets a same-run-ID retry of a null owner while the
+        // retry is queued for admission: its own fixture, null owner and run
+        // ID (never stopped before), read back by a restart.
+        {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            inject_save_fault(&state_root(&f), "spawn_pgid", SaveFault::BeforeReplace);
+            inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
+            assert!(
+                builder_start_in(&s, "chat-pgid-q", &"47".repeat(16), vec![])
+                    .await
+                    .is_err()
+            );
+            assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
+            let _ = s.shutdown().await;
+            close(s).await;
+            let s = sessions_with(&f, true).await.expect("reopen");
+            let stop_pending = |s: Arc<AcpSessions>, chat: String, rid: String| {
+                tokio::spawn(async move { s.cancel(&chat, &rid).await })
+            };
+            let adapters = adapters_started(&f);
+            // Queued: its own null owner and run ID, never stopped before,
+            // so the retry really registers and waits for admission
+            // behind another chat's start that holds it.
+            let (qchat, qrid) = ("chat-pgid-q", "47".repeat(16));
+            assert!(s.state.lock().await.unconfirmed_exits[qchat]["pgid"].is_null());
+            let hold = "4c".repeat(16);
+            let (held, release) = pause_at("after_slot_snapshot", &hold);
+            let holder = {
+                let (s, hold) = (s.clone(), hold.clone());
+                tokio::spawn(async move { builder_start_in(&s, "chat-hold", &hold, vec![]).await })
+            };
+            held.await.unwrap();
+            let retry = {
+                let (s, qrid) = (s.clone(), qrid.clone());
+                tokio::spawn(async move { builder_start_in(&s, qchat, &qrid, vec![]).await })
+            };
+            let mut queued = false;
+            for _ in 0..200 {
+                if s.starts.queued(&qrid) {
+                    queued = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(queued, "the retry is queued for admission");
+            let stop = stop_pending(s.clone(), qchat.to_owned(), qrid.clone());
+            assert_eq!(
+                retry.await.unwrap().expect_err("stopped while queued"),
+                CANCELLED_BEFORE_DISPATCH
+            );
+            // The queued start recorded the registry's own result for a
+            // start that never ran; the Stop answer reads the journal.
+            assert_eq!(
+                s.starts.result(&qrid, qchat),
+                Some(cancel_response("cancelled", "not_applicable", "unchanged"))
+            );
+            assert_eq!(
+                stop.await.unwrap().unwrap(),
+                cancel_response("unknown", "unconfirmed", "unchanged"),
+                "queued"
+            );
+            // Admission is shared: let the holder finish before the next start.
+            release.send(()).unwrap();
+            let _ = holder.await.unwrap();
+            assert!(s.state.lock().await.unconfirmed_exits[qchat]["pgid"].is_null());
+            assert_eq!(
+                builder_start_in(&s, qchat, &"48".repeat(16), vec![])
+                    .await
+                    .expect_err("still blocked"),
+                RESTART_REQUIRED
+            );
+            // Only the holder's adapter started; none for the null owner.
+            assert_eq!(adapters_started(&f), adapters + 1);
+            let _ = s.shutdown().await;
+        }
+
+        // The Host goes away once the process group is durable and before
+        // initialize finished (the start is dropped there). The reopened
+        // journal names the group; once that group is confirmed gone, the
+        // claim is released and the chat recovers with one new adapter.
+        {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let rid = "4a".repeat(16);
+            let (reached, _resume) = pause_at("after_spawn_pgid", &rid);
+            let task = {
+                let (s, rid) = (s.clone(), rid.clone());
+                tokio::spawn(async move { builder_start_in(&s, "chat-init", &rid, vec![]).await })
+            };
+            reached.await.unwrap();
+            let pgid = s.state.lock().await.unconfirmed_exits["chat-init"]["pgid"]
+                .as_u64()
+                .expect("group recorded") as u32;
+            task.abort();
+            let _ = task.await;
+            let _ = s.shutdown().await;
+            close(s).await;
+            let journal: Value = serde_json::from_str(
+                &fs::read_to_string(state_root(&f).join("state.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                journal["unconfirmed_exits"]["chat-init"]["pgid"],
+                json!(pgid),
+                "{journal}"
+            );
+            assert!(
+                process_group_gone(pgid).await,
+                "dropped start left its group"
+            );
+            let s = sessions_with(&f, true).await.expect("reopen");
+            assert!(
+                !s.state
+                    .lock()
+                    .await
+                    .unconfirmed_exits
+                    .contains_key("chat-init")
+            );
+            let adapters = adapters_started(&f);
+            builder_start_in(&s, "chat-init", &"4b".repeat(16), vec![])
+                .await
+                .expect("recovers after the group is confirmed gone");
+            assert_eq!(adapters_started(&f), adapters + 1);
+            let _ = s.shutdown().await;
+        }
+
+        // A start that fails on a journal write after spawning (no run and
+        // no refusal record) with its adapter exit unconfirmed: H4 answers
+        // not_found with process.cleanup unconfirmed. It does not say the
+        // adapter started or that a prompt was sent (none was).
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let rid = "3c".repeat(16);
+        inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+        inject_save_fault(&state_root(&f), "state", SaveFault::BeforeReplace);
+        assert!(builder_start(&s, &rid).await.is_err());
+        assert!(SAVE_FAULTS.lock().unwrap().is_empty(), "both faults fired");
+        let _ = s.shutdown().await;
+        close(s).await;
+        let s = sessions_with(&f, true).await.expect("reopen");
+        let answer = s.runtime(&rid, "chat-t").await.unwrap();
+        assert_eq!(answer["record"], "not_found");
+        assert!(answer.get("identity").is_none() && answer.get("dispatch").is_none());
+        assert_eq!(answer["process"], json!({"cleanup":"unconfirmed"}));
+        assert_eq!(prompts(&f), 0);
+        dump_h4("not-found-cleanup-unconfirmed", &answer);
+        // Only the adapter ownership binds this run ID (no run, no refusal):
+        // another chat can neither start nor stop it, and the original chat
+        // still reads and stops it as unconfirmed.
+        let adapters = adapters_started(&f);
+        assert_eq!(
+            builder_start_in(&s, "chat-x", &rid, vec![])
+                .await
+                .expect_err("another chat cannot take the run ID"),
+            "run identity conflict"
+        );
+        assert!(s.cancel("chat-x", &rid).await.is_err());
+        assert_eq!(adapters_started(&f), adapters);
+        assert_eq!(
+            s.runtime(&rid, "chat-t").await.unwrap()["process"]["cleanup"],
+            "unconfirmed"
+        );
+        assert_eq!(
+            s.cancel("chat-t", &rid).await.unwrap(),
+            cancel_response("unknown", "unconfirmed", "unchanged")
+        );
+        assert_eq!(
+            s.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+            json!(rid)
+        );
+        let adapters = adapters_started(&f);
+        assert_eq!(
+            builder_start(&s, &"3f".repeat(16))
+                .await
+                .expect_err("no second adapter"),
+            RESTART_REQUIRED
+        );
+        assert_eq!(adapters_started(&f), adapters);
+        let _ = s.shutdown().await;
+
+        // The claim itself cannot be written: nothing is spawned, and nothing
+        // of it is left for the next Host start to read.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions_with(&f, true).await.expect("gate passes");
+        let adapters = adapters_started(&f);
+        // Not written, or replaced without a confirmed sync: either way no
+        // adapter starts, and the claim is taken back on a confirmed write.
+        for fault in [SaveFault::BeforeReplace, SaveFault::AfterReplace] {
+            inject_save_fault(&state_root(&f), "spawn_claim", fault);
+            assert!(builder_start(&s, &"4e".repeat(16)).await.is_err());
+            assert_eq!(adapters_started(&f), adapters, "{fault:?}");
+            assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+            let journal: Value = serde_json::from_str(
+                &fs::read_to_string(state_root(&f).join("state.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                journal["unconfirmed_exits"]
+                    .as_object()
+                    .is_none_or(|o| o.is_empty()),
+                "{fault:?} {journal}"
+            );
+        }
+        // A normal Builder run releases its ownership once its exit is confirmed.
+        let rid = "4f".repeat(16);
+        builder_start(&s, &rid).await.expect("started");
+        wait_state(&s, "chat-t", &rid, "completed").await;
+        for _ in 0..100 {
+            if s.state.lock().await.unconfirmed_exits.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+        let _ = s.shutdown().await;
+
+        // A Builder run settled unknown by ACP Closed, stopped before its task has
+        // cleaned up its adapter (slot and ownership still held): the Stop
+        // answers unconfirmed, never not_applicable. The task's own cleanup
+        // then confirms the exit, releases the ownership, and a later Stop
+        // reports the recorded cleanup.
+        {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let rid = "4e".repeat(16);
+            let (reached, resume) = pause_at("task_before_cleanup", &rid);
+            builder_start(&s, &rid).await.expect("started");
+            reached.await.unwrap();
+            // The adapter goes away while the task waits before its cleanup:
+            // ACP Closed settles the run unknown, slot and ownership still held.
+            let pgid = s.state.lock().await.unconfirmed_exits["chat-t"]["pgid"]
+                .as_u64()
+                .expect("group recorded") as i32;
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            let mut state = String::new();
+            for _ in 0..200 {
+                state = string(&s.state.lock().await.runs[&rid], "state").to_owned();
+                if state == "unknown" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(state, "unknown");
+            assert!(
+                s.state.lock().await.runs[&rid]
+                    .get("process_cleanup")
+                    .is_none()
+            );
+            assert!(s.generic_processes.lock().await.contains_key("chat-t"));
+            assert!(owns_unconfirmed_exit(
+                &*s.state.lock().await,
+                &rid,
+                "chat-t"
+            ));
+            assert_eq!(
+                s.cancel("chat-t", &rid).await.unwrap(),
+                cancel_response("already_terminal", "unconfirmed", "unknown")
+            );
+            assert!(s.generic_processes.lock().await.contains_key("chat-t"));
+            assert!(owns_unconfirmed_exit(
+                &*s.state.lock().await,
+                &rid,
+                "chat-t"
+            ));
+            resume.send(()).unwrap();
+            for _ in 0..100 {
+                if !s.generic_processes.lock().await.contains_key("chat-t")
+                    && s.state.lock().await.unconfirmed_exits.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(!s.generic_processes.lock().await.contains_key("chat-t"));
+            assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+            assert_eq!(
+                s.state.lock().await.runs[&rid]["process_cleanup"],
+                "confirmed"
+            );
+            assert_eq!(
+                s.cancel("chat-t", &rid).await.unwrap(),
+                cancel_response("already_terminal", "confirmed", "unknown")
+            );
+            let _ = s.shutdown().await;
+        }
+
+        // Run A still holds the chat's slot when run B takes its snapshot; A
+        // exits before B is admitted, so B spawns and owns the slot. B then
+        // fails in configuration: it is cleaned up by its own ownership and
+        // releases its claim only on a confirmed exit.
+        for unconfirmed in [false, true] {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let (a, b, c) = ("5a".repeat(16), "5b".repeat(16), "5c".repeat(16));
+            let (a_reached, a_resume) = pause_at("task_before_cleanup", &a);
+            builder_start(&s, &a).await.expect("run A");
+            a_reached.await.unwrap();
+            assert!(s.generic_processes.lock().await.contains_key("chat-t"));
+            let (b_reached, b_resume) = pause_at("after_slot_snapshot", &b);
+            let run_b = {
+                let s = s.clone();
+                let b = b.clone();
+                tokio::spawn(async move { builder_start(&s, &b).await })
+            };
+            b_reached.await.unwrap();
+            a_resume.send(()).unwrap();
+            for _ in 0..100 {
+                if !s.generic_processes.lock().await.contains_key("chat-t")
+                    && s.state.lock().await.runs[&a]["state"] == "completed"
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            fs::write(f.adapter_dir.join("fake-mode"), "mode-refused").unwrap();
+            if unconfirmed {
+                inject_save_fault(&state_root(&f), "cleanup", SaveFault::BeforeReplace);
+            }
+            b_resume.send(()).unwrap();
+            assert!(run_b.await.unwrap().is_err());
+            assert!(!s.generic_processes.lock().await.contains_key("chat-t"));
+            let owner = s
+                .state
+                .lock()
+                .await
+                .unconfirmed_exits
+                .get("chat-t")
+                .cloned();
+            if !unconfirmed {
+                assert!(owner.is_none(), "{owner:?}");
+                let _ = s.shutdown().await;
+                continue;
+            }
+            assert_eq!(owner.unwrap()["run_id"], json!(b));
+            let _ = s.shutdown().await;
+            close(s).await;
+            fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+            let s = sessions_with(&f, true).await.expect("restart");
+            let adapters = adapters_started(&f);
+            assert_eq!(
+                builder_start(&s, &c).await.expect_err("still owned by B"),
+                RESTART_REQUIRED
+            );
+            assert_eq!(adapters_started(&f), adapters);
+            let _ = s.shutdown().await;
+        }
+
+        // B fails in configuration and sees its own slot; before its cleanup
+        // runs, Host shutdown takes that slot and is still waiting for the
+        // process to exit. B must not report confirmed or release its
+        // ownership; the shutdown path releases it once it confirms.
+        for reopen_while_exiting in [true, false] {
+            let f = fixture("mode-refused");
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let (b, c) = ("6b".repeat(16), "6c".repeat(16));
+            let (b_reached, b_resume) = pause_at("after_had_slot", &b);
+            let (taken, finish) = pause_at("cleanup_slot_taken", &b);
+            let run_b = {
+                let s = s.clone();
+                let b = b.clone();
+                tokio::spawn(async move { builder_start(&s, &b).await })
+            };
+            b_reached.await.unwrap();
+            let closing = {
+                let s = s.clone();
+                tokio::spawn(async move { s.shutdown().await })
+            };
+            taken.await.unwrap();
+            b_resume.send(()).unwrap();
+            assert!(run_b.await.unwrap().is_err());
+            assert!(!s.state.lock().await.runs.contains_key(&b));
+            assert_eq!(
+                s.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+                json!(b)
+            );
+            // Asked by its own run ID, B is still being cleaned up, unlike a
+            // run that never started.
+            assert_eq!(
+                s.runtime(&b, "chat-t").await.unwrap()["process"]["cleanup"],
+                "unconfirmed"
+            );
+            assert_eq!(
+                s.cancel("chat-t", &b).await.unwrap()["cleanup"],
+                "unconfirmed"
+            );
+            assert_eq!(
+                s.cancel("chat-t", &"6d".repeat(16)).await.unwrap()["cleanup"],
+                "not_applicable"
+            );
+            fs::write(f.adapter_dir.join("fake-mode"), "ok").unwrap();
+            if reopen_while_exiting {
+                // A Host restarted on this journal now (the profile is still
+                // locked by this one, so its journal is read in a copy) still
+                // finds B's ownership, B's process group being alive, and
+                // starts no adapter.
+                let g = fixture("ok");
+                pin(&g, false);
+                let other = sessions_with(&g, true).await.expect("second host");
+                let _ = other.shutdown().await;
+                close(other).await;
+                fs::copy(
+                    state_root(&f).join("state.json"),
+                    state_root(&g).join("state.json"),
+                )
+                .unwrap();
+                let other = sessions_with(&g, true).await.expect("restart on journal");
+                assert_eq!(
+                    other.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+                    json!(b)
+                );
+                let answer = other.runtime(&b, "chat-t").await.unwrap();
+                assert_eq!(answer["identity"]["status"], "refused");
+                assert_eq!(answer["process"], json!({"cleanup":"unconfirmed"}));
+                // Another chat can neither read nor claim B's ownership; the
+                // original chat still reads unknown/unconfirmed.
+                assert!(other.runtime(&b, "chat-x").await.unwrap()["process"].is_null());
+                let refused = builder_start_in(&other, "chat-x", &b, vec![])
+                    .await
+                    .expect_err("another chat cannot start B's run ID");
+                assert_eq!(refused, "run identity conflict");
+                assert!(other.cancel("chat-x", &b).await.is_err());
+                assert_eq!(
+                    other.cancel("chat-t", &b).await.unwrap(),
+                    cancel_response("unknown", "unconfirmed", "unchanged")
+                );
+                assert_eq!(
+                    other.state.lock().await.unconfirmed_exits["chat-t"]["run_id"],
+                    json!(b)
+                );
+                assert_eq!(
+                    other.runtime(&b, "chat-t").await.unwrap()["process"]["cleanup"],
+                    "unconfirmed"
+                );
+                let adapters = adapters_started(&g);
+                assert_eq!(
+                    builder_start(&other, &c)
+                        .await
+                        .expect_err("still owned by B"),
+                    RESTART_REQUIRED
+                );
+                assert_eq!(adapters_started(&g), adapters);
+                let _ = other.shutdown().await;
+                close(other).await;
+                // A journal whose ownership conflicts is refused at load: the
+                // same run ID owned in two chats, or bound to another chat
+                // by a refusal record.
+                let path = state_root(&g).join("state.json");
+                let good = fs::read_to_string(&path).unwrap();
+                let mut twice: Value = serde_json::from_str(&good).unwrap();
+                twice["unconfirmed_exits"]["chat-x"] = twice["unconfirmed_exits"]["chat-t"].clone();
+                fs::write(&path, twice.to_string()).unwrap();
+                let refused = sessions_with(&g, true)
+                    .await
+                    .err()
+                    .expect("refused at load");
+                assert_ne!(
+                    refused, "state already locked",
+                    "refused by the journal, not the lock"
+                );
+                let mut moved: Value = serde_json::from_str(&good).unwrap();
+                moved["runtime_refusals"][&b]["chat_id"] = json!("chat-x");
+                fs::write(&path, moved.to_string()).unwrap();
+                let refused = sessions_with(&g, true)
+                    .await
+                    .err()
+                    .expect("refused at load");
+                assert_ne!(
+                    refused, "state already locked",
+                    "refused by the journal, not the lock"
+                );
+                fs::write(&path, &good).unwrap();
+                let other = sessions_with(&g, true)
+                    .await
+                    .expect("consistent journal loads");
+                let _ = other.shutdown().await;
+            }
+            finish.send(()).unwrap();
+            closing.await.unwrap().expect("shutdown confirms the exit");
+            assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+            close(s).await;
+            if !reopen_while_exiting {
+                // Once the exit was confirmed, a restarted Host may start one.
+                let s = sessions_with(&f, true).await.expect("restart");
+                assert!(s.state.lock().await.unconfirmed_exits.is_empty());
+                let adapters = adapters_started(&f);
+                builder_start(&s, &c)
+                    .await
+                    .expect("new run after confirmed exit");
+                assert_eq!(adapters_started(&f), adapters + 1);
+                let _ = s.shutdown().await;
+            }
+        }
+
+        // Correlated receipt arrives and its save fails. Not written: stays
+        // unknown here and after a restart. Replaced but not synced: observed
+        // here and after a restart, also when the next save (the run's
+        // completion) never lands, which is the state a crash right after
+        // the receipt leaves behind.
+        for (fault, complete_fault, rid, expect) in [
+            (SaveFault::BeforeReplace, None, "5".repeat(32), "unknown"),
+            (SaveFault::AfterReplace, None, "6".repeat(32), "observed"),
+            (
+                SaveFault::AfterReplace,
+                Some(SaveFault::BeforeReplace),
+                "7".repeat(32),
+                "observed",
+            ),
+        ] {
+            let f = fixture("ok");
+            pin(&f, false);
+            let s = sessions(&f).await.expect("gate passes");
+            inject_save_fault(&state_root(&f), "dispatch", fault);
+            if let Some(second) = complete_fault {
+                inject_save_fault(&state_root(&f), "complete", second);
+            }
+            start(&s, &rid).await.expect("started");
+            for _ in 0..100 {
+                if s.poll(&rid, "chat-1").await.unwrap()["state"] == "completed" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(prompts(&f), 1);
+            assert_eq!(
+                s.runtime(&rid, "chat-1").await.unwrap()["dispatch"]["status"],
+                expect,
+                "{fault:?}"
+            );
+            let _ = s.shutdown().await;
+            close(s).await;
+            let s = sessions(&f).await.expect("restart");
+            let after = s.runtime(&rid, "chat-1").await.unwrap();
+            assert_eq!(
+                after["dispatch"]["status"], expect,
+                "{fault:?} restart {after}"
+            );
+            assert_eq!(after["record"], "found");
+            // The run ID stays owned: a retry replays and never dispatches.
+            let _ = start(&s, &rid).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(prompts(&f), 1, "{fault:?}");
+            let _ = s.shutdown().await;
+        }
+
+        // Positive control and dispatch evidence.
+        let f = fixture("ok");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let rid = "5".repeat(32);
+        start(&s, &rid).await.expect("started");
+        let mut answer = Value::Null;
+        for _ in 0..100 {
+            answer = s.runtime(&rid, "chat-1").await.unwrap();
+            if answer["dispatch"]["status"] == "observed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(answer["identity"]["status"], "verified", "{answer}");
+        assert_eq!(answer["dispatch"]["status"], "observed", "{answer}");
+        assert_eq!(
+            answer["identity"]["host"]["contract"],
+            "openbox.offline.capabilities.v1"
+        );
+        // H4 reports the mode the adapter read back for this run.
+        assert_eq!(
+            answer["identity"]["effective"]["mode"], "default",
+            "{answer}"
+        );
+        assert_eq!(prompts(&f), 1);
+        let _ = s.shutdown().await;
+
+        // Written to the adapter but never answered: dispatch stays unknown.
+        let f = fixture("prompt-no-answer");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let rid = "6".repeat(32);
+        start(&s, &rid).await.expect("started");
+        for _ in 0..100 {
+            if prompts(&f) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(prompts(&f), 1);
+        let answer = s.runtime(&rid, "chat-1").await.unwrap();
+        assert_eq!(answer["identity"]["status"], "verified");
+        assert_eq!(answer["dispatch"]["status"], "unknown", "{answer}");
+        let _ = s.shutdown().await;
+
+        // O5 (fixture, positive): a canonical Claude question reaches the
+        // user on the original run, the answer goes back to the adapter's
+        // own elicitation request, and permission stays a separate flow.
+        let f = fixture("question");
+        pin(&f, false);
+        let s = sessions(&f).await.expect("gate passes");
+        let init = fs::read_to_string(f.adapter_dir.join("init.log")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(init.lines().next().unwrap()).unwrap()["elicitation"],
+            json!({"form":{}})
+        );
+        assert!(s.supports_questions());
+        let rid = "7".repeat(32);
+        start(&s, &rid).await.expect("started");
+        let mut polled = Value::Null;
+        for _ in 0..100 {
+            polled = s.poll(&rid, "chat-1").await.unwrap();
+            if polled["state"] == "question" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(polled["state"], "question", "{polled}");
+        let question = polled["question"].clone();
+        let (qid, revision) = (string(&question, "id"), string(&question, "revision"));
+        assert_eq!(question["tool_call_id"], "toolu_fixture_question");
+        assert_eq!(question["fields"][0]["key"], "choice");
+        // Another chat cannot answer this run's question.
+        assert!(
+            s.question_respond(
+                "chat-2",
+                &rid,
+                qid,
+                revision,
+                "accept",
+                json!({"choice":"beta"})
+            )
+            .await
+            .is_err()
+        );
+        s.question_respond(
+            "chat-1",
+            &rid,
+            qid,
+            revision,
+            "accept",
+            json!({"choice":"beta"}),
+        )
+        .await
+        .expect("answer delivered");
+        let mut answered = String::new();
+        let mut permission = String::new();
+        for _ in 0..100 {
+            answered =
+                fs::read_to_string(f.adapter_dir.join("elicitation.log")).unwrap_or_default();
+            permission =
+                fs::read_to_string(f.adapter_dir.join("permission.log")).unwrap_or_default();
+            if !answered.is_empty() && !permission.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let answered: Value = serde_json::from_str(answered.trim()).unwrap();
+        assert_eq!(answered["id"], "q-1");
+        assert_eq!(
+            answered["result"],
+            json!({"action":"accept","content":{"choice":"beta"}})
+        );
+        // The permission request is answered by the permission flow, never
+        // through the question channel or with the question's answer.
+        let permission: Value = serde_json::from_str(permission.trim()).unwrap();
+        // An unproposed tool's permission is cancelled by that flow.
+        assert_eq!(permission["id"], "p-1");
+        assert_eq!(
+            permission["result"],
+            json!({"outcome":{"outcome":"cancelled"}})
+        );
+        assert_eq!(prompts(&f), 1);
+        let _ = s.shutdown().await;
+        // Every injected save fault was reached by its entry point.
+        assert!(SAVE_FAULTS.lock().unwrap().is_empty());
+        assert!(TEST_PAUSES.lock().unwrap().is_empty());
+        // Processes a cleanup fault took out of their slot: the test shuts
+        // each one down itself and confirms its process group is gone.
+        let orphans: Vec<_> = TEST_ORPHANS.lock().unwrap().drain(..).collect();
+        assert!(!orphans.is_empty());
+        for process in orphans {
+            process.shutdown().await.expect("orphan process group gone");
+        }
+        *TEST_PINS.lock().unwrap() = None;
     }
 }

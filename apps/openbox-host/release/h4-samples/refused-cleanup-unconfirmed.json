@@ -1,0 +1,19 @@
+{
+  "chat_id": "chat-t",
+  "dispatch": {
+    "status": "none"
+  },
+  "identity": {
+    "checked_at_unix_ms": 1797712265111,
+    "code": "OPENBOX_MODE_UNAVAILABLE",
+    "engine": "claude",
+    "mismatched_roles": [],
+    "status": "refused"
+  },
+  "process": {
+    "cleanup": "unconfirmed"
+  },
+  "record": "found",
+  "run_id": "3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e",
+  "schema": "openbox.offline.runtime.v1"
+}
