@@ -3,25 +3,49 @@
 不设整库截止日期，不与 PuPu 0.2.1 绑发。一次只把一个有价值的模块或纵向路径做完整。
 保持 Python 可独立交付；Rust 逐步积累自己的行为证据，而不是随意冻结 Python 开发。
 
-项目名称：**OpenBox**。第一步范围为整体盘点、整理和独立建仓；本轮在此收口。
-附带的 TUI 是实验雏形，后续是否扩展、先复刻哪个真实组件，在下一次实施时再按盘点决定。
+项目名称：**OpenBox**。第一步整体盘点、整理和独立建仓已形成基线。
+2026-10-30 已选 OpenTUI 独立前端 + Rust 后端，见 [接入与验收设计](tui-integration.md)；现有 Ratatui 仅保留旧实验台证据。
+平台方向见 [多 harness / Box 环境架构](platform-architecture.md)。下面 M1–M7 是**原生 harness 迁移线**，不是所有外部 harness 的实施前提。
+
+整个工程的交付顺序与大检查点见 [C1–C7 Capstone / Checkpoint 计划](engineering-milestones.md)。
+平台先行路线为 C1 → C2 → C3 → C6 → C7；原生 C4 → C5 可独立推进，Builder 可先交付外部 harness Box。
+本表保留模块迁移粒度；两份编号是同一工程的不同视角，不重复计算完成度。
 
 | 阶段 | 可检查的结果 | 当前状态 | 通过条件 |
 | --- | --- | --- | --- |
 | M0 | 核心盘点、架构总图、复用清单、本地 TUI 实验台 | INCEPTION：本轮交付 | 编译、按键流、审批允许/拒绝、headless 和终端恢复验证；不计算为 Python parity |
 | M1 | 第一个真实模块：运行领域类型 + 受限 effects/state transition | NOT_STARTED | 固定 Python 样例；Rust 结果/错误对照；ID、完成/等待/失败语义明确 |
-| M2 | 最小真实纵向循环：模型 adapter → 工具审批 → 工具结果 → 完成 | NOT_STARTED | 接入 TUI；脚本 provider 与至少一个真实 provider 各自验证；预算/取消可观察 |
+| M2 | 最小真实纵向循环：genai 模型 adapter → 工具审批 → 工具结果 → 完成 | NOT_STARTED | 接入 TUI；脚本 provider 与至少一个真实 provider 各自验证；预算/取消可观察 |
 | M3 | 纯上下文算法：预算、合法后缀、trim、原文引用 | NOT_STARTED | 与 Python golden/fuzz 样例一致；性能测量；不迁移旧 DB |
 | M4 | Journal、回执、交互与恢复；再接 summary/Memory | NOT_STARTED | 崩溃点矩阵、重复/外来响应、证据回查；真实多轮摘要质量另评 |
 | M5 | 外部监听入口的一种真实来源 | NOT_STARTED | 过滤/去重/有界排队、重连与游标政策；触发与工具权限分离；缺事件可见 |
 | M6 | 子 Agent、后台 Jobs、MCP/skills、工作流等逐项扩展 | NOT_STARTED | 每项单独 conformance、取消/恢复/范围测试；不要求一批全做完 |
 | M7 | Python 桥接、宿主接入与选择性替换 | NOT_STARTED | 严格 wire、产物配对、版本协商与端到端验证；按模块切换与回退 |
-| Later | 沙箱与分发优化 | DESIGN_PENDING | 明确威胁模型和实际隔离机制，再选择 OS/WASI/容器方案 |
+| Later | 实际隔离执行后端与分发 | DESIGN_PENDING | Box 定义/实际保证从早期合同明确；具体容器/VM 等机制另选、另测，host-process 不算沙箱 |
 
 M1 的范围可在下一次动工前缩小。M3 适合尽早单独验证纯算法，但不因已有 Python 优化就
 假定 Rust 自带额外性能收益。每次切片都测；模型延迟、网络和存储不一定因换语言而减少。
 
+2026-10-25 已确认 rust-genai（模型协议）、models.dev（目录数据源）和官方 rmcp（MCP 协议），见
+[ADR-0003](decisions/0003-rust-genai-model-access.md)、[ADR-0004](decisions/0004-model-catalog-and-mcp.md)。
+目录解析/快照、MCP client/server 与模型闭环分别留验证证据；选型不启动新阶段，M2/M6 仍为 NOT_STARTED。
+
+架构重整见 [ADR-0002](decisions/0002-shared-execution-core.md)：共享准入/权限/效果/结算，普通 Callable
+不强制创建 Agent Run。上述阶段仍未开工，本次只细化设计，不调整版本范围。
+M2 可明确为不承诺 restart 的受控实验；若真实写工具对外承诺恢复，最小 intent/receipt/Unknown
+记录和提交屏障须与它一起实现，不能等完整 M4 Memory/Jobs。Listener 的接纳/消费双游标、
+child 等待的资源规则随相应 adapter 接入验证，M0 scripted 场景不代替生产证据。
+
 ## 每次复刻的工作单
+
+另设三个独立验收入口，不把“原生 Rust 重写完成”作为前置：
+
+- **TUI/Host 接口**：先用离线 Rust 确定性 adapter 验证 T01–T08，覆盖真实前后端产物配对和 PTY，再接真实原生模块。不得把 fixture 结果计为模型/harness 兼容。
+- **外部 harness**：先选一个有明确协议的固定版本配对，验证 session/工具/审批/取消/恢复与能力缺口；不套原生 Agent loop。环境封装与该 harness 会话支持分别计完成度。
+- **Box 环境**：早期明确 template/instance、资源、凭据引用和存储生命周期；实际语言运行时/MCP/Skills 配对与隔离 backend 分别验收。初期无隔离模式必须明确展示，安全要求不足时拒绝。
+
+这些是设计与验证边界，均未启动实现；不新增 PuPu Release 范围。real API 测试在 UI 离线切片通过后，
+分别用于原生 genai 两轮工具闭环、外部 harness 实际模型事件、summary 连续压缩与续做；有界预算与产物配对另记。
 
 ```text
 Module ID / Python pinned commit:

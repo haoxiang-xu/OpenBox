@@ -1,0 +1,56 @@
+flowchart TB
+    builder["Agent Builder：定义、验证与导出 Box"]
+    template["BoxTemplate：Harness、运行时、MCP、Skills、策略与版本"]
+    builder --> template
+    subgraph clients["客户端：相互独立"]
+        desktop["PuPu 桌面 UI"]
+        terminal["OpenTUI + React 终端 UI"]
+        headless["Headless / 调用方 Agent"]
+    end
+    subgraph host["OpenBox Rust Box Host：目标职责"]
+        gateway["会话与控制网关：版本、身份、capabilities"]
+        manager["Box 实例与环境管理：校验、装配、凭据引用"]
+        supervisor["进程与资源监督：生命周期、取消、清理"]
+        adapters["Harness adapters：原生 / ACP / 自有协议"]
+        inbox["主动来源 Inbox 与触发策略"]
+        projection["快照、cursor、审批与只读投影"]
+        records["操作记录、receipt 与 artifact 索引"]
+    end
+    desktop --> gateway
+    terminal --> gateway
+    headless --> gateway
+    template -.-> manager
+    gateway --> manager
+    manager --> supervisor
+    gateway --> adapters
+    inbox --> adapters
+    gateway --> inbox
+    adapters -.-> projection
+    projection -.-> gateway
+    adapters -.-> records
+    supervisor -.-> records
+    subgraph execution["BoxInstance：隔离能力由执行后端核定"]
+        backend["执行后端：host-process 无隔离；容器 / VM 待选"]
+        native["可选：OpenBox 原生 harness"]
+        foreign["可选：Codex / ACP / 其他 harness"]
+        core["原生共享核心：Callable / Observer / Effect 结算"]
+        runtime["原生 AgentRuntime：仅需推理时运行"]
+        libraries["原生接入：models.dev / genai / rmcp"]
+        own["外部 harness 自己的 loop、provider 与工具协议"]
+        resources["语言运行时、MCP、Skills、workspace 与资源限制"]
+    end
+    supervisor --> backend
+    backend --> native
+    backend --> foreign
+    adapters --> native
+    adapters --> foreign
+    native --> core
+    native --> runtime
+    runtime --> core
+    core --> libraries
+    foreign --> own
+    backend --> resources
+    storage["受控持久存储：Journal、原文证据与产物；保留策略独立"]
+    records -.-> storage
+    core -.-> records
+    own -.-> records
