@@ -299,6 +299,71 @@ def stop_matrix(engine):
     return out
 
 
+def descendants(root):
+    ps = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,command='], capture_output=True, text=True, check=True).stdout
+    rows = [line.split(None, 2) for line in ps.splitlines()]
+    rows = [(int(r[0]), int(r[1]), r[2] if len(r) > 2 else '') for r in rows if len(r) >= 2]
+    found, frontier = {}, {root}
+    while frontier:
+        nxt = {pid for pid, ppid, _ in rows if ppid in frontier and pid not in found}
+        for pid, _, cmd in rows:
+            if pid in frontier:
+                found[pid] = cmd
+        frontier = nxt
+    return found
+
+
+def codex_official_online(host_pid, argv, profile):
+    """Codex official chat is an online capability check (owner decision A).
+
+    The Host starts the Codex official-chat adapter under its own Seatbelt
+    profile, and macOS refuses a second sandbox inside an outer one, so this
+    case cannot keep the outer network-deny profile the other cases use. It
+    runs with network allowed, sends no prompt and signs in to nothing, and
+    records what the pinned Codex reached by itself at startup."""
+    tree = descendants(host_pid)
+    adapters = [c for c in tree.values() if 'codex-acp' in c]
+    assert adapters and all(str(m.ASSETS) in c for c in adapters), tree
+    loopback = ('127.0.0.1:', '[::1]:', 'localhost:', '*:')
+    external, raw = set(), []
+    # Watch the Host's process tree for 8 s: the pinned Codex connects out a
+    # moment after the adapter is up.
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        pids = ','.join(map(str, descendants(host_pid)))
+        lsof = subprocess.run(['/usr/sbin/lsof', '-nP', '-a', '-i', '-p', pids],
+                              capture_output=True, text=True)
+        assert lsof.returncode in (0, 1), lsof.stderr
+        for line in lsof.stdout.splitlines()[1:]:
+            name = line.split()[-2] if line.endswith(')') else line.split()[-1]
+            ends = name.split('->')[1:]
+            outside = [e for e in ends if not e.startswith(loopback)]
+            if outside:
+                external.update(e.rsplit(':', 1)[0] for e in outside)
+                cmd, pid = line.split()[:2]
+                entry = f'{cmd} {pid} {name} {line.split()[-1] if line.endswith(")") else ""}'.strip()
+                if entry not in raw:
+                    raw.append(entry)
+        time.sleep(0.25)
+    external = sorted(external)
+    # Control: under an outer profile the same Host cannot start, because its
+    # own sandbox_apply for the adapter is refused there. This is the reason
+    # the case runs online.
+    with tempfile.TemporaryDirectory(prefix='pupu-cold-nested-') as tmp:
+        nested_root = Path(tmp) / 'official'
+        nested_root.mkdir(mode=0o700)
+        nested = argv[:]
+        nested[3] = str(nested_root)
+        run = subprocess.run(['/usr/bin/sandbox-exec', '-p', profile] + nested,
+                             capture_output=True, text=True, timeout=60, start_new_session=True)
+        assert run.returncode != 0 and not run.stdout.strip(), (run.returncode, run.stdout[:200])
+        assert 'ACP stdout closed' in run.stderr, run.stderr[:500]
+    return {'network': 'allowed (online capability check, no prompt, no sign-in)',
+            'adapter_processes': len(adapters), 'external_endpoints_at_startup': external,
+            'startup_network_raw': raw,
+            'outer_seatbelt_refused': True}
+
+
 def capability(engine):
     """Instance capability matches what each Host mode admits."""
     results = {}
@@ -330,17 +395,16 @@ def capability(engine):
             results['refused_texts_never_sent'] = h.assert_refusals_never_reached_model()
         finally:
             h.close()
-    if engine != 'claude':
-        results['official_chat'] = 'NOT_RUN (nested Seatbelt; mode covered with Claude)'
-        one_shot = json.loads(subprocess.run([str(m.HOST), '--offline-capabilities'], capture_output=True, text=True, check=True).stdout)
-        results['one_shot_binary'] = one_shot['pupu_tools_cold_resume']
-        return results
     with tempfile.TemporaryDirectory(prefix='pupu-cold-official-') as tmp:
         root = Path(tmp) / 'official'
         root.mkdir(mode=0o700)
         profile = '(version 1)(allow default)(deny network*)(allow network-outbound (remote ip "localhost:*"))(allow network-inbound (local ip "localhost:*"))'
-        argv = ['/usr/bin/sandbox-exec', '-p', profile, str(m.HOST), '--official-chat-acp', engine, str(root),
-                str(m.ASSETS), str(m.NODE) if engine == 'codex' else '-', '--chat-capabilities']
+        host_argv = [str(m.HOST), '--official-chat-acp', engine, str(root),
+                     str(m.ASSETS), str(m.NODE) if engine == 'codex' else '-', '--chat-capabilities']
+        # Codex official chat runs online (see codex_official_online); Claude
+        # official chat is not wrapped by the Host and keeps the outer
+        # network-deny profile, like every other case here.
+        argv = host_argv if engine == 'codex' else ['/usr/bin/sandbox-exec', '-p', profile] + host_argv
         host = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
             line = host.stdout.readline()
@@ -352,6 +416,9 @@ def capability(engine):
             caps = h.post('/v1/offline/capabilities', {})
             assert caps['pupu_tools_cold_resume'] == 0, caps
             results['official_chat'] = caps['pupu_tools_cold_resume']
+            if engine == 'codex':
+                results['official_chat_online'] = codex_official_online(host.pid, host_argv, profile)
+                assert h.model.requests == [], 'no prompt'
         finally:
             os.killpg(host.pid, signal.SIGTERM)
             try:
