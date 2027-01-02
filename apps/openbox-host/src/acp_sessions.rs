@@ -2457,7 +2457,9 @@ impl AcpSessions {
                     self.load_replay.lock().await.remove(chat);
                 }
                 session_options = process.request("session/load", p).await.map_err(|e| {
-                    if rebind {
+                    if e == super::offline_acp_process::AUTH_REQUIRED {
+                        e
+                    } else if rebind {
                         RESTART_REQUIRED.into()
                     } else if self.official_chat {
                         "OPENBOX_PROVIDER_ERROR".into()
@@ -2497,7 +2499,9 @@ impl AcpSessions {
             sid
         } else {
             let result = process.request("session/new", params).await.map_err(|e| {
-                if self.official_chat {
+                if e == super::offline_acp_process::AUTH_REQUIRED {
+                    e
+                } else if self.official_chat {
                     "OPENBOX_PROVIDER_ERROR".into()
                 } else {
                     fail(e)
@@ -3086,7 +3090,9 @@ impl AcpSessions {
                             r["no_request_sent"] = json!(true);
                         } else {
                             r["state"] = json!("unknown");
-                            r["error"] = json!(if me.official_chat {
+                            r["error"] = json!(if me.official_chat
+                                && e != super::offline_acp_process::AUTH_REQUIRED
+                            {
                                 "OPENBOX_PROVIDER_ERROR".to_owned()
                             } else {
                                 e.to_string()
@@ -3425,6 +3431,7 @@ impl AcpSessions {
         );
         let mut state = self.state.lock().await;
         if let Some(run) = state.runs.get_mut(rid) {
+            run["process_cleanup"] = json!(cleanup);
             run["cancel_result"] = result.clone();
             run.as_object_mut().map(|o| o.remove("cancel_pending"));
         }
@@ -5489,6 +5496,27 @@ mod dispatch_gate_fixture_tests {
     // One test: the digest override is process-global.
     #[tokio::test]
     async fn gate_refuses_before_any_native_prompt() {
+        // Exercise the official chat path with a correlated ACP error frame.
+        for (mode, expected) in [
+            ("prompt-auth-required", "OPENBOX_AUTH_REQUIRED"),
+            ("prompt-auth-lookalike", "OPENBOX_PROVIDER_ERROR"),
+        ] {
+            let f = fixture(mode);
+            pin(&f, false);
+            let s = sessions_with(&f, true).await.expect("gate passes");
+            let rid = "3".repeat(32);
+            builder_start(&s, &rid).await.expect("started");
+            let polled = wait_state(&s, "chat-t", &rid, "unknown").await;
+            assert_eq!(polled["state"], "unknown", "{polled}");
+            assert_eq!(polled["error"], expected);
+            assert_eq!(
+                s.runtime(&rid, "chat-t").await.unwrap()["dispatch"]["status"],
+                "unknown"
+            );
+            assert_eq!(prompts(&f), 1);
+            let _ = s.shutdown().await;
+        }
+
         // O1 (fixture): adapter bytes differ from the pin.
         let f = fixture("ok");
         pin(&f, true);
@@ -6019,6 +6047,15 @@ mod dispatch_gate_fixture_tests {
             cancel_response("cancelled", "confirmed", "unknown")
         );
         assert_eq!(s.cancel("chat-t", &rid).await.unwrap(), stopped);
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(state_root(&f).join("state.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted["runs"][&rid]["process_cleanup"], "confirmed");
+        assert_eq!(persisted["runs"][&rid]["cancel_result"], stopped);
+        let original = s.poll(&rid, "chat-t").await.unwrap();
+        assert_eq!(original["state"], "unknown");
+        assert_eq!(original["error"], "OPENBOX_CANCELLED_EFFECTS_UNKNOWN");
+        assert!(original["approval"].is_null());
         let _ = s.shutdown().await;
 
         // A history session is never handed to another chat: the adapter

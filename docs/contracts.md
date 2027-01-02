@@ -543,3 +543,31 @@ BC-052 (Flow executor, v0.2.2): executes Skeleton v1/v2 graphs as an exclusive D
 SEQ-048: admit with frozen dependency snapshot → node loop (bind inputs → execute by node type → record outcome) → End output completes the root; Stop stops admission, cancels the current node and records outcomes.
 
 AC-071: E3 (a1→a2 exact text hand-off with two models; `context` supplied as `null` and shown as dropped), E4 (provider-free Workflow with zero model requests, each branch selected once, unselected nodes record nothing) and E5 (pinned revision after a newer publish); Stop and crash at each node type.
+
+### Official CLI authentication and Stop readback (PuPu BC-624/625)
+
+BC-624: the pinned Claude official-chat ACP response error code `-32000` maps to
+`OPENBOX_AUTH_REQUIRED` in the existing Start refusal or run Poll `error`
+string. No provider message or error data is forwarded by this mapping.
+The code identifies an authentication requirement, not a verified OAuth cause
+or a replay decision. After an uncertain prompt, the original run remains
+`unknown` and dispatch evidence remains independent.
+
+SEQ-624: correlate the ACP response → classify the structured code → record the
+bounded error against the current operation → expose it on the original
+chat/run. Recovery is user-operated; no automatic Start retry.
+
+BC-625: the existing same-chat/same-RID Stop response
+`openbox.offline.cancel.v1` reports status, cleanup and effects separately.
+When process exit is confirmed, the run journal retains both
+`process_cleanup: confirmed` and the matching `cancel_result`. Poll keeps
+the run state and error; a repeated Stop reads back its existing receipt.
+
+SEQ-625: fence approvals → mark the run Unknown → cancel and reap the owned
+process → persist cleanup and receipt together → return the same receipt on
+repeat Stop.
+
+AC-624: test the correlated structured Claude auth code, reject message-only
+or incorrectly typed lookalikes, and verify the mapping omits raw provider
+metadata. AC-625: verify cleanup evidence in the journal, repeat Stop and
+original RID Poll with effects still Unknown and the pending approval absent.

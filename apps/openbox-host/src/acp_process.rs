@@ -242,6 +242,16 @@ const SPAWN_GATE_FD: i32 = 3;
 /// adapter command given as the positional parameters.
 const SPAWN_GATE_SCRIPT: &str =
     "IFS= read -r go <&3 && [ \"$go\" = 1 ] && exec 3<&- && exec \"$@\"; exit 125";
+// The pinned Claude ACP adapter defines RequestError.authRequired as -32000.
+pub(crate) const AUTH_REQUIRED: &str = "OPENBOX_AUTH_REQUIRED";
+
+fn acp_response_error(claude_official_chat: bool, error: &Value) -> String {
+    if claude_official_chat && error.get("code").and_then(Value::as_i64) == Some(-32000) {
+        return AUTH_REQUIRED.into();
+    }
+    format!("ACP error: {error}")
+}
+
 impl Process {
     pub async fn spawn(config: ProcessConfig) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
         Self::spawn_observed(config, None).await
@@ -563,6 +573,7 @@ impl Process {
         let (tx, rx) = mpsc::channel(256);
         let p = pending.clone();
         let ids = server_ids.clone();
+        let claude_official_chat = config.official_chat && config.engine == "claude";
         tokio::spawn(async move {
             let mut seen_server_ids = HashSet::new();
             let mut reader = BufReader::new(stdout);
@@ -630,7 +641,7 @@ impl Process {
                         break "unexpected response id".into();
                     };
                     let result = if let Some(e) = msg.get("error") {
-                        Err(format!("ACP error: {e}"))
+                        Err(acp_response_error(claude_official_chat, e))
                     } else if let Some(v) = msg.get("result") {
                         Ok(v.clone())
                     } else {
@@ -965,6 +976,25 @@ mod broker_timeout_tests {
                 value, expected,
                 "pupu={pupu}, official_chat={official_chat}, engine={engine}, owned={owned}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod authentication_error_tests {
+    use super::*;
+
+    #[test]
+    fn only_pinned_official_claude_error_code_is_authentication_required() {
+        let auth = json!({"code":-32000,"message":"provider detail","data":{"private":"redacted"}});
+        assert_eq!(acp_response_error(true, &auth), AUTH_REQUIRED);
+        assert_ne!(acp_response_error(false, &auth), AUTH_REQUIRED);
+        for error in [
+            json!({"code":-32603,"message":"authentication_failed"}),
+            json!({"code":"-32000"}),
+            json!({"data":{"code":-32000}}),
+        ] {
+            assert_ne!(acp_response_error(true, &error), AUTH_REQUIRED);
         }
     }
 }

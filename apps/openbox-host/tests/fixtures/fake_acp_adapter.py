@@ -135,6 +135,13 @@ while True:
         log("prompts.log", message.get("params", {}).get("sessionId"))
         if MODE == "prompt-no-answer":
             continue
+        if MODE in ("prompt-auth-required", "prompt-auth-lookalike"):
+            code = -32000 if MODE == "prompt-auth-required" else -32603
+            send({"jsonrpc": "2.0", "id": ident, "error": {
+                "code": code, "message": "authentication_failed",
+                "data": {"detail": "private fixture detail"}
+            }})
+            continue
         if MODE == "question":
             ask_question(message["params"]["sessionId"])
         result = {"stopReason": "end_turn"}
